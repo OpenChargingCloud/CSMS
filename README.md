@@ -636,6 +636,35 @@ asked for it every time they run. They are this library's, in
 `CSMS/CommandLine/`, and not the program's, so that a CSMS in the test
 environment can be told the same as one run by CSMSCLI.
 
+### SSH to a charging station, through the CSMS
+
+A charging station that nothing reaches from outside is reached over SSH through
+its CSMS, which is used as a jump host:
+
+```
+ssh -J admin@csms.example.org:22351 root@CP001
+```
+
+This is also `ProxyJump` in `~/.ssh/config`, or `ProxyCommand ssh -W %h:%p
+admin@csms`. What happens:
+
+- The CSMS asks the station with the OCPP message `OpenSSHTunnel` (2.1 and 1.6)
+  for a tunnel.
+- The station connects out to the CSMS's station port. It uses SSH over
+  WebSocket, with the subprotocol `ssh.open.charging.cloud`, and its OCPP
+  login.
+- The CSMS relays the operator's channel to the tunnel.
+
+SSH runs end to end. The host key that is checked is the station's, the account
+that signs in is one of the station's, and the CSMS sees neither. The station
+opens its tunnel only to the origin it speaks OCPP with, so its credentials go
+nowhere else. Nothing is listened on but the station port.
+
+Opening a tunnel takes `ssh-tunnels:run`, which only the administrators hold
+unless the `roles` section says otherwise. A name the CSMS knows no station by
+is refused, because the CSMS forwards no ports. So is a station that refuses
+the tunnel, for example because its SSH server is off; the log says why.
+
 Port 2351 and not 2348 or 2350: an OpenChargingCloud charging station uses 2348
 and 2349 and a local controller 2350, and all three are routinely tried out on
 the same bench.
@@ -1002,10 +1031,11 @@ under the same name, and a role is a list of permissions, each an operation on a
 resource - written `dns:edit`. That is the model of every node, described in
 [WWCP_Node](https://github.com/OpenChargingCloud/WWCP_Node) under "Who may sign
 in"; the operations are `read`, `edit` and `run`, and the resources are the
-node's `configuration`, `dns`, `nts` and `certificates` and the three a CSMS
+node's `configuration`, `dns`, `nts` and `certificates` and the five a CSMS
 adds: `stations`, the charging station server and which stations may sign in;
-`locations`, the locations it publishes; and `roaming`, who it is in OCPI and
-the partners it is peered with.
+`locations`, the locations it publishes; `roaming`, who it is in OCPI and
+the partners it is peered with; `commissioning`, a tool on its SSH server; and
+`ssh-tunnels`, SSH to a charging station through it.
 
 | Role | May |
 |------|-----|

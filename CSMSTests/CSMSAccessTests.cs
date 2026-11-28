@@ -223,7 +223,7 @@ namespace cloud.charging.open.CSMS.Tests
             Assert.Multiple(() => {
                 Assert.That(cs.Roles,             Is.EqualTo(new[] { "viewer", "support", "cpo", WWCPNode.AdminRole.ToString() }));
                 Assert.That(cs.Access.Resources,  Is.SupersetOf(new[] { "configuration", "dns", "nts", "certificates", "ssh", "log", "state" }), "the node's resources are not all there");
-                Assert.That(cs.Access.Resources.TakeLast(4), Is.EqualTo(new[] { "stations", "locations", "roaming", "commissioning" }), "the CSMS's own do not come after the node's");
+                Assert.That(cs.Access.Resources.TakeLast(5), Is.EqualTo(new[] { "stations", "locations", "roaming", "commissioning", "ssh-tunnels" }), "the CSMS's own do not come after the node's");
             });
 
         }
@@ -265,12 +265,17 @@ namespace cloud.charging.open.CSMS.Tests
         [TestCase("cpo",          "roaming:edit",        false)]
         [TestCase("cpo",          "certificates:edit",   false)]
         [TestCase("cpo",          "configuration:edit",  false)]
+        [TestCase("cpo",          "ssh-tunnels:read",    true)]
+        [TestCase("cpo",          "ssh-tunnels:run",     false)]
+        [TestCase("viewer",       "ssh-tunnels:run",     false)]
+        [TestCase("support",      "ssh-tunnels:run",     false)]
 
         [TestCase("systemadmin",  "certificates:edit",   true)]
         [TestCase("systemadmin",  "roaming:edit",        true)]
         [TestCase("systemadmin",  "stations:edit",       true)]
         [TestCase("systemadmin",  "stations:run",        true)]
         [TestCase("systemadmin",  "locations:edit",      true)]
+        [TestCase("systemadmin",  "ssh-tunnels:run",     true)]
         public void EachRoleMayDoWhatItAlwaysMayDo(String Role, String Permission, Boolean Allowed)
         {
 

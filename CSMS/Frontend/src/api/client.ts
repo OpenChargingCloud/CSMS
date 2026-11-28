@@ -22,7 +22,7 @@ export * from '@node/api/client';
  * What a role may be allowed to touch on this CSMS: what every node has, and
  * what a CSMS adds to it.
  */
-export type Resource = NodeResource | 'stations' | 'locations' | 'roaming' | 'commissioning';
+export type Resource = NodeResource | 'stations' | 'locations' | 'roaming' | 'commissioning' | 'ssh-tunnels';
 
 /** What somebody signed in to this CSMS may do: an operation on a resource, written "dns:edit". */
 export type Permission = `${Resource}:${Operation}`;

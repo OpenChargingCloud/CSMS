@@ -92,9 +92,16 @@ namespace cloud.charging.open.CSMS
         public const String  Commissioning  = cloud.charging.open.protocols.OCPP.Node.OCPPServingNode.CommissioningResource;
 
         /// <summary>
-        /// All four.
+        /// SSH to a charging station through this CSMS (ssh -J): run, a tunnel to a
+        /// station asked for and relayed. The administrators', unless the file
+        /// gives it to a role.
         /// </summary>
-        public static readonly IReadOnlyList<String>  Resources = [ Stations, Locations, Roaming, Commissioning ];
+        public const String  SSHTunnels     = cloud.charging.open.protocols.OCPP.Node.OCPPServingNode.SSHTunnelsResource;
+
+        /// <summary>
+        /// All five.
+        /// </summary>
+        public static readonly IReadOnlyList<String>  Resources = [ Stations, Locations, Roaming, Commissioning, SSHTunnels ];
 
         #endregion
 

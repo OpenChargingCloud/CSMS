@@ -506,6 +506,17 @@ namespace cloud.charging.open.CSMS
 
         #endregion
 
+        #region (protected override) OpensSSHTunnels
+
+        /// <summary>
+        /// A CSMS opens SSH tunnels to the stations it serves: ssh -J through it, for
+        /// an account that may run "ssh-tunnels" - see OCPPServingNode.SSHTunnels.cs.
+        /// </summary>
+        protected override Boolean OpensSSHTunnels
+            => true;
+
+        #endregion
+
         #region (protected override) OnStarted()
 
         /// <summary>
