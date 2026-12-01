@@ -543,7 +543,7 @@ connection is written down there with **The other end connects** ticked.
 What the CSMS connects to is written down on the **Connections** page, which is the
 page a charging station and a local controller write their own connections
 down on, with the same store beside the configuration file
-(`ocpp-connections/`), the same credentials on its tab **Credentials**, the
+(`connections/`), the same credentials on its tab **Credentials**, the
 same client identities, key pins and connection test - and the same routes,
 at the stations' permission: `GET` and `POST /api/v1/configuration/connections`,
 `.../update`, `.../remove`, `.../test`, `/api/v1/configuration/authentications`
