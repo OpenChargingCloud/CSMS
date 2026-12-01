@@ -238,22 +238,15 @@ namespace cloud.charging.open.CSMS
             SshKey.OnNotice += (level, message) => Log.Log(level, message, "ocpp", "connections", "ssh", "security");
 
             // The EMSPs, over OCPI: a networking node of its own, under the name
-            // this CSMS has in OCPP, offering the subprotocols of the version a
-            // connection says.
+            // this CSMS has in OCPP. How a connection of OCPI is made - the
+            // subprotocols of the version it says - is set by the message server
+            // of OCPI on the station port (CSMS.EMSPsThatConnect.cs).
             ocpiNetworkingNode = new OCPINetworkingNode(
                                      csms01.Id,
                                      I18NString.Create($"The networking node of OCPI of the CSMS '{csms01.Id}'"),
                                      DNSClient,
                                      TimeProvider
                                  );
-
-            SetConnectingOf(ConnectionUse.OCPI,
-                            new MessageConnecting(
-                                this,
-                                () => OCPINetworkingNode,
-                                connection => OCPIWireNames.Offer(connection.OCPIVersion ?? "", connection.Encoding),
-                                OCPIWireNames.SshSubsystem
-                            ));
 
         }
 

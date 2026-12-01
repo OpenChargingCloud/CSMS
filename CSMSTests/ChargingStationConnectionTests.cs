@@ -207,6 +207,47 @@ namespace cloud.charging.open.CSMS.Tests
 
         #endregion
 
+        #region TheStationPortHostsOCPI()
+
+        /// <summary>
+        /// The message server of OCPI is hosted on the station port: no port of
+        /// its own, running while the station port runs.
+        /// </summary>
+        [Test]
+        public void TheStationPortHostsOCPI()
+        {
+
+            Assert.That(CSMS.OCPIServer,                                  Is.Not.Null);
+            Assert.That(CSMS.OCPIServer!.Host,                            Is.SameAs(CSMS.StationPort));
+            Assert.That(CSMS.OCPIServer.Servers,                          Is.Not.Empty);
+            Assert.That(CSMS.OCPIServer.Running,                          Is.True);
+
+        }
+
+        #endregion
+
+        #region AStationIsNoEMSP()
+
+        /// <summary>
+        /// A charging station's login does not get in over OCPI: no connection
+        /// of OCPI is written down under its name. Over OCPP it does.
+        /// </summary>
+        [Test]
+        public async Task AStationIsNoEMSP()
+        {
+
+            CSMS.WebSocketLogins.TrySetPasswordAuthentication(User_Id.Parse("cs001"), ThePassword, null, null, out _);
+
+            var (overOCPI, _, _) = await Connect("cs001", ThePassword, "ocpi2.2.1");
+            var (overOCPP, _, _) = await Connect("cs001", ThePassword);
+
+            Assert.That(overOCPI, Is.False);
+            Assert.That(overOCPP, Is.True);
+
+        }
+
+        #endregion
+
         #region AStationWithNoCredentialsAtAllIsTurnedAway()
 
         [Test]

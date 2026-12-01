@@ -456,7 +456,7 @@ namespace cloud.charging.open.CSMS
             // after the networking node of OCPI of the connection stores, which
             // they are attached to, and after OCPI, because the versions they
             // speak are the ones this CSMS speaks. See CSMS.EMSPsThatConnect.cs.
-            BuildTheDoorOfTheEMSPs();
+            HostTheEMSPsThatConnect();
 
             #endregion
 
@@ -492,11 +492,9 @@ namespace cloud.charging.open.CSMS
         protected override async Task OnListening()
         {
 
+            // With the EMSPs that connect over OCPI, at the station port and over
+            // SSH - see CSMS.EMSPsThatConnect.cs.
             await StartOCPPServer();
-
-            // The EMSPs that connect over OCPI, at the station port and over SSH
-            // - see CSMS.EMSPsThatConnect.cs.
-            ServeTheEMSPsThatConnect();
 
             // A tool speaking OCPP to this CSMS over its SSH server, where the
             // file says so - see OCPPServingNode.Commissioning.cs.
@@ -566,7 +564,6 @@ namespace cloud.charging.open.CSMS
             {
                 await HangUpOnTheNodesBelow();
                 StopCommissioning("the CSMS is stopping");
-                await StopServingTheEMSPsThatConnect($"The {NodeNoun} is shutting down.");
                 await StopOCPPServer();
             }
 
