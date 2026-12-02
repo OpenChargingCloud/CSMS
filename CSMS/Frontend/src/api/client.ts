@@ -8,6 +8,7 @@ import { apiURL,
          type NodeStatus,
          type Operation }  from '@node/api/client';
 import type { I18NString }  from '@ocpp/api/i18n';
+import type { OCPPServerConfiguration, OCPPServerUpdate } from '@ocpp/api/stationServer';
 
 
 // What every node answers - the log, name resolution, the time, the store,
@@ -48,18 +49,12 @@ export interface Configuration extends NodeConfiguration {
 }
 
 
-/** What of the charging station server ends up in the event log. */
-export interface OCPPServerLogging {
-    connections:     boolean;
-    authentication:  boolean;
-    messages:        boolean;
-    payloads:        boolean;
-    /** When the contents stop being logged again; null while they are not. */
-    payloadsUntil:   string | null;
-    /** Whether they are being logged at this moment - the switch and the window together. */
-    payloadsNow:     boolean;
-    pings:           boolean;
-}
+/**
+ * The server the charging stations below this CSMS connect to: every
+ * message server's shape, and what OCPP says of OCPP-over-SSH beside -
+ * WWCP_OCPP_Node's, whose page this CSMS shows.
+ */
+export type { OCPPServerConfiguration, OCPPServerLogging, OCPPServerSSH, OCPPServerUpdate } from '@ocpp/api/stationServer';
 
 /**
  * How a client may authenticate at a WebSocket server: by HTTP authentication
@@ -67,97 +62,6 @@ export interface OCPPServerLogging {
  * profiles 1, 2 and 3.
  */
 export type ClientAuthentication = 'httpAuthWithoutTLS' | 'httpAuthOverTLS' | 'tlsClientCertificate';
-
-/** The server the charging stations below this CSMS connect to. */
-export interface OCPPServerConfiguration {
-    enabled:                     boolean;
-    address:                     string | null;
-    port:                        number;
-    /** How a client may authenticate: what OCPP calls its security profiles 1, 2 and 3. */
-    clientAuthentication:        ClientAuthentication[];
-    subprotocols:                string[];
-    /** The names and addresses the stations connect to; what a certificate must cover. */
-    reachableAs:                 string[];
-    minTLSVersion:               string;
-    checkCertificateRevocation:  boolean;
-    maxConnections:              number;
-    pingEverySeconds:            number;
-    logging:                     OCPPServerLogging;
-    /** OCPP-over-SSH, on this CSMS's SSH server, beside the WebSocket port. */
-    ssh:                         OCPPServerSSH;
-    state: {
-        running:            boolean;
-        tls:                boolean;
-        url:                string;
-        connections:        number;
-        webSocketLogins:      number;
-        trustedChains:      number;
-        hasCertificate:     boolean;
-        /**
-         * The fields that were changed but are not in effect: the socket is
-         * decided when the server is built. Empty when everything saved is
-         * already doing something.
-         */
-        waitingForARestart: string[];
-    };
-    limits: {
-        subprotocols:                   string[];
-        clientAuthentication:           ClientAuthentication[];
-        tlsVersions:                    string[];
-        maxConnections:                 number;
-        maxReachableAs:                 number;
-        minMaxMessageSize?:             number;
-        maxMaxMessageSize?:             number;
-        suggestedPayloadWindowSeconds:  number;
-    };
-    file:  string;
-}
-
-/** OCPP-over-SSH: the subsystem the stations ask for on this CSMS's SSH server. */
-export interface OCPPServerSSH {
-    enabled:           boolean;
-    /** Null where the WebSocket port's are offered. */
-    subprotocols:      string[] | null;
-    maxMessageSize:    number;
-    pingEverySeconds:  number;
-    subsystem:         string;
-    state: {
-        /** Whether a station can connect over SSH right now. */
-        served:            boolean;
-        /** Whether this CSMS's SSH server is on at all. */
-        sshServer:         boolean;
-        url:               string | null;
-        /** "ssh-ed25519 SHA256:...", what a station pins. */
-        hostKey:           string | null;
-        connections:       number;
-        stationsWithAKey:  number;
-    };
-}
-
-/** What a PUT to the charging station server may carry; everything is optional. */
-export interface OCPPServerUpdate {
-    enabled?:                     boolean;
-    address?:                     string;
-    port?:                        number;
-    clientAuthentication?:        ClientAuthentication[];
-    subprotocols?:                string[];
-    reachableAs?:                 string[];
-    minTLSVersion?:               string;
-    checkCertificateRevocation?:  boolean;
-    maxConnections?:              number;
-    pingEverySeconds?:            number;
-    ssh?: {
-        enabled?:  boolean;
-    };
-    logging?: {
-        connections?:     boolean;
-        authentication?:  boolean;
-        messages?:        boolean;
-        payloads?:        boolean;
-        payloadsUntil?:   string | null;
-        pings?:           boolean;
-    };
-}
 
 /** One chain a charging station's certificate may lead to. */
 export interface TrustedChain {

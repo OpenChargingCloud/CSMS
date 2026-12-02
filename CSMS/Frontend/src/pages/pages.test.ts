@@ -14,7 +14,6 @@ everyPageIn(new URL('./', import.meta.url), {
         'certificateSigning.ts',
         'clientTrust.ts',
         'locations.ts',
-        'ocppServer.ts',
         'partners.ts',
         'stationRoots.ts',
         'stationLogins.ts'

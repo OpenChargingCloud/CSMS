@@ -10,7 +10,6 @@ import { movedTo, nodeMenu, startNode } from '@node/start';
 import { html } from '@node/view';
 
 import { configurationPage }      from './pages/configuration';
-import { ocppServerPage }         from './pages/ocppServer';
 import { stationLoginsPage }      from './pages/stationLogins';
 import { clientTrustPage }        from './pages/clientTrust';
 import { certificateSigningPage } from './pages/certificateSigning';
@@ -21,6 +20,7 @@ import { locationsPage }          from './pages/locations';
 import { roamingDataPages }       from './pages/roamingData';
 
 import { connectionsPage }        from '@ocpp/pages/connections';
+import { ocppServerPage }         from '@ocpp/pages/ocppServer';
 import { ocppLogMenuEntry, ocppLogPage } from '@ocpp/pages/ocppLog';
 import { commissioningPage }      from '@ocpp/pages/commissioning';
 import { setConnectionsResource, setNodeNoun, setNodeTraits } from '@ocpp/settings';
