@@ -203,9 +203,12 @@ and its answer is the station's: `NEVER` is always asked, and turned away as
 Unknown where the partner cannot be asked; `ALLOWED_OFFLINE` is asked whenever
 the partner can be, and decided by what it pushed where it cannot. The partner
 is given ten seconds. A card no partner sent is asked of nobody: its uid is not
-handed to partners it is not of. The log says who was asked and what it
-answered, tagged `ocpi` and `authorization`, with the last four characters of
-the card.
+handed to partners it is not of. An EMSP connected to this CSMS over a
+WebSocket or SSH of OCPI 2.2.1 - to the station port, under a login that
+names its party, `DE-GDF` - is asked over that line instead, as the OCPI
+message `AuthorizeToken`, in JSON or CBOR as the line speaks it. The log says
+who was asked, how (`over HTTP`, `over ocpi2.2.1cbor`) and what it answered,
+tagged `ocpi` and `authorization`, with the last four characters of the card.
 
 
 ## Certificates, and where they live

@@ -185,7 +185,7 @@ namespace cloud.charging.open.CSMS
             if (answer.Allowed is String allowed)
             {
 
-                Log.Info($"The card {Masked(uid)} was asked of {Partner} in real time (OCPI {Version.Label}), which answered {allowed}.", "ocpi", "authorization", "partner");
+                Log.Info($"The card {Masked(uid)} was asked of {Partner} in real time (OCPI {Version.Label}{OverOf(answer)}), which answered {allowed}.", "ocpi", "authorization", "partner");
 
                 return allowed switch {
                            "ALLOWED"      => (AuthorizationStatus.Accepted,           null),
@@ -198,13 +198,27 @@ namespace cloud.charging.open.CSMS
 
             }
 
-            Log.Notice($"The card {Masked(uid)} could not be asked of {Partner} in real time (OCPI {Version.Label}): {answer.Why}.", "ocpi", "authorization", "partner");
+            Log.Notice($"The card {Masked(uid)} could not be asked of {Partner} in real time (OCPI {Version.Label}{OverOf(answer)}): {answer.Why}.", "ocpi", "authorization", "partner");
 
             return Whitelist == "NEVER"
                        ? (AuthorizationStatus.Unknown, $"its token is its partner's to decide on when it is used (whitelist NEVER), and the partner could not be asked: {answer.Why}")
                        : AsPushed(Token);
 
         }
+
+        #endregion
+
+        #region (private static) OverOf(Answer)
+
+        /// <summary>
+        /// How a partner was asked, for the log: " over HTTP", " over
+        /// ocpi2.2.1cbor" - or nothing, where it was not.
+        /// </summary>
+        private static String OverOf(OCPI.RealTimeAnswer Answer)
+
+            => Answer.Over is String over
+                   ? $" over {over}"
+                   : "";
 
         #endregion
 

@@ -20,7 +20,10 @@
 using cloud.charging.open.protocols.WWCP.Node.Logins;
 using cloud.charging.open.protocols.WWCP.Node.Serving;
 
+using cloud.charging.open.protocols.OCPI;
 using cloud.charging.open.protocols.OCPI.Node;
+using cloud.charging.open.protocols.OCPI.Transport;
+using cloud.charging.open.protocols.WWCP.NetworkingNode;
 
 #endregion
 
@@ -90,6 +93,26 @@ namespace cloud.charging.open.CSMS
 
         #endregion
 
+
+        #region OCPILineTo(Party, Version)
+
+        /// <summary>
+        /// The line of OCPI of the given version to a roaming partner - an EMSP
+        /// that connects to this CSMS under a login that names its party,
+        /// "DE-GDF", or one this CSMS connects to, over a WebSocket or SSH -,
+        /// and the name it is reached by; or null where the partner is not
+        /// connected so, and is spoken to over HTTP.
+        /// </summary>
+        /// <param name="Party">The OCPI party of the partner.</param>
+        /// <param name="Version">The version of OCPI: "2.2.1".</param>
+        public (NetworkingNode_Id Destination, OCPIMessageLine Line)? OCPILineTo(Party_Idv3  Party,
+                                                                                String      Version)
+
+            => ocpiNetworkingNode is not null && Connections is not null
+                   ? OCPIPartnerLines.LineTo(ocpiNetworkingNode.Messaging, Connections.Connections, Party, Version)
+                   : null;
+
+        #endregion
 
         #region (private) HostTheEMSPsThatConnect()
 

@@ -207,8 +207,10 @@ namespace cloud.charging.open.CSMS.OCPI
     /// </summary>
     /// <param name="Allowed">The partner's "allowed", or null where it did not answer.</param>
     /// <param name="Why">Why there is no answer, or null where there is one.</param>
+    /// <param name="Over">How the partner was asked: "HTTP", or the subprotocol of its line - "ocpi2.2.1cbor" -, or null where it was not.</param>
     public sealed record RealTimeAnswer(String?  Allowed,
-                                        String?  Why);
+                                        String?  Why,
+                                        String?  Over   = null);
 
     #endregion
 

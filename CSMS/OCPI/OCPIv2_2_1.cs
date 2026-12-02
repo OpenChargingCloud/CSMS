@@ -477,14 +477,47 @@ namespace cloud.charging.open.CSMS.OCPI
                                                                  CancellationToken  CancellationToken)
         {
 
+            if (!Token_Id.TryParse(UID, out var tokenId))
+                return new RealTimeAnswer(null, "the card's UID is no OCPI token identification");
+
+            var emsp = Party_Idv3.From(CountryCode, PartyId);
+
+            // Over its line, where the EMSP is connected over a WebSocket or SSH:
+            // the message AuthorizeToken, in the data format the line speaks.
+            if (CSMS.OCPILineTo(emsp, Label) is (var destination, var line))
+            {
+
+                try
+                {
+
+                    var result = await V.TokenAuthorizationMessages.SendAuthorizeToken(
+                                           CSMS.OCPINetworkingNode.Messaging,
+                                           destination,
+                                           tokenId,
+                                           TokenType.RFID,
+                                           From:               CSMS.PartyId,
+                                           To:                 emsp,
+                                           RequestTimeout:     Timeout,
+                                           CancellationToken:  CancellationToken
+                                       );
+
+                    return result.IsAnswer && result.Data is V.AuthorizationInfo answered
+                               ? new RealTimeAnswer(answered.Allowed.ToString(), null, line.Subprotocol)
+                               : new RealTimeAnswer(null, $"{result.ErrorCode} {result.Description}".Trim(), line.Subprotocol);
+
+                }
+                catch (Exception e)
+                {
+                    return new RealTimeAnswer(null, e.Message, line.Subprotocol);
+                }
+
+            }
+
             var client = cpoAPI.GetEMSPClient(CountryCode, PartyId);
 
             // No token and no versions URL of theirs: nowhere to ask.
             if (client is null)
                 return new RealTimeAnswer(null, $"there is no way to reach {CountryCode}*{PartyId} on OCPI {Label}");
-
-            if (!Token_Id.TryParse(UID, out var tokenId))
-                return new RealTimeAnswer(null, "the card's UID is no OCPI token identification");
 
             try
             {
@@ -499,13 +532,13 @@ namespace cloud.charging.open.CSMS.OCPI
                                      );
 
                 return response.StatusCode == StatusCode.Success && response.Data is V.AuthorizationInfo info
-                           ? new RealTimeAnswer(info.Allowed.ToString(), null)
-                           : new RealTimeAnswer(null, $"{response.StatusCode} {response.StatusMessage}".Trim());
+                           ? new RealTimeAnswer(info.Allowed.ToString(), null, "HTTP")
+                           : new RealTimeAnswer(null, $"{response.StatusCode} {response.StatusMessage}".Trim(), "HTTP");
 
             }
             catch (Exception e)
             {
-                return new RealTimeAnswer(null, e.Message);
+                return new RealTimeAnswer(null, e.Message, "HTTP");
             }
 
         }
