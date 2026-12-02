@@ -15,6 +15,7 @@ import { clientTrustPage }        from './pages/clientTrust';
 import { certificateSigningPage } from './pages/certificateSigning';
 import { stationRootsPage } from './pages/stationRoots';
 import { ocpiPage }               from './pages/ocpi';
+import { ocpiServerPage }         from './pages/ocpiServer';
 import { partnersPage }           from './pages/partners';
 import { locationsPage }          from './pages/locations';
 import { roamingDataPages }       from './pages/roamingData';
@@ -65,6 +66,7 @@ startNode({
             { path: '/configuration/ocpp-server/signing',       label: 'Certificate signing', icon: 'fa-file-signature',    permission: [ 'stations:read' ]     },
             { path: '/configuration/ocpp-server/roots',         label: 'Station roots',       icon: 'fa-anchor',            permission: [ 'stations:read' ]     },
             { path: '/configuration/ocpi',                      label: 'OCPI',                icon: 'fa-plug',              permission: [ 'roaming:read' ]      },
+            { path: '/configuration/ocpi-server',               label: 'EMSPs that connect',  icon: 'fa-plug-circle-check', permission: [ 'roaming:read' ]      },
             { path: '/configuration/ocpi/partners',             label: 'Roaming partners',    icon: 'fa-handshake',         permission: [ 'roaming:read' ]      },
             { path: '/configuration/ocpi/locations',            label: 'Locations',           icon: 'fa-map-location-dot',  permission: [ 'locations:read' ]    }
         ]),
@@ -141,6 +143,7 @@ startNode({
         '/configuration/connections':               connectionsPage,
 
         '/configuration/ocpi':                      ocpiPage,
+        '/configuration/ocpi-server':               ocpiServerPage,
         '/configuration/ocpi/partners':             partnersPage,
         '/configuration/ocpi/locations':            locationsPage,
 
