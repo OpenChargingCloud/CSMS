@@ -27,6 +27,7 @@ using org.GraphDefined.Vanaheimr.Aegir;
 using org.GraphDefined.Vanaheimr.Hermod.HTTP;
 
 using cloud.charging.open.protocols.OCPI;
+using cloud.charging.open.protocols.WWCP.NetworkingNode;
 using cloud.charging.open.protocols.WWCP.Node;
 using cloud.charging.open.protocols.WWCP.Node.Logging;
 
@@ -326,6 +327,23 @@ namespace cloud.charging.open.CSMS
                         _        => throw new InvalidOperationException($"'{version}' is not an OCPI version this CSMS speaks.")
                     }
                 );
+
+            }
+
+            // What the EMSPs ask over their lines of OCPI - a command, as a
+            // connector to unlock -, answered by the version the line speaks.
+            // The networking node of OCPI is built before, with the stores of
+            // the connections (see CSMS.Connecting.cs).
+            // Who asks is the EMSP whose connection the line is, written down
+            // here; a line of no connection of an EMSP is refused before
+            // anything is asked of it (see EMSPOf).
+            if (ocpiNetworkingNode is not null)
+            {
+
+                ocpiNetworkingNode.Messaging.PartyOf = EMSPOf;
+
+                foreach (var version in ocpiVersions)
+                    version.AnswerOverTheLine(ocpiNetworkingNode.Messaging);
 
             }
 
@@ -719,6 +737,12 @@ namespace cloud.charging.open.CSMS
         /// it. What is asked for here is the least OCPI insists on - an
         /// address, a place on the map and a time zone - because a location
         /// that cannot be found is a location a driver is not sent to.
+        ///
+        /// And, where the version keeps them, which charging stations stand
+        /// there: "stations": ["CS001", "CS002"], by the names they connect to
+        /// this CSMS under. Their EVSEs become the location's as the stations
+        /// say how they stand (see CSMS.EVSEs.cs); the names themselves are
+        /// kept here, and are nothing a partner is sent.
         /// </remarks>
         public async Task<OCPIOperationResult> AddLocationAsync(JObject JSON)
         {
@@ -807,6 +831,41 @@ namespace cloud.charging.open.CSMS
 
             #endregion
 
+            #region The charging stations that stand there
+
+            // Optional: a location may be published before its stations are
+            // up. Null as well as left out, as with the coordinates.
+            var stations = new List<NetworkingNode_Id>();
+
+            if (JSON["stations"] is { Type: not JTokenType.Null } stationsJSON)
+            {
+
+                if (stationsJSON is not JArray stationsArray)
+                    return OCPIOperationResult.Failed("'stations' must be a list of the names the charging stations connect under, e.g. [\"CS001\", \"CS002\"].");
+
+                foreach (var station in stationsArray)
+                {
+
+                    var stationText = station.Type == JTokenType.String
+                                          ? station.Value<String>()?.Trim()
+                                          : null;
+
+                    if (!NetworkingNode_Id.TryParse(stationText ?? "", out var stationId))
+                        return OCPIOperationResult.Failed($"'{station}' in 'stations' is not the name of a charging station.");
+
+                    if (!stations.Contains(stationId))
+                        stations.Add(stationId);
+
+                }
+
+                if (stations.Count > 0 && !version.KeepsStations)
+                    return OCPIOperationResult.Failed($"A location of OCPI {version.Label} is a place on a map, and its EVSEs are not those of charging stations: 'stations' are kept on " +
+                                                      $"{String.Join(", ", ocpiVersions.Where(other => other.KeepsStations).Select(other => other.Label).DefaultIfEmpty("no version"))}.");
+
+            }
+
+            #endregion
+
             var spec = new LocationSpec(
                            locationId,
                            name,
@@ -816,7 +875,8 @@ namespace cloud.charging.open.CSMS
                            country,
                            new GeoCoordinate(Latitude.Parse(latitude), Longitude.Parse(longitude)),
                            timeZone,
-                           JSON.Value<Boolean?>("publish") ?? true
+                           JSON.Value<Boolean?>("publish") ?? true,
+                           stations
                        );
 
             var error = await version.AddLocation(spec);
@@ -824,13 +884,18 @@ namespace cloud.charging.open.CSMS
             if (error is not null)
                 return OCPIOperationResult.Failed(error);
 
-            Log.Notice($"The location '{locationId}' ('{name}', {city}) is published on OCPI {version.Label}.", "ocpi", "locations");
+            Log.Notice($"The location '{locationId}' ('{name}', {city}) is published on OCPI {version.Label}" +
+                       (stations.Count > 0
+                            ? $", with the charging station{(stations.Count == 1 ? "" : "s")} {String.Join(", ", stations.Select(station => $"'{station}'"))}."
+                            : "."),
+                       "ocpi", "locations");
 
             return OCPIOperationResult.Ok(
                        $"The location '{locationId}' is published on OCPI {version.Label}.",
                        new JObject(
-                           new JProperty("id",       locationId.ToString()),
-                           new JProperty("version",  version.Label)
+                           new JProperty("id",        locationId.ToString()),
+                           new JProperty("version",   version.Label),
+                           new JProperty("stations",  new JArray(version.StationsAt(locationId).Select(station => station.ToString())))
                        )
                    );
 

@@ -25,6 +25,8 @@ using cloud.charging.open.protocols.OCPI.Node;
 using cloud.charging.open.protocols.OCPI.Transport;
 using cloud.charging.open.protocols.WWCP.NetworkingNode;
 
+using ConnectionType = cloud.charging.open.protocols.WWCP.Node.Connections.ConnectionType;
+
 #endregion
 
 namespace cloud.charging.open.CSMS
@@ -94,6 +96,28 @@ namespace cloud.charging.open.CSMS
         #endregion
 
 
+        #region EMSPOf(Line)
+
+        /// <summary>
+        /// The party at the far end of a line of OCPI: that of the connection
+        /// of the EMSP it is - one that comes in, by the name the EMSP came
+        /// under, one this CSMS makes, by the name it gave the far end -, of
+        /// the version the line speaks; or null, and what it asks is refused.
+        /// </summary>
+        /// <param name="Line">A line of OCPI.</param>
+        public OCPIParty? EMSPOf(OCPIMessageLine Line)
+
+            => Connections?.Connections.FirstOrDefault(connection => connection.OCPIVersion is not null &&
+                                                                     connection.OCPIVersion == Line.Version &&
+                                                                     (connection.Inbound
+                                                                          ? connection.InboundName == Line.FarEnd.ToString() || NextHopOf(connection) == Line.FarEnd
+                                                                          : NextHopOf(connection) == Line.FarEnd)) is { } connection
+
+                   ? OCPIPartnerLines.PartyOf(connection)
+                   : null;
+
+        #endregion
+
         #region OCPILineTo(Party, Version)
 
         /// <summary>
@@ -111,6 +135,35 @@ namespace cloud.charging.open.CSMS
             => ocpiNetworkingNode is not null && Connections is not null
                    ? OCPIPartnerLines.LineTo(ocpiNetworkingNode.Messaging, Connections.Connections, Party, Version)
                    : null;
+
+        #endregion
+
+        #region OCPIPartnersOnLines(Version)
+
+        /// <summary>
+        /// The OCPI parties of the EMSPs that are written down as connections of
+        /// the given version of OCPI - that connect to this CSMS, or that this
+        /// CSMS connects to -, whether their line is up at the moment or not.
+        /// </summary>
+        /// <remarks>
+        /// What is pushed to the roaming partners goes to these as well: an
+        /// EMSP that speaks to this CSMS over its line alone need not be a
+        /// roaming partner of the OCPI library, with a token and a versions
+        /// URL, to be told.
+        /// </remarks>
+        /// <param name="Version">The version of OCPI: "2.3.0".</param>
+        public IEnumerable<Party_Idv3> OCPIPartnersOnLines(String Version)
+
+            => Connections is null
+                   ? []
+                   : Connections.Connections.
+                                 Where   (connection => connection.ConnectionType == ConnectionType.EMSP &&
+                                                        connection.OCPIVersion    == Version).
+                                 Select  (OCPIPartnerLines.PartyOf).
+                                 Where   (party      => party is not null).
+                                 Select  (party      => party!.Id).
+                                 Distinct().
+                                 ToArray ();
 
         #endregion
 

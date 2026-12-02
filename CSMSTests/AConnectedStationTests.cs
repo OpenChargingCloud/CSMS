@@ -56,6 +56,12 @@ namespace cloud.charging.open.CSMS.Tests
         private Task?                     loop;
 
         /// <summary>
+        /// One frame at a time on the WebSocket: the answers of the loop and
+        /// the CALLs of a test.
+        /// </summary>
+        private readonly SemaphoreSlim    sending = new (1, 1);
+
+        /// <summary>
         /// Every CALL the station got, in its order.
         /// </summary>
         protected readonly ConcurrentQueue<JArray>  Calls  = new();
@@ -183,11 +189,45 @@ namespace cloud.charging.open.CSMS.Tests
                     answers = [ new JArray(4, "{id}", "NotImplemented", "", new JObject()) ];
 
                 foreach (var answer in answers)
-                    await station.SendAsync(Encoding.UTF8.GetBytes(answer.ToString(Newtonsoft.Json.Formatting.None).Replace("\"{id}\"", $"\"{id}\"")),
-                                            WebSocketMessageType.Text,
-                                            true,
-                                            stop.Token);
+                    await Send(answer.ToString(Newtonsoft.Json.Formatting.None).Replace("\"{id}\"", $"\"{id}\""));
 
+            }
+
+        }
+
+        #endregion
+
+        #region (protected) SendToTheCSMS(Frame)
+
+        /// <summary>
+        /// What the station says by itself: a CALL of its own - a
+        /// StatusNotification, say. What the CSMS answers it is not waited
+        /// for: the loop passes over it.
+        /// </summary>
+        /// <param name="Frame">The frame, as OCPP-J writes it.</param>
+        protected Task SendToTheCSMS(JArray Frame)
+
+            => Send(Frame.ToString(Newtonsoft.Json.Formatting.None));
+
+        #endregion
+
+        #region (private) Send(Text)
+
+        private async Task Send(String Text)
+        {
+
+            await sending.WaitAsync(stop.Token);
+
+            try
+            {
+                await station!.SendAsync(Encoding.UTF8.GetBytes(Text),
+                                         WebSocketMessageType.Text,
+                                         true,
+                                         stop.Token);
+            }
+            finally
+            {
+                sending.Release();
             }
 
         }

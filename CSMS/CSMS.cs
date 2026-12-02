@@ -406,6 +406,11 @@ namespace cloud.charging.open.CSMS
             // fills, and the three tokens it accepts for testing.
             BuildAuthorization();
 
+            // How the EVSEs of the stations stand, to the EVSEs of the
+            // locations they stand at, and from there to the roaming partners
+            // (see CSMS.EVSEs.cs).
+            BuildEVSEStatus();
+
             #endregion
 
             #region The server the charging stations connect to

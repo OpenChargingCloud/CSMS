@@ -24,6 +24,8 @@ using org.GraphDefined.Vanaheimr.Aegir;
 using org.GraphDefined.Vanaheimr.Hermod.HTTP;
 
 using cloud.charging.open.protocols.OCPI;
+using cloud.charging.open.protocols.OCPI.Transport;
+using cloud.charging.open.protocols.WWCP.NetworkingNode;
 
 #endregion
 
@@ -97,6 +99,10 @@ namespace cloud.charging.open.CSMS.OCPI
     /// would be an editor for a file format rather than a charge point
     /// operator. What is here is what a partner needs to find the place and
     /// show it on a map.
+    ///
+    /// And which of this operator's charging stations stand there: not part of
+    /// what a partner is sent, but what makes the station's EVSEs the
+    /// location's - see <see cref="OCPIVersion.KeepsStations"/>.
     /// </remarks>
     /// <param name="Id">The location's identification, e.g. "LOC0001".</param>
     /// <param name="Name">What the place is called.</param>
@@ -107,15 +113,17 @@ namespace cloud.charging.open.CSMS.OCPI
     /// <param name="Coordinates">Where it is.</param>
     /// <param name="TimeZone">The IANA time zone it is in, e.g. "Europe/Berlin".</param>
     /// <param name="Publish">Whether partners may show it to anybody, or only to a driver who is already there.</param>
-    public sealed record LocationSpec(Location_Id    Id,
-                                      String         Name,
-                                      String         Address,
-                                      String         City,
-                                      String         PostalCode,
-                                      Country        Country,
-                                      GeoCoordinate  Coordinates,
-                                      String         TimeZone,
-                                      Boolean        Publish);
+    /// <param name="Stations">The charging stations that stand there, by the names they connect to this CSMS under; none, where the location is only a place on a map so far.</param>
+    public sealed record LocationSpec(Location_Id                       Id,
+                                      String                            Name,
+                                      String                            Address,
+                                      String                            City,
+                                      String                            PostalCode,
+                                      Country                           Country,
+                                      GeoCoordinate                     Coordinates,
+                                      String                            TimeZone,
+                                      Boolean                           Publish,
+                                      IReadOnlyList<NetworkingNode_Id>  Stations);
 
     #endregion
 
@@ -426,6 +434,56 @@ namespace cloud.charging.open.CSMS.OCPI
                                                             String             UID,
                                                             TimeSpan           Timeout,
                                                             CancellationToken  CancellationToken);
+
+        #endregion
+
+        #region The charging stations behind the locations
+
+        /// <summary>
+        /// Whether this version knows which charging stations stand at which
+        /// location - and so turns how their EVSEs stand into the EVSEs of the
+        /// location its partners are shown, and the commands of its partners
+        /// into commands to the stations. False, where a location of this
+        /// version is a place on a map and nothing more.
+        /// </summary>
+        public virtual Boolean  KeepsStations
+            => false;
+
+        /// <summary>
+        /// The charging stations that stand at a location, by the names they
+        /// connect under; none, where nobody named any, or this version keeps
+        /// none.
+        /// </summary>
+        /// <param name="Id">The location.</param>
+        public virtual IReadOnlyList<NetworkingNode_Id>  StationsAt(Location_Id Id)
+            => [];
+
+        /// <summary>
+        /// A connector of an EVSE of a charging station stands otherwise now -
+        /// as the station said in a StatusNotification, in the words of OCPI:
+        /// where the station stands at a location of this version, the EVSE of
+        /// that location is changed, and its roaming partners are told.
+        /// Nothing, where this version keeps no stations.
+        /// </summary>
+        /// <param name="Station">The charging station, by the name it connects under.</param>
+        /// <param name="EVSEId">The EVSE of the station, as OCPP counts them: from 1.</param>
+        /// <param name="ConnectorId">The connector of that EVSE, as OCPP counts them: from 1.</param>
+        /// <param name="Status">How it stands, in the words of OCPI.</param>
+        public virtual Task  EVSEStatusChanged(NetworkingNode_Id  Station,
+                                               UInt16             EVSEId,
+                                               Byte               ConnectorId,
+                                               StatusType         Status)
+
+            => Task.CompletedTask;
+
+        /// <summary>
+        /// Answer what EMSPs ask of this version over the lines of OCPI - a
+        /// WebSocket or SSH - of this CSMS: nothing, where the version has no
+        /// messages of its own to answer.
+        /// </summary>
+        /// <param name="Messaging">OCPI as messages over the lines of this CSMS.</param>
+        public virtual void  AnswerOverTheLine(OCPIMessaging Messaging)
+        { }
 
         #endregion
 

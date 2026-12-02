@@ -17,14 +17,21 @@
 
 #region Usings
 
+using System.Diagnostics.CodeAnalysis;
+using System.Text.RegularExpressions;
+
 using Newtonsoft.Json.Linq;
 
 using org.GraphDefined.Vanaheimr.Illias;
 
 using cloud.charging.open.protocols.OCPI;
+using cloud.charging.open.protocols.OCPI.Transport;
+using cloud.charging.open.protocols.WWCP.NetworkingNode;
 using cloud.charging.open.protocols.WWCP.Node.Logging;
 
-using V = cloud.charging.open.protocols.OCPIv2_3_0;
+using V        = cloud.charging.open.protocols.OCPIv2_3_0;
+using VHTTP    = cloud.charging.open.protocols.OCPIv2_3_0.CPO.HTTP;
+using OCPPv2_1 = cloud.charging.open.protocols.OCPPv2_1;
 
 #endregion
 
@@ -42,14 +49,45 @@ namespace cloud.charging.open.CSMS.OCPI
     /// Offered only where the file asks for it, so that two of these on one
     /// bench meet on the version both sides have been run against. See
     /// <see cref="Configuration.OCPIConfiguration.DefaultVersions"/>.
+    ///
+    /// The one version whose locations are more than a place on a map: it
+    /// knows which charging stations stand at them, shows their EVSEs as the
+    /// stations say they stand, tells its partners whenever that changes, and
+    /// unlocks a connector a partner asks it to (see CSMS.EVSEs.cs).
     /// </remarks>
     public sealed class OCPIv2_3_0 : OCPIVersion
     {
 
         #region Data
 
-        private readonly V.CommonAPI    commonAPI;
-        private readonly V.CPO_HTTPAPI  cpoAPI;
+        /// <summary>
+        /// The file the charging stations at the locations of this version are
+        /// kept in, beside the files of the OCPI library.
+        /// </summary>
+        public const String  StationsFileName   = "ocpi-2.3.0-stations-at-locations.json";
+
+        /// <summary>
+        /// The longest uid an EVSE may have in OCPI: string(36).
+        /// </summary>
+        public const Int32   MaxEVSEUIdLength   = 36;
+
+        /// <summary>
+        /// What an EVSE ID of eMI3 looks like - "DE*GEF*ECS001*1" -, the
+        /// "evse_id" a driver is shown and an EMSP looks an EVSE up by: an
+        /// EVSE whose station is named otherwise has none.
+        /// </summary>
+        private static readonly Regex  eMI3EVSEId  = new ("^[A-Z]{2}\\*?[A-Z0-9]{3}\\*?E[A-Z0-9][A-Z0-9\\*]{0,30}$",
+                                                          RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        private readonly V.CommonAPI          commonAPI;
+        private readonly V.CPO_HTTPAPI        cpoAPI;
+        private readonly StationsAtLocations  stations;
+
+        /// <summary>
+        /// One change of an EVSE at a time, and the partners told of it before
+        /// the next: in the order the stations said it.
+        /// </summary>
+        private readonly SemaphoreSlim        evseLock   = new (1, 1);
 
         #endregion
 
@@ -69,6 +107,12 @@ namespace cloud.charging.open.CSMS.OCPI
         /// </summary>
         public V.CPO_HTTPAPI  CPOAPI
             => cpoAPI;
+
+        /// <summary>
+        /// Which charging stations stand at which location of this version.
+        /// </summary>
+        public StationsAtLocations  StationsAtLocations
+            => stations;
 
         #endregion
 
@@ -120,6 +164,13 @@ namespace cloud.charging.open.CSMS.OCPI
                             DisableLogging:            true
 
                         );
+
+            // Beside the library's files, and read back at the start, as they
+            // are: a station that was named at a location yesterday stands
+            // there today.
+            stations  = new StationsAtLocations(Path.Combine(Directory, StationsFileName));
+            stations.OnNotice += (level, message) => CSMS.Log.Log(level, message, "ocpi", "locations");
+            stations.Load();
 
             WireEvents();
 
@@ -175,6 +226,16 @@ namespace cloud.charging.open.CSMS.OCPI
             // operator's locations.
             commonAPI.OnTokenStatusAdded    += tokenStatus => { LogToken(tokenStatus, "pushed");  return Task.CompletedTask; };
             commonAPI.OnTokenStatusChanged  += tokenStatus => { LogToken(tokenStatus, "changed"); return Task.CompletedTask; };
+
+            #endregion
+
+            #region The commands of the partners
+
+            // A connector a partner asks to have unlocked, over HTTP - POSTed
+            // to the commands module - or over its line (see AnswerOverTheLine):
+            // the library answers ACCEPTED at once, and sends what comes of it
+            // after, as OCPI has it.
+            cpoAPI.OnUnlockConnectorCommand += (remotePartyId, from, to, command) => UnlockConnector(remotePartyId, command);
 
             #endregion
 
@@ -334,8 +395,17 @@ namespace cloud.charging.open.CSMS.OCPI
 
         #region What this operator publishes
 
+        /// <summary>
+        /// The charging locations of this operator, as the library writes
+        /// them - and, in front, the charging stations that stand there, which
+        /// is for the page and not for a partner.
+        /// </summary>
         public override IEnumerable<JObject> Locations
-            => commonAPI.GetLocations(CSMS.PartyId).Select(location => WithVersion(location.ToJSON()));
+
+            => commonAPI.GetLocations(CSMS.PartyId).Select(location => WithVersion(
+                                                                           location.ToJSON(),
+                                                                           new JProperty("stations", new JArray(stations.At(location.Id).Select(station => station.ToString())))
+                                                                       ));
 
         public override IEnumerable<JObject> Tariffs
             => commonAPI.GetTariffs  (CSMS.PartyId).Select(tariff   => WithVersion(tariff.  ToJSON()));
@@ -374,6 +444,10 @@ namespace cloud.charging.open.CSMS.OCPI
             if (!result.IsSuccess)
                 return result.ErrorResponse ?? "The library declined to add the location and did not say why.";
 
+            // Before it is pushed: a station that says how it stands the moment
+            // after is a station of this location.
+            stations.Set(Spec.Id, Spec.Stations);
+
             await PushToPartners(Spec.Id);
 
             return null;
@@ -391,7 +465,541 @@ namespace cloud.charging.open.CSMS.OCPI
 
             var result = await commonAPI.RemoveLocation(location);
 
+            if (result.IsSuccess)
+                stations.Remove(Id);
+
             return result.IsSuccess;
+
+        }
+
+        #endregion
+
+        #region The charging stations behind the locations
+
+        public override Boolean KeepsStations
+            => true;
+
+        public override IReadOnlyList<NetworkingNode_Id> StationsAt(Location_Id Id)
+            => stations.At(Id);
+
+
+        #region (static) EVSEUIdOf(Station, EVSEId)
+
+        /// <summary>
+        /// The uid of the EVSE of OCPI that the given EVSE of a charging station
+        /// is: "CS001-1".
+        /// </summary>
+        /// <param name="Station">The charging station, by the name it connects under.</param>
+        /// <param name="EVSEId">The EVSE of the station, as OCPP counts them: from 1.</param>
+        public static String EVSEUIdOf(NetworkingNode_Id  Station,
+                                       UInt16             EVSEId)
+
+            => $"{Station}-{EVSEId}";
+
+        #endregion
+
+        #region EVSEIdOf(Station, EVSEId)
+
+        /// <summary>
+        /// The EVSE ID of eMI3 a driver is shown for the given EVSE of a
+        /// charging station - "DE*GEF*ECS001*1", of this operator's country
+        /// code and party -, or null where the station's name does not make
+        /// one: it may hold letters and digits alone.
+        /// </summary>
+        /// <param name="Station">The charging station, by the name it connects under.</param>
+        /// <param name="EVSEId">The EVSE of the station, as OCPP counts them: from 1.</param>
+        public EVSE_Id? EVSEIdOf(NetworkingNode_Id  Station,
+                                 UInt16             EVSEId)
+        {
+
+            var text = $"{CSMS.PartyId.CountryCode}*{CSMS.PartyId.PartyId}*E{Station}*{EVSEId}";
+
+            return eMI3EVSEId.IsMatch(text) && EVSE_Id.TryParse(text, out var evseId)
+                       ? evseId
+                       : null;
+
+        }
+
+        #endregion
+
+        #region (static) NewConnector(ConnectorId, At)
+
+        /// <summary>
+        /// A connector of OCPI for a connector of OCPP: what OCPP does not say
+        /// of it, and OCPI asks, is what the charging stations of this bench
+        /// are - a socket of type 2, three phases of 230 V and 32 A, 22 kW.
+        /// </summary>
+        /// <param name="ConnectorId">The connector, as OCPP counts them: from 1.</param>
+        /// <param name="At">When it was first heard of.</param>
+        public static V.Connector NewConnector(Byte            ConnectorId,
+                                               DateTimeOffset  At)
+
+            => new (
+                   Connector_Id.Parse(ConnectorId.ToString()),
+                   ConnectorType.IEC_62196_T2,
+                   ConnectorFormats.SOCKET,
+                   PowerTypes.AC_3_PHASE,
+                   Volt.  FromV (230),
+                   Ampere.FromA (32),
+                   Watt.  FromKW(22),
+                   Created:      At,
+                   LastUpdated:  At
+               );
+
+        #endregion
+
+        #region EVSEStatusChanged(Station, EVSEId, ConnectorId, Status)
+
+        /// <summary>
+        /// A connector of an EVSE of a charging station stands otherwise now.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// Where the station stands at a location of this version, its EVSE is
+        /// the location's EVSE "{station}-{evse}". One that is not there yet is
+        /// added, with the connector, as is a connector the EVSE does not have
+        /// yet - and the whole location is sent to the partners again, as a new
+        /// EVSE is more than a status. An EVSE that is there, with its
+        /// connector, has its status changed, and only that is sent: a PATCH
+        /// of the EVSE, or the message PatchEVSE over a partner's line.
+        /// </para>
+        /// <para>
+        /// The status of an EVSE is that of the connector last heard of: OCPI
+        /// has a status per EVSE, OCPP one per connector, and a station of
+        /// this bench says the same of every connector of an EVSE. A status
+        /// said again is nothing to tell anybody.
+        /// </para>
+        /// </remarks>
+        public override async Task EVSEStatusChanged(NetworkingNode_Id  Station,
+                                                     UInt16             EVSEId,
+                                                     Byte               ConnectorId,
+                                                     StatusType         Status)
+        {
+
+            // A station at no location: nothing a partner is shown.
+            var locationIds = stations.LocationsOf(Station);
+
+            if (locationIds.Count == 0)
+                return;
+
+            var uidText = EVSEUIdOf(Station, EVSEId);
+
+            if (uidText.Length > MaxEVSEUIdLength || !EVSE_UId.TryParse(uidText, out var uid))
+            {
+                CSMS.Log.Warning($"The EVSE {EVSEId} of '{Station}' cannot be an EVSE of OCPI {Label}: '{uidText}' is no uid of one, which has at most {MaxEVSEUIdLength} characters.", "ocpi", "locations", "station");
+                return;
+            }
+
+            await evseLock.WaitAsync();
+
+            try
+            {
+
+                V.Location? location = null;
+
+                foreach (var locationId in locationIds)
+                    if (commonAPI.TryGetLocation(CSMS.PartyId, locationId, out location))
+                        break;
+
+                if (location is null)
+                    return;
+
+                var now          = CSMS.TimeProvider.GetUtcNow();
+                var connectorId  = Connector_Id.Parse(ConnectorId.ToString());
+
+                #region An EVSE not heard of before, or a connector of it
+
+                if (!location.TryGetEVSE(uid, out var evse) ||
+                    !evse.TryGetConnector(connectorId, out _))
+                {
+
+                    V.EVSE? changed;
+                    String  what;
+
+                    if (evse is null)
+                    {
+
+                        changed  = new V.EVSE(
+                                       uid,
+                                       Status,
+                                       [ NewConnector(ConnectorId, now) ],
+                                       EVSEId:       EVSEIdOf(Station, EVSEId),
+                                       Created:      now,
+                                       LastUpdated:  now
+                                   );
+
+                        what     = $"is new, and {Status}";
+
+                    }
+                    else
+                    {
+
+                        var lastUpdated  = Later(now, evse.LastUpdated);
+                        var builder      = evse.ToBuilder();
+
+                        builder.Connectors.Add(NewConnector(ConnectorId, lastUpdated));
+                        builder.Status       = Status;
+                        builder.LastUpdated  = lastUpdated;
+
+                        changed  = builder.ToImmutable(out _);
+                        what     = $"has the connector '{connectorId}' now, and is {Status}";
+
+                    }
+
+                    if (changed is null)
+                        return;
+
+                    var added = await commonAPI.AddOrUpdateEVSE(location, changed);
+
+                    if (!added.IsSuccess)
+                    {
+                        CSMS.Log.Warning($"The EVSE '{uid}' at '{location.Id}' could not be changed (OCPI {Label}): {added.ErrorResponse ?? "the library did not say why"}", "ocpi", "locations", "station");
+                        return;
+                    }
+
+                    CSMS.Log.Notice($"The EVSE '{uid}' at '{location.Id}' {what} (OCPI {Label}).", "ocpi", "locations", "station");
+
+                    await PushToPartners(location.Id);
+
+                    return;
+
+                }
+
+                #endregion
+
+                #region An EVSE that stands otherwise now
+
+                if (evse.Status == Status)
+                    return;
+
+                var patch = new JObject(
+                                new JProperty("status",        Status.ToString()),
+                                new JProperty("last_updated",  Later(now, evse.LastUpdated).ToISO8601())
+                            );
+
+                var patched = await commonAPI.TryPatchEVSE(location, evse, patch);
+
+                if (!patched.IsSuccess)
+                {
+                    CSMS.Log.Warning($"The EVSE '{uid}' at '{location.Id}' could not be changed to {Status} (OCPI {Label}): {patched.ErrorResponse ?? "the library did not say why"}", "ocpi", "locations", "station");
+                    return;
+                }
+
+                CSMS.Log.Notice($"The EVSE '{uid}' at '{location.Id}' is {Status} now (OCPI {Label}).", "ocpi", "locations", "station");
+
+                var locationOf = location.Id;
+
+                await TellThePartners(
+                          $"The status of the EVSE '{uid}' at '{locationOf}'",
+                          destination => V.LocationMessages.SendPatchEVSE(
+                                             CSMS.OCPINetworkingNode.Messaging,
+                                             destination,
+                                             CSMS.PartyId,
+                                             locationOf,
+                                             uid,
+                                             patch
+                                         ),
+                          async client => {
+
+                              var response = await client.PatchEVSE(
+                                                       CSMS.PartyId.CountryCode,
+                                                       CSMS.PartyId.PartyId,
+                                                       locationOf,
+                                                       uid,
+                                                       patch
+                                                   );
+
+                              return response.StatusCode == StatusCode.Success
+                                         ? null
+                                         : $"{response.StatusCode} {response.StatusMessage}".Trim();
+
+                          }
+                      );
+
+                #endregion
+
+            }
+            finally
+            {
+                evseLock.Release();
+            }
+
+        }
+
+        #endregion
+
+        #region (private static) Later(Now, Before)
+
+        /// <summary>
+        /// Now - or, where the clock has not moved on since the last change, a
+        /// millisecond after it: the library takes a change only when it is
+        /// newer, to the millisecond, than what it has.
+        /// </summary>
+        private static DateTimeOffset Later(DateTimeOffset  Now,
+                                            DateTimeOffset  Before)
+
+            => Now > Before.AddMilliseconds(1)
+                   ? Now
+                   : Before.AddMilliseconds(1);
+
+        #endregion
+
+        #endregion
+
+        #region The commands of the partners
+
+        #region (static) ResultOf(UnlockStatus)
+
+        /// <summary>
+        /// What an EMSP is told of the connector it asked to have unlocked, by
+        /// what the charging station answered: Unlocked is ACCEPTED,
+        /// UnlockFailed FAILED, and an ongoing transaction or a connector the
+        /// station does not know REJECTED.
+        /// </summary>
+        /// <param name="UnlockStatus">What the station answered the UnlockConnector.</param>
+        public static V.CommandResultTypes ResultOf(OCPPv2_1.UnlockStatus UnlockStatus)
+
+            => UnlockStatus switch {
+                   OCPPv2_1.UnlockStatus.Unlocked                      => V.CommandResultTypes.ACCEPTED,
+                   OCPPv2_1.UnlockStatus.UnlockFailed                  => V.CommandResultTypes.FAILED,
+                   OCPPv2_1.UnlockStatus.OngoingAuthorizedTransaction  => V.CommandResultTypes.REJECTED,
+                   OCPPv2_1.UnlockStatus.UnknownConnector              => V.CommandResultTypes.REJECTED,
+                   _                                                   => V.CommandResultTypes.FAILED
+               };
+
+        #endregion
+
+        #region (private) TryFindStation(LocationId, EVSEUId, ConnectorId, out Station, out EVSEId, out Why)
+
+        /// <summary>
+        /// The charging station, and its EVSE, behind an EVSE of a location of
+        /// this operator - or why there is none.
+        /// </summary>
+        private Boolean TryFindStation(Location_Id                                   LocationId,
+                                       EVSE_UId                                      EVSEUId,
+                                       Connector_Id                                  ConnectorId,
+                                       [NotNullWhen(true)]  out NetworkingNode_Id?   Station,
+                                       out UInt16                                    EVSEId,
+                                       [NotNullWhen(false)] out String?              Why)
+        {
+
+            Station  = null;
+            EVSEId   = 0;
+            Why      = null;
+
+            if (!commonAPI.TryGetLocation(CSMS.PartyId, LocationId, out var location))
+            {
+                Why = $"there is no location '{LocationId}'";
+                return false;
+            }
+
+            if (!location.TryGetEVSE(EVSEUId, out var evse))
+            {
+                Why = $"there is no EVSE '{EVSEUId}' at '{LocationId}'";
+                return false;
+            }
+
+            if (!evse.TryGetConnector(ConnectorId, out _))
+            {
+                Why = $"the EVSE '{EVSEUId}' has no connector '{ConnectorId}'";
+                return false;
+            }
+
+            foreach (var station in stations.At(LocationId))
+            {
+
+                var prefix = $"{station}-";
+                var uid    = EVSEUId.ToString();
+
+                if (uid.StartsWith(prefix, StringComparison.Ordinal) &&
+                    UInt16.TryParse(uid[prefix.Length..], out var evseId) &&
+                    EVSEUIdOf(station, evseId) == uid)
+                {
+                    Station  = station;
+                    EVSEId   = evseId;
+                    return true;
+                }
+
+            }
+
+            Why = $"the EVSE '{EVSEUId}' is of no charging station that stands at '{LocationId}'";
+            return false;
+
+        }
+
+        #endregion
+
+        #region UnlockConnector(From, Command)
+
+        /// <summary>
+        /// A connector a roaming partner asks to have unlocked - UNLOCK_CONNECTOR
+        /// -, sent on to the charging station it is of as an UnlockConnector of
+        /// OCPP 2.1, and what the station answered turned into the result of
+        /// the command.
+        /// </summary>
+        /// <remarks>
+        /// An EVSE or a connector this operator does not have, or one of no
+        /// station, is REJECTED without asking anybody; a station that does
+        /// not answer in time is TIMEOUT, and one that cannot be asked at all
+        /// FAILED.
+        /// </remarks>
+        /// <param name="From">The roaming partner that asks.</param>
+        /// <param name="Command">The command.</param>
+        public async Task<V.CommandResult> UnlockConnector(RemoteParty_Id            From,
+                                                           V.UnlockConnectorCommand  Command)
+        {
+
+            V.CommandResultTypes  result;
+            String                how;
+
+            if (!Byte.TryParse(Command.ConnectorId.ToString(), out var connector) || connector == 0)
+            {
+                result  = V.CommandResultTypes.REJECTED;
+                how     = $"'{Command.ConnectorId}' is no connector of a charging station of this operator";
+            }
+
+            else if (!TryFindStation(Command.LocationId, Command.EVSEUId, Command.ConnectorId, out var station, out var evseId, out var why))
+            {
+                result  = V.CommandResultTypes.REJECTED;
+                how     = why;
+            }
+
+            else
+            {
+
+                var (status, failure, timedOut) = await CSMS.UnlockConnectorAsync(station.Value, evseId, connector);
+
+                if (status is OCPPv2_1.UnlockStatus unlockStatus)
+                {
+                    result  = ResultOf(unlockStatus);
+                    how     = $"the station '{station}' answered {unlockStatus}";
+                }
+                else
+                {
+                    result  = timedOut ? V.CommandResultTypes.TIMEOUT : V.CommandResultTypes.FAILED;
+                    how     = $"the station '{station}' could not be asked: {failure}";
+                }
+
+            }
+
+            CSMS.Log.Log(
+                result == V.CommandResultTypes.ACCEPTED ? LogLevel.Notice : LogLevel.Warning,
+                $"The roaming partner '{From}' asked to unlock the connector '{Command.ConnectorId}' of the EVSE '{Command.EVSEUId}' at '{Command.LocationId}' (OCPI {Label}), and is told {result}: {how}.",
+                "ocpi", "commands", "partner"
+            );
+
+            return new V.CommandResult(result, DisplayTexts.Create(how));
+
+        }
+
+        #endregion
+
+        #region (override) AnswerOverTheLine(Messaging)
+
+        /// <summary>
+        /// The commands of the EMSPs over their lines - the message
+        /// UnlockConnector -, answered as those over HTTP: by
+        /// <see cref="UnlockConnector"/>, and the result sent back over the
+        /// line.
+        /// </summary>
+        /// <param name="Messaging">OCPI as messages over the lines of this CSMS.</param>
+        public override void AnswerOverTheLine(OCPIMessaging Messaging)
+
+            => cpoAPI.AnswerCommandsOverTheLine(Messaging);
+
+        #endregion
+
+        #endregion
+
+        #region (private) Partners()
+
+        /// <summary>
+        /// Everybody what this operator publishes is sent to: the roaming
+        /// partners of the library, and the EMSPs written down as connections
+        /// of this version - the party, the name the log calls it by, and the
+        /// partner of the library, where it is one.
+        /// </summary>
+        private IEnumerable<(Party_Idv3 Party, String Name, V.RemoteParty? Remote)> Partners()
+        {
+
+            var seen = new HashSet<Party_Idv3>();
+
+            foreach (var remote in commonAPI.RemoteParties.ToArray())
+            {
+
+                var party = Party_Idv3.From(remote.Id.CountryCode, remote.Id.PartyId);
+
+                seen.Add(party);
+
+                yield return (party, remote.Id.ToString(), remote);
+
+            }
+
+            foreach (var party in CSMS.OCPIPartnersOnLines(Label))
+                if (seen.Add(party))
+                    yield return (party, party.ToString(Role.EMSP), null);
+
+        }
+
+        #endregion
+
+        #region (private) TellThePartners(What, OverTheLine, OverHTTP)
+
+        /// <summary>
+        /// Send something to every partner there is a way to: over its line of
+        /// OCPI, where it is connected so, and over HTTP otherwise - and say in
+        /// the log how each took it.
+        /// </summary>
+        /// <param name="What">What is sent, as the log names it: "The location 'LOC1'".</param>
+        /// <param name="OverTheLine">Send it over a line, to the given name.</param>
+        /// <param name="OverHTTP">Send it with the given client; why the partner did not take it, or null where it did.</param>
+        private async Task TellThePartners(String                                              What,
+                                           Func<NetworkingNode_Id, Task<OCPIMessageResult>>    OverTheLine,
+                                           Func<VHTTP.CPO2EMSP_HTTPClient, Task<String?>>      OverHTTP)
+        {
+
+            foreach (var (party, name, remote) in Partners().ToArray())
+            {
+
+                var over = "HTTP";
+
+                try
+                {
+
+                    String? refused;
+
+                    if (CSMS.OCPILineTo(party, Label) is (var destination, var line))
+                    {
+
+                        over     = line.Subprotocol ?? $"its line of OCPI {Label}";
+
+                        var result = await OverTheLine(destination);
+
+                        refused  = result.IsAnswer
+                                       ? null
+                                       : $"{result.ErrorCode} {result.Description}".Trim();
+
+                    }
+
+                    // No token and no versions URL of theirs yet: nowhere to send it.
+                    else if (remote is not null && cpoAPI.GetEMSPClient(remote) is { } client)
+                        refused  = await OverHTTP(client);
+
+                    else
+                        continue;
+
+                    if (refused is null)
+                        CSMS.Log.Info   ($"{What} was sent to '{name}' over {over} on OCPI {Label}.", "ocpi", "locations", "partner");
+                    else
+                        CSMS.Log.Warning($"{What} was not taken by '{name}' over {over} on OCPI {Label}: {refused}", "ocpi", "locations", "partner");
+
+                }
+                catch (Exception e)
+                {
+                    CSMS.Log.Warning($"{What} could not be sent to '{name}' over {over} on OCPI {Label}: {e.Message}", "ocpi", "locations", "partner");
+                }
+
+            }
 
         }
 
@@ -412,39 +1020,35 @@ namespace cloud.charging.open.CSMS.OCPI
         /// was done here: it is sent everything again when it is registered
         /// with. A location taken away here is not taken back from a partner,
         /// because OCPI has no way to: it would have to be marked as removed.
+        ///
+        /// Over the partner's line of OCPI, where it is connected so - the
+        /// message PutLocation -, and over HTTP otherwise; an EMSP that is
+        /// connected so and no partner of the library is sent it as well.
+        /// With its EVSEs, as the charging stations there said they stand.
         /// </remarks>
         private async Task PushToPartners(Location_Id Id)
         {
 
-            if (commonAPI.GetLocations(CSMS.PartyId).FirstOrDefault(location => location.Id == Id) is not { } location)
+            if (!commonAPI.TryGetLocation(CSMS.PartyId, Id, out var location))
                 return;
 
-            foreach (var party in commonAPI.RemoteParties.ToArray())
-            {
+            await TellThePartners(
+                      $"The location '{Id}'",
+                      destination => V.LocationMessages.SendPutLocation(
+                                         CSMS.OCPINetworkingNode.Messaging,
+                                         destination,
+                                         location
+                                     ),
+                      async client => {
 
-                var client = cpoAPI.GetEMSPClient(party);
+                          var response = await client.PutLocation(location);
 
-                // No token and no versions URL of theirs yet: nowhere to send it.
-                if (client is null)
-                    continue;
+                          return response.StatusCode == StatusCode.Success
+                                     ? null
+                                     : $"{response.StatusCode} {response.StatusMessage}".Trim();
 
-                try
-                {
-
-                    var response = await client.PutLocation(location);
-
-                    if (response.StatusCode == StatusCode.Success)
-                        CSMS.Log.Info   ($"The location '{Id}' was sent to '{party.Id}' on OCPI {Label}.", "ocpi", "locations", "partner");
-                    else
-                        CSMS.Log.Warning($"The location '{Id}' was not taken by '{party.Id}' on OCPI {Label}: {response.StatusCode} {response.StatusMessage}", "ocpi", "locations", "partner");
-
-                }
-                catch (Exception e)
-                {
-                    CSMS.Log.Warning($"The location '{Id}' could not be sent to '{party.Id}' on OCPI {Label}: {e.Message}", "ocpi", "locations", "partner");
-                }
-
-            }
+                      }
+                  );
 
         }
 

@@ -211,6 +211,24 @@ line speaks it. The log says who was asked, how (`over HTTP`,
 `over ocpi2.3.0cbor`) and what it answered, tagged `ocpi` and
 `authorization`, with the last four characters of the card.
 
+A location of OCPI 2.3.0 is published with the charging stations that stand
+there - `"stations": ["CS001", "CS002"]`, by the names they connect under -,
+and they are kept in `ocpi/ocpi-2.3.0-stations-at-locations.json`, never in
+what a partner is sent. The EVSE `n` of such a station is the EVSE `CS001-n` of
+the location (EVSE ID `DE*GEF*ECS001*n`, where the name makes one), made when
+the station first says how it stands, with a connector - a type 2 socket, three
+phases of 230 V and 32 A - per connector it names. Its StatusNotifications are
+the EVSE's status: Available is AVAILABLE, Occupied CHARGING, Reserved
+RESERVED, Unavailable INOPERATIVE, Faulted OUTOFORDER. A new EVSE or connector
+sends the whole location to every partner, a new status only a PATCH of the
+EVSE - over the partner's line of OCPI where it is connected so (the messages
+`PutLocation` and `PatchEVSE`), over HTTP otherwise. An `UNLOCK_CONNECTOR` of a
+partner, over HTTP or its line, is an UnlockConnector of OCPP 2.1 to the
+station: Unlocked is ACCEPTED, UnlockFailed FAILED, an ongoing transaction or
+an unknown connector REJECTED, a station that does not answer in thirty seconds
+TIMEOUT. Locations of 2.1.1 and 2.2.1 stay places on a map, and refuse
+`stations`.
+
 
 ## Certificates, and where they live
 
