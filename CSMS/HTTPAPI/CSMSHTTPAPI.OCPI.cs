@@ -52,12 +52,22 @@ namespace cloud.charging.open.CSMS
         #region (private) RegisterOCPIRoutes()
 
         /// <summary>
-        /// Everything under /v1/configuration/ocpi and /v1/ocpi.
+        /// Everything under /v1/configuration/ocpi, /v1/configuration/ocpi-server
+        /// and /v1/ocpi.
         /// </summary>
         private void RegisterOCPIRoutes()
         {
 
             AddHandler(HTTPPath.Root + "v1/configuration/ocpi",                    GetOCPIConfiguration,  HTTPMethod.GET);
+
+            // The server the EMSPs connect to: OCPI, hosted on the station
+            // port - read and changed as every message server is, with a
+            // right to roaming. Of its own it has only the versions it
+            // offers. Its logins and accepted chains are the station port's,
+            // and stay below /v1/configuration/ocpp-server alone: a right to
+            // roaming is no right to let a charging station in.
+            AddHandler(HTTPPath.Root + "v1/configuration/ocpi-server",             GetOCPIServer,         HTTPMethod.GET);
+            AddHandler(HTTPPath.Root + "v1/configuration/ocpi-server",             PutOCPIServer,         HTTPMethod.PUT);
 
             AddHandler(HTTPPath.Root + "v1/ocpi/partners",                         GetPartners,           HTTPMethod.GET);
             AddHandler(HTTPPath.Root + "v1/ocpi/partners",                         PostPartner,           HTTPMethod.POST);
@@ -93,6 +103,45 @@ namespace cloud.charging.open.CSMS
             return Task.FromResult(
                        JSONResponse(Request, HTTPStatusCode.OK, CSMS.OCPIConfigurationJSON())
                    );
+
+        }
+
+        #endregion
+
+        #region (private) GetOCPIServer(Request) / PutOCPIServer(Request)
+
+        /// <summary>
+        /// GET /api/v1/configuration/ocpi-server: the OCPI server the EMSPs
+        /// connect to, hosted on the station port - as every message server
+        /// is read.
+        /// </summary>
+        private Task<HTTPResponse> GetOCPIServer(HTTPRequest Request)
+        {
+
+            if (CSMS.OCPIServer is { } server)
+                return GetMessageServer(Request, server, CSMSAccess.Roaming);
+
+            if (!TryAuthorize(Request, Permission.Read(CSMSAccess.Roaming), false, out _, out var refused))
+                return Task.FromResult(refused);
+
+            return Task.FromResult(NotChanged(Request, HTTPStatusCode.NotFound, "This CSMS has no station port, so no OCPI server.", false));
+
+        }
+
+        /// <summary>
+        /// PUT /api/v1/configuration/ocpi-server: change it - as every message
+        /// server is changed; hosted, only the versions it offers.
+        /// </summary>
+        private Task<HTTPResponse> PutOCPIServer(HTTPRequest Request)
+        {
+
+            if (CSMS.OCPIServer is { } server)
+                return PutMessageServer(Request, server, CSMSAccess.Roaming, [ "ocpi", "emsp" ]);
+
+            if (!TryAuthorize(Request, Permission.Edit(CSMSAccess.Roaming), true, out _, out var refused))
+                return Task.FromResult(refused);
+
+            return Task.FromResult(NotChanged(Request, HTTPStatusCode.NotFound, "This CSMS has no station port, so no OCPI server.", false));
 
         }
 

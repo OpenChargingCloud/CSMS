@@ -448,6 +448,8 @@ namespace cloud.charging.open.CSMS.Tests
         [TestCase("PATCH",   "api/v1/certificates/c1",                                    "certificates:edit")]
         [TestCase("DELETE",  "api/v1/certificates/c1",                                    "certificates:edit")]
         [TestCase("GET",     "api/v1/configuration/ocpi",                                 "roaming:read")]
+        [TestCase("GET",     "api/v1/configuration/ocpi-server",                          "roaming:read")]
+        [TestCase("PUT",     "api/v1/configuration/ocpi-server",                          "roaming:edit")]
         [TestCase("GET",     "api/v1/ocpi/partners",                                      "roaming:read")]
         [TestCase("POST",    "api/v1/ocpi/partners",                                      "roaming:edit")]
         [TestCase("POST",    "api/v1/ocpi/partners/2.2.1/p1/register",                    "roaming:edit")]
