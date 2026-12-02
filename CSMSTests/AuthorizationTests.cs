@@ -212,14 +212,14 @@ namespace cloud.charging.open.CSMS.Tests
         /// otherwise.
         /// </summary>
         [Test]
-        public void ACardIsWhatItsPartnerSaysItIs()
+        public async Task ACardIsWhatItsPartnerSaysItIs()
         {
 
-            var valid    = CSMS.AuthorizationOf(AValidCard);
-            var lower    = CSMS.AuthorizationOf(AValidCard.ToLowerInvariant());
-            var notValid = CSMS.AuthorizationOf(NotValid);
-            var never    = CSMS.AuthorizationOf(AskedOfItsPartner);
-            var nobodys  = CSMS.AuthorizationOf(NobodysCard);
+            var valid    = await CSMS.AuthorizationOf(AValidCard);
+            var lower    = await CSMS.AuthorizationOf(AValidCard.ToLowerInvariant());
+            var notValid = await CSMS.AuthorizationOf(NotValid);
+            var never    = await CSMS.AuthorizationOf(AskedOfItsPartner);
+            var nobodys  = await CSMS.AuthorizationOf(NobodysCard);
 
             Assert.Multiple(() => {
 
@@ -230,10 +230,11 @@ namespace cloud.charging.open.CSMS.Tests
                 Assert.That(notValid.Status,   Is.EqualTo(AuthorizationStatus.Invalid));
                 Assert.That(notValid.Partner,  Is.EqualTo("DE*GDF"));
 
-                // Its partner's to decide on when it is used, which this CSMS
-                // does not ask yet: not accepted on what was pushed.
+                // Its partner's to decide on when it is used, and the partner
+                // - a client that pushed, and handed out no versions URL - is
+                // nowhere to be asked: not accepted on what was pushed.
                 Assert.That(never.   Status,   Is.EqualTo(AuthorizationStatus.Unknown));
-                Assert.That(never.   Why,      Does.Contain("NEVER"));
+                Assert.That(never.   Why,      Does.Contain("NEVER").And.Contain("could not be asked"));
 
                 Assert.That(nobodys. Status,   Is.EqualTo(AuthorizationStatus.Unknown));
                 Assert.That(nobodys. Partner,  Is.Null);

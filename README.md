@@ -193,6 +193,20 @@ A rule may refuse as well (`"203.0.113.7 => DENY"`), and `"0.0.0.0/0 => ALLOW"`
 with `"::/0 => ALLOW"` switches it off. A rule that is none stops the start
 with why. The log says at every start which rules there are.
 
+A card shown at a charging station - its OCPP Authorize - is decided on by the
+tokens the partners pushed: accepted where a partner's token of that uid is
+valid and allowed, and turned away with what the partner says of it otherwise,
+blocked, expired or no credit. Where a token's whitelist asks for it, its
+partner is asked at the moment the card is used - OCPI real-time
+authorization, a POST to `{uid}/authorize` of the partner's tokens module -
+and its answer is the station's: `NEVER` is always asked, and turned away as
+Unknown where the partner cannot be asked; `ALLOWED_OFFLINE` is asked whenever
+the partner can be, and decided by what it pushed where it cannot. The partner
+is given ten seconds. A card no partner sent is asked of nobody: its uid is not
+handed to partners it is not of. The log says who was asked and what it
+answered, tagged `ocpi` and `authorization`, with the last four characters of
+the card.
+
 
 ## Certificates, and where they live
 

@@ -472,6 +472,50 @@ namespace cloud.charging.open.CSMS.OCPI
 
         #endregion
 
+        #region AskThePartner(CountryCode, PartyId, UID, Timeout, CancellationToken)
+
+        public override async Task<RealTimeAnswer> AskThePartner(CountryCode        CountryCode,
+                                                                 Party_Id           PartyId,
+                                                                 String             UID,
+                                                                 TimeSpan           Timeout,
+                                                                 CancellationToken  CancellationToken)
+        {
+
+            var client = cpoAPI.GetEMSPClient(CountryCode, PartyId);
+
+            // No token and no versions URL of theirs: nowhere to ask.
+            if (client is null)
+                return new RealTimeAnswer(null, $"there is no way to reach {CountryCode}*{PartyId} on OCPI {Label}");
+
+            if (!Token_Id.TryParse(UID, out var tokenId))
+                return new RealTimeAnswer(null, "the card's UID is no OCPI token identification");
+
+            try
+            {
+
+                var response = await client.PostToken(
+                                         tokenId,
+                                         TokenType.RFID,
+                                         From:               CSMS.PartyId,
+                                         To:                 Party_Idv3.From(CountryCode, PartyId),
+                                         RequestTimeout:     Timeout,
+                                         CancellationToken:  CancellationToken
+                                     );
+
+                return response.StatusCode == StatusCode.Success && response.Data is V.AuthorizationInfo info
+                           ? new RealTimeAnswer(info.Allowed.ToString(), null)
+                           : new RealTimeAnswer(null, $"{response.StatusCode} {response.StatusMessage}".Trim());
+
+            }
+            catch (Exception e)
+            {
+                return new RealTimeAnswer(null, e.Message);
+            }
+
+        }
+
+        #endregion
+
         #region Modules
 
         protected override IEnumerable<String> Modules

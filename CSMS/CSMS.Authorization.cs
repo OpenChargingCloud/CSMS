@@ -26,6 +26,9 @@ using cloud.charging.open.protocols.OCPPv2_1;
 using cloud.charging.open.protocols.OCPPv2_1.CS;
 using cloud.charging.open.protocols.OCPPv2_1.CSMS;
 
+using cloud.charging.open.protocols.OCPI;
+using cloud.charging.open.CSMS.OCPI;
+
 #endregion
 
 namespace cloud.charging.open.CSMS
@@ -33,7 +36,9 @@ namespace cloud.charging.open.CSMS
 
     /// <summary>
     /// A charging station's Authorize request, answered with what this
-    /// operator knows of the card: the tokens its roaming partners pushed.
+    /// operator knows of the card: the tokens its roaming partners pushed, and
+    /// - where a partner wants to be asked - what the partner says of it at
+    /// that moment, over OCPI.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -46,14 +51,20 @@ namespace cloud.charging.open.CSMS
     /// The cards this operator knows are the ones its roaming partners sent
     /// over OCPI: nothing here issues a token, as a token this operator made
     /// up would be a card nobody is billed for (see OCPIVersion.Tokens). A
-    /// card is accepted where a partner's token of that uid is valid, is
-    /// allowed, and may be decided on here; what else a partner says of it -
-    /// blocked, expired, no credit - is what the station is told.
+    /// card is accepted where a partner's token of that uid is valid and
+    /// allowed; what else a partner says of it - blocked, expired, no credit
+    /// - is what the station is told.
     /// </para>
     /// <para>
-    /// A token whose whitelist is NEVER is the partner's to decide on at the
-    /// moment it is used, and this CSMS does not ask a partner yet: such a
-    /// card is turned away, and the log says that this is why.
+    /// A token's whitelist says whether its partner is to be asked when it is
+    /// used - OCPI real-time authorization, the OCPP Authorize turned into a
+    /// POST to {uid}/authorize of the partner's tokens module, and its answer
+    /// into the station's: NEVER, always, and the card is turned away where
+    /// the partner cannot be asked; ALLOWED_OFFLINE, whenever the partner can
+    /// be asked, and by what it pushed where it cannot. ALWAYS and ALLOWED
+    /// are decided on here, by what the partner pushed. A card no partner
+    /// sent is asked of nobody: its uid is not handed to partners it is not
+    /// of.
     /// </para>
     /// </remarks>
     public partial class CSMS
@@ -65,7 +76,14 @@ namespace cloud.charging.open.CSMS
         /// How long a charging station may go by the answer it was given,
         /// without asking again.
         /// </summary>
-        public static readonly TimeSpan  AuthorizationCacheTime  = TimeSpan.FromMinutes(15);
+        public static readonly TimeSpan  AuthorizationCacheTime        = TimeSpan.FromMinutes(15);
+
+        /// <summary>
+        /// How long a roaming partner is given to answer, when it is asked
+        /// about a card at the moment it is used: less than a station waits
+        /// for its answer.
+        /// </summary>
+        public static readonly TimeSpan  RealTimeAuthorizationTimeout  = TimeSpan.FromSeconds(10);
 
         #endregion
 
@@ -83,20 +101,23 @@ namespace cloud.charging.open.CSMS
 
         #endregion
 
-        #region AuthorizationOf(UID)
+        #region AuthorizationOf(UID, CancellationToken = default)
 
         /// <summary>
         /// What this operator says of a card: "Accepted", or the OCPP
-        /// authorization status that says why not.
+        /// authorization status that says why not - asking the partner a
+        /// token is of, where its whitelist wants it to be asked.
         /// </summary>
         /// <param name="UID">The card's UID, as a reader reads it.</param>
-        /// <returns>The status, and who the card is of, where a partner's token says so.</returns>
-        public (AuthorizationStatus Status, String? Partner, String? Why) AuthorizationOf(String UID)
+        /// <param name="CancellationToken">A token to cancel asking a partner.</param>
+        /// <returns>The status, who the card is of, where a partner's token says so, and why it was turned away.</returns>
+        public async Task<(AuthorizationStatus Status, String? Partner, String? Why)> AuthorizationOf(String             UID,
+                                                                                                    CancellationToken  CancellationToken   = default)
         {
 
             var tokens = ocpiVersions.
-                             SelectMany(version => version.Tokens).
-                             Where     (token   => String.Equals(token.Value<String>("uid"), UID, StringComparison.OrdinalIgnoreCase)).
+                             SelectMany(version => version.Tokens.Select(token => (Version: version, Token: token))).
+                             Where     (pushed  => String.Equals(pushed.Token.Value<String>("uid"), UID, StringComparison.OrdinalIgnoreCase)).
                              ToArray   ();
 
             if (tokens.Length == 0)
@@ -106,31 +127,19 @@ namespace cloud.charging.open.CSMS
 
             // Two partners' cards of the same uid are two cards: it charges
             // where one of them lets it.
-            foreach (var token in tokens)
+            foreach (var (version, token) in tokens)
             {
 
-                // OCPI 2.1.1 has the party in the URL and not in the token.
-                var partner = token.Value<String>("party_id") is String partyId
-                                  ? $"{token.Value<String>("country_code")}*{partyId}"
-                                  : $"a roaming partner (OCPI {token.Value<String>("version")})";
+                var countryCode  = token.Value<String>("country_code");
+                var partyId      = token.Value<String>("party_id");
+                var partner      = $"{countryCode}*{partyId}";
+                var whitelist    = token.Value<String>("whitelist");
 
-                var (status, why) = token switch {
-
-                    _ when token.Value<Boolean?>("valid") == false
-                        => (AuthorizationStatus.Invalid,  "its token is not valid"),
-
-                    _ when token.Value<String>("whitelist") == "NEVER"
-                        => (AuthorizationStatus.Unknown,  "its token is the partner's to decide on when it is used (whitelist NEVER), and this CSMS does not ask a partner yet"),
-
-                    _   => token.Value<String>("status") switch {
-                               "ALLOWED" or null  => (AuthorizationStatus.Accepted,  (String?) null),
-                               "BLOCKED"          => (AuthorizationStatus.Blocked,   "its token is blocked"),
-                               "EXPIRED"          => (AuthorizationStatus.Expired,   "its token has expired"),
-                               "NO_CREDIT"        => (AuthorizationStatus.NoCredit,  "its token has no credit"),
-                               var other          => (AuthorizationStatus.Invalid,   $"its token is '{other}'")
-                           }
-
-                };
+                var (status, why) = token.Value<Boolean?>("valid") == false
+                                        ? (AuthorizationStatus.Invalid, "its token is not valid")
+                                        : whitelist is "NEVER" or "ALLOWED_OFFLINE"
+                                              ? await AskedOf(version, token, partner, whitelist, CancellationToken)
+                                              : AsPushed(token);
 
                 if (status == AuthorizationStatus.Accepted)
                     return (status, partner, null);
@@ -145,38 +154,108 @@ namespace cloud.charging.open.CSMS
 
         #endregion
 
+        #region (private) AskedOf(Version, Token, Partner, Whitelist, CancellationToken)
+
+        /// <summary>
+        /// What the partner a token is of says of it now, asked over OCPI - or,
+        /// where it cannot be asked, nothing for a token whose whitelist is
+        /// NEVER, and what it pushed for one whose whitelist is ALLOWED_OFFLINE.
+        /// </summary>
+        private async Task<(AuthorizationStatus Status, String? Why)> AskedOf(OCPIVersion   Version,
+                                                                              JObject            Token,
+                                                                              String             Partner,
+                                                                              String             Whitelist,
+                                                                              CancellationToken  CancellationToken)
+        {
+
+            var uid = Token.Value<String>("uid") ?? "";
+
+            RealTimeAnswer answer;
+
+            if (!CountryCode.TryParse(Token.Value<String>("country_code") ?? "", out var countryCode) ||
+                !Party_Id.   TryParse(Token.Value<String>("party_id")     ?? "", out var partyId))
+            {
+                answer = new RealTimeAnswer(null, "its token does not say whose it is");
+            }
+            else
+            {
+                answer = await Version.AskThePartner(countryCode, partyId, uid, RealTimeAuthorizationTimeout, CancellationToken);
+            }
+
+            if (answer.Allowed is String allowed)
+            {
+
+                Log.Info($"The card {Masked(uid)} was asked of {Partner} in real time (OCPI {Version.Label}), which answered {allowed}.", "ocpi", "authorization", "partner");
+
+                return allowed switch {
+                           "ALLOWED"      => (AuthorizationStatus.Accepted,           null),
+                           "BLOCKED"      => (AuthorizationStatus.Blocked,            "its partner says it is blocked"),
+                           "EXPIRED"      => (AuthorizationStatus.Expired,            "its partner says it has expired"),
+                           "NO_CREDIT"    => (AuthorizationStatus.NoCredit,           "its partner says it has no credit"),
+                           "NOT_ALLOWED"  => (AuthorizationStatus.NotAtThisLocation,  "its partner does not allow it here"),
+                           var other      => (AuthorizationStatus.Invalid,            $"its partner answered '{other}'")
+                       };
+
+            }
+
+            Log.Notice($"The card {Masked(uid)} could not be asked of {Partner} in real time (OCPI {Version.Label}): {answer.Why}.", "ocpi", "authorization", "partner");
+
+            return Whitelist == "NEVER"
+                       ? (AuthorizationStatus.Unknown, $"its token is its partner's to decide on when it is used (whitelist NEVER), and the partner could not be asked: {answer.Why}")
+                       : AsPushed(Token);
+
+        }
+
+        #endregion
+
+        #region (private static) AsPushed(Token)
+
+        /// <summary>
+        /// What a token says of itself, as its partner pushed it.
+        /// </summary>
+        private static (AuthorizationStatus Status, String? Why) AsPushed(JObject Token)
+
+            => Token.Value<String>("status") switch {
+                   "ALLOWED" or null  => (AuthorizationStatus.Accepted,  null),
+                   "BLOCKED"          => (AuthorizationStatus.Blocked,   "its token is blocked"),
+                   "EXPIRED"          => (AuthorizationStatus.Expired,   "its token has expired"),
+                   "NO_CREDIT"        => (AuthorizationStatus.NoCredit,  "its token has no credit"),
+                   var other          => (AuthorizationStatus.Invalid,   $"its token is '{other}'")
+               };
+
+        #endregion
+
         #region (private) Authorize(Timestamp, Sender, Connection, Request, CancellationToken)
 
         /// <summary>
         /// A charging station's Authorize request, answered with what the
         /// roaming partners said of the card.
         /// </summary>
-        private Task<AuthorizeResponse> Authorize(DateTimeOffset      Timestamp,
-                                                  IEventSender        Sender,
-                                                  IMessageConnection  Connection,
-                                                  AuthorizeRequest    Request,
-                                                  CancellationToken   CancellationToken)
+        private async Task<AuthorizeResponse> Authorize(DateTimeOffset      Timestamp,
+                                                        IEventSender        Sender,
+                                                        IMessageConnection  Connection,
+                                                        AuthorizeRequest    Request,
+                                                        CancellationToken   CancellationToken)
         {
 
             var station                 = Request.NetworkPath.Source.ToString();
             var uid                     = Request.IdToken.Value.ToString();
-            var (status, partner, why)  = AuthorizationOf(uid);
+            var (status, partner, why)  = await AuthorizationOf(uid, CancellationToken);
 
             if (status == AuthorizationStatus.Accepted)
                 Log.Info  ($"The card {Masked(uid)} at '{station}' was accepted: a token of {partner}.", "ocpp", "authorization", "station");
+
             else
                 Log.Notice($"The card {Masked(uid)} at '{station}' was turned away ({status}): " +
                            (partner is null ? why : $"{partner} - {why}") + ".",
                            "ocpp", "authorization", "station");
 
-            return Task.FromResult(
-                       new AuthorizeResponse(
-                           Request:      Request,
-                           IdTokenInfo:  new IdTokenInfo(
-                                             Status:               status,
-                                             CacheExpiryDateTime:  TimeProvider.GetUtcNow().Add(AuthorizationCacheTime)
-                                         )
-                       )
+            return new AuthorizeResponse(
+                       Request:      Request,
+                       IdTokenInfo:  new IdTokenInfo(
+                                         Status:               status,
+                                         CacheExpiryDateTime:  TimeProvider.GetUtcNow().Add(AuthorizationCacheTime)
+                                     )
                    );
 
         }

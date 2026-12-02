@@ -196,6 +196,22 @@ namespace cloud.charging.open.CSMS.OCPI
 
     #endregion
 
+    #region RealTimeAnswer
+
+    /// <summary>
+    /// What a roaming partner answered when it was asked about a token of its
+    /// own at the moment the token is used - OCPI real-time authorization: the
+    /// "allowed" of its answer, ALLOWED, BLOCKED, EXPIRED, NO_CREDIT or
+    /// NOT_ALLOWED - or null, and why, where it could not be asked or gave no
+    /// answer.
+    /// </summary>
+    /// <param name="Allowed">The partner's "allowed", or null where it did not answer.</param>
+    /// <param name="Why">Why there is no answer, or null where there is one.</param>
+    public sealed record RealTimeAnswer(String?  Allowed,
+                                        String?  Why);
+
+    #endregion
+
     #region OCPIOperationResult
 
     /// <summary>
@@ -392,6 +408,22 @@ namespace cloud.charging.open.CSMS.OCPI
         /// </para>
         /// </remarks>
         public abstract IEnumerable<JObject>  Tokens     { get; }
+
+        /// <summary>
+        /// Ask the roaming partner a token is of whether it may charge now: OCPI
+        /// real-time authorization, a POST to {uid}/authorize of the partner's
+        /// tokens module, as a card is shown at a charging station.
+        /// </summary>
+        /// <param name="CountryCode">The country code of the partner the token is of.</param>
+        /// <param name="PartyId">The party identification of the partner the token is of.</param>
+        /// <param name="UID">The card's UID.</param>
+        /// <param name="Timeout">How long the partner is given to answer.</param>
+        /// <param name="CancellationToken">A token to cancel the question.</param>
+        public abstract Task<RealTimeAnswer>  AskThePartner(CountryCode        CountryCode,
+                                                            Party_Id           PartyId,
+                                                            String             UID,
+                                                            TimeSpan           Timeout,
+                                                            CancellationToken  CancellationToken);
 
         #endregion
 
