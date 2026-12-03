@@ -68,7 +68,7 @@ namespace cloud.charging.open.CSMS.Tests
                        new JProperty("address",           "127.0.0.1"),
                        new JProperty("port",              TestPorts.Free().ToUInt16()),
                        new JProperty("clientAuthentication",  new JArray("httpAuthWithoutTLS")),
-                       new JProperty("subprotocols",      new JArray("ocpp2.1", "ocpp2.0.1"))
+                       new JProperty("subprotocols",      new JArray("ocpp2.1", "ocpp2.0.1", "ocpp1.6"))
                    ))
                );
 
@@ -241,6 +241,55 @@ namespace cloud.charging.open.CSMS.Tests
 
         #endregion
 
+        #region ARootForEveryStationIsInstalledOnAStationOfOCPP16()
+
+        /// <summary>
+        /// A root every station is to have, on a station of OCPP 1.6: the
+        /// CSMSRootCertificate is installed as its CentralSystemRootCertificate,
+        /// once, and is known as installed when the station starts again.
+        /// </summary>
+        [Test]
+        public async Task ARootForEveryStationIsInstalledOnAStationOfOCPP16()
+        {
+
+            using var station = await FakeStation.Connect(CSMS, User_Id.Parse("cs016"), ThePassword, OCPP16: true);
+
+            Assert.That(CSMS.StationRoots.TryAdd(ARoot("CSMS Root E"), "CSMSRootCertificate", true,  DateTimeOffset.UtcNow, out var root, out var error), Is.True, error);
+            Assert.That(CSMS.StationRoots.TryAdd(ARoot("MO Root F"),   "MORootCertificate",   false, DateTimeOffset.UtcNow, out _,        out error), Is.True, error);
+
+            await station.Boot();
+
+            await WaitFor(() => station.Installed.Count == 1, "the root for every station was not installed");
+
+            Assert.That(station.Installed.Single().Type, Is.EqualTo("CentralSystemRootCertificate"), "in the words of OCPP 1.6");
+
+            await station.Boot();
+            await Task.Delay(1500);
+
+            var installed = await CSMS.InstalledOn("cs016");
+
+            Assert.Multiple(() => {
+                Assert.That(station.Installed.Count,                             Is.EqualTo(1), "not installed twice");
+                Assert.That(installed.Answer,                                    Is.EqualTo("Accepted"), installed.Detail);
+                Assert.That(installed.Installed!.Single().CertificateType,       Is.EqualTo("CSMSRootCertificate"), "in the words of OCPP 2.1");
+                Assert.That(installed.Installed!.Single().Root,                  Is.EqualTo(root!.Id), "known as the root it is");
+            });
+
+            var deleted = await CSMS.DeleteFrom("cs016", "CSMSRootCertificate",
+                                                installed.Installed!.Single().HashAlgorithm,
+                                                installed.Installed!.Single().IssuerNameHash,
+                                                installed.Installed!.Single().IssuerKeyHash,
+                                                installed.Installed!.Single().SerialNumber);
+
+            Assert.Multiple(() => {
+                Assert.That(deleted.Answer,                                      Is.EqualTo("Accepted"), deleted.Detail);
+                Assert.That(station.Installed,                                   Is.Empty);
+            });
+
+        }
+
+        #endregion
+
         #region ARevokedCertificateIsKnownBySerialNumber()
 
         /// <summary>
@@ -290,6 +339,7 @@ namespace cloud.charging.open.CSMS.Tests
 
             private readonly ClientWebSocket          client;
             private readonly CancellationTokenSource  stop = new ();
+            private readonly Boolean                  ocpp16;
             private          Int32                    boots;
 
             /// <summary>
@@ -316,33 +366,38 @@ namespace cloud.charging.open.CSMS.Tests
                 lock (Installed) return [.. Installed];
             }
 
-            private FakeStation(ClientWebSocket Client)
+            private FakeStation(ClientWebSocket Client, Boolean OCPP16)
             {
                 client = Client;
+                ocpp16 = OCPP16;
                 _      = Task.Run(Serve);
             }
 
-            public static async Task<FakeStation> Connect(CSMS CSMS, User_Id Id, String Password)
+            public static async Task<FakeStation> Connect(CSMS CSMS, User_Id Id, String Password, Boolean OCPP16 = false)
             {
 
                 Assert.That(CSMS.WebSocketLogins.TrySetPasswordAuthentication(Id, Password, null, null, out var error), Is.True, error);
 
                 var client = new ClientWebSocket();
-                client.Options.AddSubProtocol("ocpp2.1");
+                client.Options.AddSubProtocol(OCPP16 ? "ocpp1.6" : "ocpp2.1");
                 client.Options.SetRequestHeader("Authorization", "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes($"{Id}:{Password}")));
 
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
                 await client.ConnectAsync(new Uri($"ws://127.0.0.1:{CSMS.OCPPServerSettings.TCPPort}"), timeout.Token);
 
-                return new FakeStation(client);
+                return new FakeStation(client, OCPP16);
 
             }
 
             public Task Boot()
 
-                => Send(new JArray(2, $"boot-{++boots}", "BootNotification",
-                                   new JObject(new JProperty("chargingStation", new JObject(new JProperty("model", "Fake"), new JProperty("vendorName", "OpenChargingCloud"))),
-                                               new JProperty("reason", "PowerUp"))));
+                => Send(ocpp16
+                            ? new JArray(2, $"boot-{++boots}", "BootNotification",
+                                         new JObject(new JProperty("chargePointVendor", "OpenChargingCloud"),
+                                                     new JProperty("chargePointModel",  "Fake")))
+                            : new JArray(2, $"boot-{++boots}", "BootNotification",
+                                         new JObject(new JProperty("chargingStation", new JObject(new JProperty("model", "Fake"), new JProperty("vendorName", "OpenChargingCloud"))),
+                                                     new JProperty("reason", "PowerUp"))));
 
             private async Task Send(JArray Message)
                 => await client.SendAsync(Encoding.UTF8.GetBytes(Message.ToString(Newtonsoft.Json.Formatting.None)), WebSocketMessageType.Text, true, stop.Token);
@@ -377,6 +432,8 @@ namespace cloud.charging.open.CSMS.Tests
                         var payload = (JObject) call[3]!;
 
                         JObject answer = call[2]!.Value<String>() switch {
+                            "GetInstalledCertificateIds" when ocpp16
+                                                          => InstalledOfOCPP16(payload["certificateType"]!.Value<String>()!),
                             "GetInstalledCertificateIds"  => Copy().Length == 0
                                                                  ? new JObject(new JProperty("status", "NotFound"))
                                                                  : new JObject(new JProperty("status", "Accepted"),
@@ -415,6 +472,26 @@ namespace cloud.charging.open.CSMS.Tests
                                certificate.SerialNumber.TrimStart('0').ToLowerInvariant()));
 
                 return new JObject(new JProperty("status", "Accepted"));
+
+            }
+
+            /// <summary>
+            /// What it has of a kind, as a station of OCPP 1.6 says it: asked
+            /// for one kind at a time, with no chains.
+            /// </summary>
+            private JObject InstalledOfOCPP16(String CertificateType)
+            {
+
+                var ofThatKind = Copy().Where(one => one.Type == CertificateType).ToArray();
+
+                return ofThatKind.Length == 0
+                           ? new JObject(new JProperty("status", "NotFound"))
+                           : new JObject(new JProperty("status", "Accepted"),
+                                         new JProperty("certificateHashData", new JArray(ofThatKind.Select(one =>
+                                             new JObject(new JProperty("hashAlgorithm",   one.Algorithm),
+                                                         new JProperty("issuerNameHash",  one.NameHash),
+                                                         new JProperty("issuerKeyHash",   one.KeyHash),
+                                                         new JProperty("serialNumber",    one.Serial))))));
 
             }
 

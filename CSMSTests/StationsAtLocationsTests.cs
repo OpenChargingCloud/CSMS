@@ -572,4 +572,129 @@ namespace cloud.charging.open.CSMS.Tests
 
     }
 
+
+    /// <summary>
+    /// A charging station of OCPP 1.6 at a location of OCPI 2.3.0, over the
+    /// wire: its connector n is the EVSE n of the location, and is unlocked as
+    /// one of OCPP 2.1 is.
+    /// </summary>
+    [TestFixture]
+    public class StationsOfOCPP16AtLocationsOverTheWireTests : AConnectedStationTests
+    {
+
+        #region (override) Subprotocol / Configuration
+
+        protected override String Subprotocol
+            => "ocpp1.6";
+
+        protected override JObject Configuration
+            => StationsAtLocations.With230(base.Configuration);
+
+        #endregion
+
+        #region (private) StatusNotification(ConnectorId, Status)
+
+        /// <summary>
+        /// The station says how a connector stands, in OCPP 1.6.
+        /// </summary>
+        private Task StatusNotification(Int32   ConnectorId,
+                                        String  Status)
+
+            => SendToTheCSMS(new JArray(2, Guid.NewGuid().ToString(), "StatusNotification", new JObject(
+                                 new JProperty("connectorId",  ConnectorId),
+                                 new JProperty("errorCode",    "NoError"),
+                                 new JProperty("status",       Status),
+                                 new JProperty("timestamp",    DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"))
+                             )));
+
+        #endregion
+
+
+        #region AStatusNotificationOfOCPP16IsTheStatusOfTheEVSE()
+
+        /// <summary>
+        /// What the station of OCPP 1.6 cs001 says of its connector 1 is the
+        /// status of the EVSE "cs001-1" of LOC1 - and of its connector 0, the
+        /// station as a whole, of no EVSE.
+        /// </summary>
+        [Test]
+        public async Task AStatusNotificationOfOCPP16IsTheStatusOfTheEVSE()
+        {
+
+            Assert.That((await CSMS.AddLocationAsync(StationsAtLocations.ALocation("2.3.0", "LOC1", "cs001"))).Success, Is.True);
+
+            await StatusNotification(1, "Available");
+
+            await StationsAtLocations.Until(() => StationsAtLocations.EVSE(CSMS, "LOC1", "cs001-1")?.Value<String>("status") == "AVAILABLE",
+                                            "The EVSE of the station was not made AVAILABLE.");
+
+            await StatusNotification(0, "Unavailable");
+            await StatusNotification(1, "SuspendedEV");
+
+            await StationsAtLocations.Until(() => StationsAtLocations.EVSE(CSMS, "LOC1", "cs001-1")?.Value<String>("status") == "CHARGING",
+                                            "The EVSE of the station is not CHARGING.");
+
+            Assert.Multiple(() => {
+                Assert.That(StationsAtLocations.EVSE(CSMS, "LOC1", "cs001-0"), Is.Null, "The connector 0, the station as a whole, was made an EVSE.");
+                Assert.That(CSMS.Log.Recent(200).Select(entry => entry.Message),
+                            Has.Some.EqualTo("The EVSE 'cs001-1' at 'LOC1' is CHARGING now (OCPI 2.3.0)."));
+            });
+
+        }
+
+        #endregion
+
+        #region AConnectorOfOCPP16IsUnlockedAtTheStation(Answer, Result)
+
+        /// <summary>
+        /// An UNLOCK_CONNECTOR for the EVSE 2 of the station of OCPP 1.6 is an
+        /// UnlockConnector of OCPP 1.6 for its connector 2, and the EMSP is
+        /// told what the station answered - NOT_SUPPORTED where the station
+        /// cannot unlock at all.
+        /// </summary>
+        [TestCase("Unlocked",      V.CommandResultTypes.ACCEPTED)]
+        [TestCase("UnlockFailed",  V.CommandResultTypes.FAILED)]
+        [TestCase("NotSupported",  V.CommandResultTypes.NOT_SUPPORTED)]
+        public async Task AConnectorOfOCPP16IsUnlockedAtTheStation(String Answer, V.CommandResultTypes Result)
+        {
+
+            Assert.That((await CSMS.AddLocationAsync(StationsAtLocations.ALocation("2.3.0", "LOC1", "cs001"))).Success, Is.True);
+
+            await StatusNotification(2, "Available");
+
+            await StationsAtLocations.Until(() => StationsAtLocations.EVSE(CSMS, "LOC1", "cs001-2") is not null,
+                                            "The EVSE of the station was not made.");
+
+            OnCall = (action, payload, n) => action == "UnlockConnector"
+                                                 ? [ new JArray(3, "{id}", new JObject(new JProperty("status", Answer))) ]
+                                                 : [];
+
+            var emsp   = RemoteParty_Id.From(CountryCode.Parse("DE"), Party_Id.Parse("GDF"), Role.EMSP);
+
+            var result = await StationsAtLocations.Of(CSMS).UnlockConnector(
+                                   emsp,
+                                   StationsAtLocationsTests.Unlock("LOC1", "cs001-2", "1")
+                               );
+
+            var asked = Calls.FirstOrDefault(call => call[2]?.Value<String>() == "UnlockConnector");
+
+            Assert.Multiple(() => {
+
+                Assert.That(result.Result,                           Is.EqualTo(Result), result.Message.ToString());
+
+                Assert.That(asked,                                   Is.Not.Null, "The station was not asked.");
+                Assert.That(asked?[3]?.Value<Int32>("connectorId"),  Is.EqualTo(2));
+                Assert.That(asked?[3]?["evseId"],                    Is.Null, "An UnlockConnector of OCPP 1.6 names no EVSE.");
+
+                Assert.That(CSMS.Log.Recent(200).Select(entry => entry.Message),
+                            Has.Some.EqualTo($"The roaming partner '{emsp}' asked to unlock the connector '1' of the EVSE 'cs001-2' at 'LOC1' (OCPI 2.3.0), and is told {Result}: the station 'cs001' answered {Answer}."));
+
+            });
+
+        }
+
+        #endregion
+
+    }
+
 }

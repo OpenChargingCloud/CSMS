@@ -24,8 +24,10 @@ using org.GraphDefined.Vanaheimr.CLI;
 using cloud.charging.open.protocols.WWCP.NetworkingNode;
 using cloud.charging.open.protocols.WWCP.Node.CommandLine;
 
-using OCPPAdapter = cloud.charging.open.protocols.OCPPv2_1.NetworkingNode.OCPPAdapter;
-using ICSMSCLI    = cloud.charging.open.protocols.OCPPv2_1.CSMS.CommandLine.ICSMSCLI;
+using OCPPAdapter       = cloud.charging.open.protocols.OCPPv2_1.NetworkingNode.OCPPAdapter;
+using OCPPAdapter16     = cloud.charging.open.protocols.OCPPv1_6.NetworkingNode.OCPPAdapter;
+using ICSMSCLI          = cloud.charging.open.protocols.OCPPv2_1.CSMS.CommandLine.ICSMSCLI;
+using ICentralSystemCLI = cloud.charging.open.protocols.OCPPv1_6.CentralSystem.CommandLine.ICentralSystemCLI;
 
 using cloud.charging.open.protocols.OCPP.Node.Serving.CommandLine;
 
@@ -65,7 +67,8 @@ namespace cloud.charging.open.CSMS.CommandLine
     /// </para>
     /// </remarks>
     public class CSMSCLI : NodeCLI,
-                           ICSMSCLI
+                           ICSMSCLI,
+                           ICentralSystemCLI
     {
 
         #region Properties
@@ -83,10 +86,23 @@ namespace cloud.charging.open.CSMS.CommandLine
             => CSMS.Node.OCPP;
 
         /// <summary>
+        /// What the OCPP library's commands of OCPP 1.6 send through: the OCPP
+        /// 1.6 node of this CSMS.
+        /// </summary>
+        OCPPAdapter16 ICentralSystemCLI.OCPP
+            => CSMS.Node1_6.OCPP;
+
+        /// <summary>
         /// The charging stations connected now, as the OCPP library's commands
         /// ask for them.
         /// </summary>
         IEnumerable<NetworkingNode_Id> ICSMSCLI.ConnectedNetworkingNodeIds
+            => ConnectedStationIds;
+
+        IEnumerable<NetworkingNode_Id> ICentralSystemCLI.ConnectedNetworkingNodeIds
+            => ConnectedStationIds;
+
+        private IEnumerable<NetworkingNode_Id> ConnectedStationIds
         {
             get
             {
@@ -176,17 +192,31 @@ namespace cloud.charging.open.CSMS.CommandLine
                                  OfType<String>().
                                  ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-            RegisterCommands([
-                .. typeof(ICSMSCLI).Assembly.GetTypes().
+            // The library's commands of OCPP 2.1 and of OCPP 1.6, by what they
+            // are typed as: one operation for each name, which runs the one of
+            // the version the station in use speaks.
+            Dictionary<String, ICLICommand> CommandsOf(Type CLI)
+
+                => CLI.Assembly.GetTypes().
                        Where (type => typeof(ICLICommand).IsAssignableFrom(type) &&
                                       !type.IsAbstract &&
                                       !type.IsInterface &&
-                                      type.GetConstructor([ typeof(ICSMSCLI) ]) is not null &&
+                                      type.GetConstructor([ CLI ]) is not null &&
                                       NameOf(type) is String name &&
                                       !taken.Contains(name)).
-                       Select(type => new StationOperation(this,
-                                                           NameOf(type)!,
-                                                           (ICLICommand) Activator.CreateInstance(type, this)!))
+                       ToDictionary(type => NameOf(type)!,
+                                    type => (ICLICommand) Activator.CreateInstance(type, this)!,
+                                    StringComparer.OrdinalIgnoreCase);
+
+            var of21 = CommandsOf(typeof(ICSMSCLI));
+            var of16 = CommandsOf(typeof(ICentralSystemCLI));
+
+            RegisterCommands([
+                .. of21.Keys.Union(of16.Keys, StringComparer.OrdinalIgnoreCase).
+                       Select(name => new StationOperation(this,
+                                                           name,
+                                                           of21.GetValueOrDefault(name),
+                                                           of16.GetValueOrDefault(name)))
             ]);
 
         }

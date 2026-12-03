@@ -155,7 +155,7 @@ namespace cloud.charging.open.CSMS
         /// The SignCertificate requests whose answer has not gone out yet, by
         /// the very request: the signing waits for it.
         /// </summary>
-        private readonly ConcurrentDictionary<SignCertificateRequest, TaskCompletionSource>  answerSent = new (ReferenceEqualityComparer.Instance);
+        private readonly ConcurrentDictionary<Object, TaskCompletionSource>  answerSent = new (ReferenceEqualityComparer.Instance);
 
         #endregion
 
@@ -211,6 +211,7 @@ namespace cloud.charging.open.CSMS
             BuildCertificateRenewal();
             BuildCertificateStatus();
             BuildStationRoots();
+            BuildCertificates16();
 
             Log.Info($"Certificate signing: {certificateSigning}.", "ocpp", "certificate");
 
@@ -316,21 +317,73 @@ namespace cloud.charging.open.CSMS
                                                               CancellationToken   CancellationToken)
         {
 
-            var station   = Request.NetworkPath.Source.ToString();
-            var type      = Request.CertificateType ?? CertificateSigningUse.ChargingStationCertificate;
+            var type     = Request.CertificateType ?? CertificateSigningUse.ChargingStationCertificate;
+
+            var refused  = BeginSigning(Request,
+                                        Request.NetworkPath.Source.ToString(),
+                                        type,
+                                        Request.CSR,
+                                        async pem => {
+
+                                            var response = await csms01.OCPP.OUT.CertificateSigned(
+                                                                     new CertificateSignedRequest(
+                                                                         SourceRouting.To(Request.NetworkPath.Source),
+                                                                         OCPPCommon.CertificateChain.Parse(pem),
+                                                                         type,
+                                                                         Request.SignCertificateRequestId
+                                                                     )
+                                                                 );
+
+                                            return (response.Status.ToString(), StatusInfoOf(response.StatusInfo));
+
+                                        });
+
+            return Task.FromResult(
+                       refused is (String reasonCode, String why)
+                           ? new SignCertificateResponse(Request,
+                                                         GenericStatus.Rejected,
+                                                         new StatusInfo(reasonCode, why.Length > 1024 ? why[..1024] : why))
+                           : new SignCertificateResponse(Request, GenericStatus.Accepted)
+                   );
+
+        }
+
+        #endregion
+
+        #region (private) BeginSigning(Request, Station, Type, CSR, SendChain)
+
+        /// <summary>
+        /// A CSR of a charging station, of OCPP 2.1 or of OCPP 1.6, checked and
+        /// - in the background, once the answer to its request has gone out -
+        /// sent to the PKI, and the certificate the PKI signs sent to the
+        /// station.
+        /// </summary>
+        /// <param name="Request">The request, once its answer has gone out (see OnSignCertificateResponseSent).</param>
+        /// <param name="Station">The charging station, by the name it connects under.</param>
+        /// <param name="Type">What it asks for.</param>
+        /// <param name="CSR">The CSR, as PEM.</param>
+        /// <param name="SendChain">How the certificate and the chain above it, as PEM, are sent to the station: what it answered, and why, where it did not take it.</param>
+        /// <returns>Null where it is being signed; the reason code and why not otherwise, remembered and said in the log.</returns>
+        private (String ReasonCode, String Why)? BeginSigning(Object                                         Request,
+                                                              String                                         Station,
+                                                              CertificateSigningUse                          Type,
+                                                              String                                         CSR,
+                                                              Func<String, Task<(String Status, String Detail)>>  SendChain)
+        {
+
+            var station   = Station;
+            var type      = Type;
             var settings  = certificateSigning;
             var now       = TimeProvider.GetUtcNow();
 
-            SignCertificateResponse Rejected(String ReasonCode, String Why)
+            (String ReasonCode, String Why) Rejected(String ReasonCode, String Why)
             {
 
                 Remember(new CertificateSigningEntry(now, station, type.ToString(), "rejected", Why));
 
                 Log.Warning($"The SignCertificate request of '{station}' for a {type} was rejected: {Why}", "ocpp", "certificate", "station");
 
-                return new SignCertificateResponse(Request,
-                                                   GenericStatus.Rejected,
-                                                   new StatusInfo(ReasonCode, Why.Length > 1024 ? Why[..1024] : Why));
+                return (ReasonCode, Why);
 
             }
 
@@ -341,10 +394,10 @@ namespace cloud.charging.open.CSMS
                     : null;
 
             if (est is null)
-                return Task.FromResult(Rejected("Unsupported",
-                                                type == CertificateSigningUse.ChargingStationCertificate || type == CertificateSigningUse.V2GCertificate
-                                                    ? $"This CSMS signs no {type}: it was told no PKI to send it to."
-                                                    : $"This CSMS signs no {type}."));
+                return Rejected("Unsupported",
+                                type == CertificateSigningUse.ChargingStationCertificate || type == CertificateSigningUse.V2GCertificate
+                                    ? $"This CSMS signs no {type}: it was told no PKI to send it to."
+                                    : $"This CSMS signs no {type}.");
 
             #endregion
 
@@ -356,31 +409,31 @@ namespace cloud.charging.open.CSMS
             {
                 // The signature checked here, so that a CSR that does not hold
                 // is the station's to hear about, and not the PKI's.
-                csr = CertificateRequest.LoadSigningRequestPem(Request.CSR, HashAlgorithmName.SHA256);
+                csr = CertificateRequest.LoadSigningRequestPem(CSR, HashAlgorithmName.SHA256);
             }
             catch (Exception e) when (e is CryptographicException or ArgumentException)
             {
-                return Task.FromResult(Rejected("InvalidCSR", $"The CSR is no PKCS#10 in PEM whose signature holds: {e.Message}"));
+                return Rejected("InvalidCSR", $"The CSR is no PKCS#10 in PEM whose signature holds: {e.Message}");
             }
 
             if (type == CertificateSigningUse.ChargingStationCertificate &&
                 CommonNameOf(csr.SubjectName) is var commonName &&
                 !String.Equals(commonName, station, StringComparison.Ordinal))
             {
-                return Task.FromResult(Rejected("InvalidCSR",
-                                                $"The CSR is for '{commonName ?? "no common name"}', and the certificate of a charging station names the station itself: '{station}'."));
+                return Rejected("InvalidCSR",
+                                $"The CSR is for '{commonName ?? "no common name"}', and the certificate of a charging station names the station itself: '{station}'.");
             }
 
             #endregion
 
-            var der = Convert.FromBase64String(Request.CSR[PemEncoding.Find(Request.CSR).Base64Data]);
+            var der = Convert.FromBase64String(CSR[PemEncoding.Find(CSR).Base64Data]);
 
             #region One at a time
 
             var key = (station, type.ToString());
 
             if (!signingNow.TryAdd(key, 0))
-                return Task.FromResult(Rejected("Busy", $"A {type} of '{station}' is being signed already."));
+                return Rejected("Busy", $"A {type} of '{station}' is being signed already.");
 
             #endregion
 
@@ -400,7 +453,7 @@ namespace cloud.charging.open.CSMS
                     {
                         await Task.WhenAny(sent.Task, Task.Delay(AnswerSentWait));
                         answerSent.TryRemove(Request, out _);
-                        await SignAndSend(Request, der, type, est, settings.APIKey, now);
+                        await SignAndSend(station, CSR, der, type, est, settings.APIKey, now, SendChain);
                     }
                     finally
                     {
@@ -408,27 +461,30 @@ namespace cloud.charging.open.CSMS
                     }
                 });
 
-            return Task.FromResult(new SignCertificateResponse(Request, GenericStatus.Accepted));
+            return null;
 
         }
 
         #endregion
 
-        #region (private) SignAndSend(Request, CSR, Type, EST, APIKey, At)
+        #region (private) SignAndSend(Station, CSRPEM, CSR, Type, EST, APIKey, At, SendChain)
 
         /// <summary>
         /// The CSR to the PKI, and the certificate it signs to the station.
         /// </summary>
+        /// <param name="CSRPEM">The CSR of the request, as PEM.</param>
         /// <param name="CSR">The CSR of the request, as DER.</param>
-        private async Task SignAndSend(SignCertificateRequest  Request,
-                                       Byte[]                  CSR,
-                                       CertificateSigningUse   Type,
-                                       Uri                     EST,
-                                       String?                 APIKey,
-                                       DateTimeOffset          At)
+        private async Task SignAndSend(String                                              Station,
+                                       String                                              CSRPEM,
+                                       Byte[]                                              CSR,
+                                       CertificateSigningUse                               Type,
+                                       Uri                                                 EST,
+                                       String?                                             APIKey,
+                                       DateTimeOffset                                      At,
+                                       Func<String, Task<(String Status, String Detail)>>  SendChain)
         {
 
-            var station = Request.NetworkPath.Source.ToString();
+            var station = Station;
 
             void Failed(String Outcome, String Why, String? Certificate = null, DateTimeOffset? NotAfter = null)
             {
@@ -445,7 +501,7 @@ namespace cloud.charging.open.CSMS
             if (CertificateSigningConfiguration.IsConnection(EST))
             {
 
-                var (signed, why) = await SignOverTheConnection(Request.CSR, EST);
+                var (signed, why) = await SignOverTheConnection(CSRPEM, EST);
 
                 if (signed is null)
                 {
@@ -507,19 +563,12 @@ namespace cloud.charging.open.CSMS
 
                 var pem      = String.Concat(new[] { certificate }.Concat(above).Select(one => PemEncoding.WriteString("CERTIFICATE", one.RawData) + "\n"));
 
-                var response = await csms01.OCPP.OUT.CertificateSigned(
-                                         new CertificateSignedRequest(
-                                             SourceRouting.To(Request.NetworkPath.Source),
-                                             OCPPCommon.CertificateChain.Parse(pem),
-                                             Type,
-                                             Request.SignCertificateRequestId
-                                         )
-                                     );
+                var (status, detail) = await SendChain(pem);
 
-                if (response.Status.ToString() != "Accepted")
+                if (status != "Accepted")
                 {
                     Failed("notTaken",
-                           $"'{station}' did not take the certificate {fingerprint}: {response.Status}{StatusInfoOf(response.StatusInfo)}.",
+                           $"'{station}' did not take the certificate {fingerprint}: {status}{detail}.",
                            fingerprint, certificate.NotAfter);
                     return;
                 }

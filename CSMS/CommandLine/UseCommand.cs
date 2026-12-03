@@ -20,7 +20,10 @@
 using org.GraphDefined.Vanaheimr.CLI;
 using org.GraphDefined.Vanaheimr.Illias;
 
-using OCPPStrings = cloud.charging.open.protocols.OCPPv2_1.CSMS.CommandLine.DefaultStrings;
+using cloud.charging.open.protocols.WWCP.NetworkingNode;
+
+using OCPPStrings   = cloud.charging.open.protocols.OCPPv2_1.CSMS.CommandLine.DefaultStrings;
+using OCPPStrings16 = cloud.charging.open.protocols.OCPPv1_6.CentralSystem.CommandLine.DefaultStrings;
 
 #endregion
 
@@ -145,10 +148,14 @@ namespace cloud.charging.open.CSMS.CommandLine
             if (connected is null)
                 return Task.FromResult<String[]>([ $"The charging station '{station}' is not connected." ]);
 
-            Set(EnvironmentKey.RemoteSystemId,           connected);
-            Set(EnvironmentKey.RemoteSystemOCPPVersion,  OCPPStrings.OCPPv2_1);
+            // The commands of the version it speaks: of OCPP 1.6 for one the
+            // node of OCPP 1.6 serves.
+            var speaks16 = NetworkingNode_Id.TryParse(connected, out var id) && cli.CSMS.SpeaksOCPP16(id);
 
-            return Task.FromResult<String[]>([ $"Using the charging station '{connected}': the OCPP commands go to it." ]);
+            Set(EnvironmentKey.RemoteSystemId,           connected);
+            Set(EnvironmentKey.RemoteSystemOCPPVersion,  speaks16 ? OCPPStrings16.OCPPv1_6 : OCPPStrings.OCPPv2_1);
+
+            return Task.FromResult<String[]>([ $"Using the charging station '{connected}': the OCPP {(speaks16 ? "1.6" : "2.1")} commands go to it." ]);
 
         }
 

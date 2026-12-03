@@ -25,6 +25,8 @@ using ICSMSCLI = cloud.charging.open.protocols.OCPPv2_1.CSMS.CommandLine.ICSMSCL
 
 using cloud.charging.open.protocols.OCPPv2_1.CSMS.CommandLine;
 
+using Strings16 = cloud.charging.open.protocols.OCPPv1_6.CentralSystem.CommandLine.DefaultStrings;
+
 #endregion
 
 namespace cloud.charging.open.CSMS.CommandLine
@@ -56,10 +58,12 @@ namespace cloud.charging.open.CSMS.CommandLine
     /// </remarks>
     /// <param name="CLI">The command line it runs in.</param>
     /// <param name="CommandName">What the command is typed as.</param>
-    /// <param name="Command">The library's command.</param>
-    public sealed class StationOperation(CSMSCLI      CLI,
-                                         String       CommandName,
-                                         ICLICommand  Command) : ICLICommand
+    /// <param name="Command">The library's command of OCPP 2.1, where it has one of that name.</param>
+    /// <param name="Command16">The library's command of OCPP 1.6, where it has one of that name: run for a station of OCPP 1.6.</param>
+    public sealed class StationOperation(CSMSCLI       CLI,
+                                         String        CommandName,
+                                         ICLICommand?  Command,
+                                         ICLICommand?  Command16 = null) : ICLICommand
     {
 
         #region Data
@@ -79,9 +83,27 @@ namespace cloud.charging.open.CSMS.CommandLine
         public String       CommandName  { get; } = CommandName;
 
         /// <summary>
-        /// The library's command.
+        /// The library's command of OCPP 2.1, where it has one of that name.
         /// </summary>
-        public ICLICommand  Command      { get; } = Command;
+        public ICLICommand?  Command      { get; } = Command;
+
+        /// <summary>
+        /// The library's command of OCPP 1.6, where it has one of that name.
+        /// </summary>
+        public ICLICommand?  Command16    { get; } = Command16;
+
+        /// <summary>
+        /// Whether the station in use speaks OCPP 1.6, as 'use' noted it.
+        /// </summary>
+        private Boolean      InUse16
+            => ((ICSMSCLI) CLI).GetRemoteSystemOCPPVersion() == Strings16.OCPPv1_6;
+
+        /// <summary>
+        /// The command of the version the station in use speaks - or null,
+        /// where the library has none of that name in it.
+        /// </summary>
+        private ICLICommand? Current
+            => InUse16 ? Command16 : Command;
 
         #endregion
 
@@ -90,7 +112,7 @@ namespace cloud.charging.open.CSMS.CommandLine
 
         public IEnumerable<SuggestionResponse> Suggest(String[] Arguments)
 
-            => Command.Suggest(Arguments);
+            => Current?.Suggest(Arguments) ?? [];
 
         #endregion
 
@@ -105,13 +127,17 @@ namespace cloud.charging.open.CSMS.CommandLine
 
             var station = ((ICSMSCLI) CLI).GetRemoteSystemId()?.ToString();
 
+            if (Current is not ICLICommand command)
+                return [ $"'{CommandName}' is no command of OCPP {(InUse16 ? "1.6" : "2.1")}, which " +
+                         (station is null ? "the charging stations speak by default." : $"the charging station '{station}' speaks.") ];
+
             if (station is not null)
                 CLI.Node.Log.Notice(
                     $"{CLI.Caller.Asker} sent '{CommandName}' to the charging station '{station}' over OCPP.",
                     CLI.Caller.Tags("ocpp", "station")
                 );
 
-            return await Command.Execute(Arguments, CancellationToken);
+            return await command.Execute(Arguments, CancellationToken);
 
         }
 
@@ -121,7 +147,7 @@ namespace cloud.charging.open.CSMS.CommandLine
 
         public String Help()
 
-            => Command.Help();
+            => (Current ?? Command ?? Command16)!.Help();
 
         #endregion
 
@@ -129,7 +155,7 @@ namespace cloud.charging.open.CSMS.CommandLine
 
         public Boolean MayBeKept(String[] Arguments)
 
-            => Command.MayBeKept(Arguments);
+            => (Current ?? Command ?? Command16)!.MayBeKept(Arguments);
 
         #endregion
 

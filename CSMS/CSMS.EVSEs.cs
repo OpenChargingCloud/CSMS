@@ -103,6 +103,8 @@ namespace cloud.charging.open.CSMS
 
             };
 
+            BuildEVSEStatus16();
+
         }
 
         #endregion
@@ -190,18 +192,23 @@ namespace cloud.charging.open.CSMS
 
         /// <summary>
         /// Ask a charging station to let go of the cable at a connector: an
-        /// UnlockConnector of OCPP 2.1.
+        /// UnlockConnector of OCPP 2.1 - or of OCPP 1.6, where the station
+        /// speaks that, for its connector of the number of the EVSE (see
+        /// CSMS.EVSEs16.cs).
         /// </summary>
         /// <param name="Station">The charging station, by the name it connects under.</param>
         /// <param name="EVSEId">The EVSE of the station, as OCPP counts them: from 1.</param>
         /// <param name="ConnectorId">The connector of that EVSE, as OCPP counts them: from 1.</param>
         /// <param name="CancellationToken">A token to cancel the request.</param>
-        /// <returns>What the station answered; or, where it did not, why not - and whether it was because it took too long.</returns>
-        public async Task<(OCPPv2_1.UnlockStatus? Status, String? Why, Boolean TimedOut)> UnlockConnectorAsync(NetworkingNode_Id  Station,
-                                                                                                                UInt16             EVSEId,
-                                                                                                                Byte               ConnectorId,
-                                                                                                                CancellationToken  CancellationToken   = default)
+        /// <returns>What the station answered, and in its own words; or, where it did not, why not - and whether it was because it took too long.</returns>
+        public async Task<(OCPPv2_1.UnlockStatus? Status, String? Why, Boolean TimedOut, String? Answer)> UnlockConnectorAsync(NetworkingNode_Id  Station,
+                                                                                                                                 UInt16             EVSEId,
+                                                                                                                                 Byte               ConnectorId,
+                                                                                                                                 CancellationToken  CancellationToken   = default)
         {
+
+            if (SpeaksOCPP16(Station))
+                return await UnlockConnector16Async(Station, EVSEId, CancellationToken);
 
             try
             {
@@ -218,13 +225,13 @@ namespace cloud.charging.open.CSMS
                                      );
 
                 return response.Result.ResultCode == OCPPResultCode.OK
-                           ? (response.Status, null,                     false)
-                           : (null,            WhyNot(response.Result),  response.Result.ResultCode == OCPPResultCode.Timeout);
+                           ? (response.Status, null,                     false,                                                  response.Status.ToString())
+                           : (null,            WhyNot(response.Result),  response.Result.ResultCode == OCPPResultCode.Timeout,  null);
 
             }
             catch (Exception e)
             {
-                return (null, e.Message, e is TimeoutException or OperationCanceledException);
+                return (null, e.Message, e is TimeoutException or OperationCanceledException, null);
             }
 
         }

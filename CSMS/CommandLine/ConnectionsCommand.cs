@@ -98,7 +98,7 @@ namespace cloud.charging.open.CSMS.CommandLine
 
             return Task.FromResult<String[]>([
                 $"{connections.Count} charging station connection(s):",
-                .. connections.Select(connection => $"  {connection.Station.PadRight(width)}  " + (
+                .. connections.Select(connection => $"  {connection.Station.PadRight(width)}  OCPP {connection.OCPPVersion}, " + (
                        connection.OverSSH
                            ? "over SSH"
                            : connection.Outbound
@@ -116,7 +116,7 @@ namespace cloud.charging.open.CSMS.CommandLine
 
         public override String Help()
 
-            => $"{CommandName} - the charging stations connected now: from where, how many WebSocket frames went each way, " +
+            => $"{CommandName} - the charging stations connected now: in which version of OCPP, from where, how many WebSocket frames went each way, " +
                 "and how long ago the last did";
 
         #endregion

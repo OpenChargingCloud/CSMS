@@ -97,6 +97,7 @@ namespace cloud.charging.open.CSMS
         private void BuildAuthorization()
         {
             csms01.AuthorizeProcessor = Authorize;
+            BuildAuthorization16();
         }
 
         #endregion

@@ -867,12 +867,16 @@ namespace cloud.charging.open.CSMS.OCPI
             else
             {
 
-                var (status, failure, timedOut) = await CSMS.UnlockConnectorAsync(station.Value, evseId, connector);
+                var (status, failure, timedOut, answer) = await CSMS.UnlockConnectorAsync(station.Value, evseId, connector);
 
                 if (status is OCPPv2_1.UnlockStatus unlockStatus)
                 {
-                    result  = ResultOf(unlockStatus);
-                    how     = $"the station '{station}' answered {unlockStatus}";
+                    // A station of OCPP 1.6 may say that it cannot unlock at
+                    // all, which OCPP 2.1 has no word for.
+                    result  = answer == "NotSupported"
+                                  ? V.CommandResultTypes.NOT_SUPPORTED
+                                  : ResultOf(unlockStatus);
+                    how     = $"the station '{station}' answered {answer ?? unlockStatus.ToString()}";
                 }
                 else
                 {

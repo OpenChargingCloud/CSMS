@@ -147,10 +147,20 @@ namespace cloud.charging.open.CSMS
         #region Node16 / Node21
 
         /// <summary>
-        /// A CSMS connects in OCPP 2.1 alone.
+        /// The node that serves the charging stations of OCPP 1.6 that connect
+        /// to this CSMS. A CSMS connects to others in OCPP 2.1 alone (see the
+        /// rules of its connections below).
         /// </summary>
         protected override OCPPv1_6.NetworkingNode.AOCPPNetworkingNode? Node16
-            => null;
+            => csms16;
+
+        /// <summary>
+        /// What the station port offers where the file names nothing: OCPP
+        /// 2.1 and 2.0.1, and OCPP 1.6, which this CSMS serves by a node of
+        /// its own.
+        /// </summary>
+        protected override IReadOnlyList<String> DefaultStationSubprotocols
+            => [ "ocpp2.1", "ocpp2.0.1", "ocpp1.6" ];
 
         /// <summary>
         /// The node that speaks OCPP 2.1 for this CSMS.

@@ -70,7 +70,8 @@ namespace cloud.charging.open.CSMS.Tests
 
                 Assert.That(server.Value<Int32>("port"),                     Is.EqualTo(2352));
                 Assert.That(server["clientAuthentication"]?.Values<String>(), Is.EquivalentTo(new[] { "httpAuthWithoutTLS", "httpAuthOverTLS", "tlsClientCertificate" }));
-                Assert.That(server["subprotocols"]?.Values<String>(),        Is.EquivalentTo(new[] { "ocpp2.1", "ocpp2.0.1" }));
+                // A CSMS offers OCPP 1.6 by default as well (DefaultStationSubprotocols).
+                Assert.That(server["subprotocols"]?.Values<String>(),        Is.EquivalentTo(new[] { "ocpp2.1", "ocpp2.0.1", "ocpp1.6" }));
                 Assert.That(server["state"]?.Value<Boolean>("running"),      Is.False);
                 Assert.That(server["state"]?.Value<Boolean>("tls"),          Is.False);
                 Assert.That(server["state"]?.Value<Boolean>("hasCertificate"), Is.False);

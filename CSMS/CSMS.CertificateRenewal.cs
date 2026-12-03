@@ -182,11 +182,10 @@ namespace cloud.charging.open.CSMS
         /// </remarks>
         public Boolean IsConnected(String Station)
 
-            => (ocppWebSocketServer?.WebSocketConnections.Any(connection => StationOn(connection) == Station) ?? false) ||
+            => StationWebSockets.Any(connection => StationOn(connection) == Station) ||
                ConnectedAs(Station) is not null ||
-               (ocppOverSSHServed &&
-                NetworkingNode_Id.TryParse(Station, out var id) &&
-                (ocppSshServer?.ConnectedNetworkingNodeIds.Contains(id) ?? false));
+               (NetworkingNode_Id.TryParse(Station, out var id) &&
+                StationsOverSSH.Contains(id));
 
         #endregion
 
@@ -314,7 +313,10 @@ namespace cloud.charging.open.CSMS
             var now      = TimeProvider.GetUtcNow();
             CertificateRenewal renewal;
 
-            try
+            if (SpeaksOCPP16(id))
+                renewal = await AskToRenew16(Station, id, CertificateType);
+
+            else try
             {
 
                 var response = await csms01.OCPP.OUT.TriggerMessage(

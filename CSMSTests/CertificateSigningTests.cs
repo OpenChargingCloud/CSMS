@@ -86,7 +86,7 @@ namespace cloud.charging.open.CSMS.Tests
                         new JProperty("address",           "127.0.0.1"),
                         new JProperty("port",              TestPorts.Free().ToUInt16()),
                         new JProperty("clientAuthentication",  new JArray("httpAuthWithoutTLS")),
-                        new JProperty("subprotocols",      new JArray("ocpp2.1", "ocpp2.0.1"))
+                        new JProperty("subprotocols",      new JArray("ocpp2.1", "ocpp2.0.1", "ocpp1.6"))
                     )),
                     new JProperty("certificateSigning", new JObject(
                         new JProperty("chargingStationCertificate",  $"http://127.0.0.1:{estPort}/.well-known/est/stations"),
@@ -110,13 +110,14 @@ namespace cloud.charging.open.CSMS.Tests
         #region (private) A charging station speaking OCPP 2.1 JSON, and nothing else
 
         private async Task<ClientWebSocket> Connect(User_Id  Id,
-                                                    Boolean  Overlay = false)
+                                                    Boolean  Overlay       = false,
+                                                    String   Subprotocol   = "ocpp2.1")
         {
 
             Assert.That(CSMS.WebSocketLogins.TrySetPasswordAuthentication(Id, ThePassword, null, null, out var error), Is.True, error);
 
             var client = new ClientWebSocket();
-            client.Options.AddSubProtocol("ocpp2.1");
+            client.Options.AddSubProtocol(Subprotocol);
             client.Options.SetRequestHeader("Authorization", "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes($"{Id}:{ThePassword}")));
 
             if (Overlay)
@@ -233,6 +234,118 @@ namespace cloud.charging.open.CSMS.Tests
                 });
 
             }
+
+        }
+
+        #endregion
+
+        #region AStationOfOCPP16IsSignedItsCertificateByThePKI()
+
+        /// <summary>
+        /// A station of OCPP 1.6 asks for its certificate with a SignCertificate
+        /// that names no kind, and is sent what the PKI signed with a
+        /// CertificateSigned of OCPP 1.6 - which names no kind either.
+        /// </summary>
+        [Test]
+        public async Task AStationOfOCPP16IsSignedItsCertificateByThePKI()
+        {
+
+            using var station = await Connect(User_Id.Parse("cs016"), Subprotocol: "ocpp1.6");
+            var (key, csr)    = KeyAndCSR("cs016");
+
+            using (key)
+            {
+
+                await Send(station, SignCertificate("m1", csr));
+
+                var answer = await Receive(station);
+
+                Assert.That(answer[0]!.Value<Int32>(),                           Is.EqualTo(3), answer.ToString());
+                Assert.That(answer[2]!["status"]!.Value<String>(),               Is.EqualTo("Accepted"), answer.ToString());
+
+                var signed = await Receive(station);
+
+                Assert.That(signed[0]!.Value<Int32>(),                           Is.EqualTo(2), signed.ToString());
+                Assert.That(signed[2]!.Value<String>(),                          Is.EqualTo("CertificateSigned"));
+
+                var chain = new X509Certificate2Collection();
+                chain.ImportFromPem(signed[3]!["certificateChain"]!.Value<String>()!);
+
+                await Send(station, new JArray(3, signed[1]!.Value<String>()!, new JObject(new JProperty("status", "Accepted"))));
+
+                using var leaf      = chain[0];
+                using var publicKey = leaf.GetECDsaPublicKey()!;
+
+                Assert.Multiple(() => {
+                    Assert.That(signed[3]!["certificateType"],                       Is.Null, "OCPP 1.6 names no kind");
+                    Assert.That(leaf.GetNameInfo(X509NameType.SimpleName, false),    Is.EqualTo("cs016"));
+                    Assert.That(publicKey.ExportSubjectPublicKeyInfo(),              Is.EqualTo(key.ExportSubjectPublicKeyInfo()), "for the station's own key");
+                    Assert.That(chain.Count,                                         Is.EqualTo(2), "the certificate and its intermediate, without the root");
+                });
+
+                await WaitFor(() => CSMS.StationCertificates.Get("cs016", "ChargingStationCertificate")?.Fingerprint == leaf.GetCertHashString(HashAlgorithmName.SHA256).ToLowerInvariant(),
+                              "the certificate the station of OCPP 1.6 took is not the one known");
+
+            }
+
+        }
+
+        #endregion
+
+        #region AStationOfOCPP16WhoseCertificateRunsOutIsAskedWithAnExtendedTriggerMessage()
+
+        /// <summary>
+        /// A station of OCPP 1.6 whose certificate runs out is asked for a new
+        /// one after its BootNotification, with an ExtendedTriggerMessage of
+        /// SignChargePointCertificate - OCPP 1.6 has no other way to ask.
+        /// </summary>
+        [Test]
+        public async Task AStationOfOCPP16WhoseCertificateRunsOutIsAskedWithAnExtendedTriggerMessage()
+        {
+
+            est!.ValidFor     = TimeSpan.FromDays(10);
+            est.IssuedAgo     = TimeSpan.FromDays(355);
+
+            using var station = await Connect(User_Id.Parse("cs016"), Subprotocol: "ocpp1.6");
+
+            var (key, csr)    = KeyAndCSR("cs016");
+
+            using (key)
+            {
+
+                await Send(station, SignCertificate("m1", csr));
+
+                Assert.That((await Receive(station))[2]!["status"]!.Value<String>(), Is.EqualTo("Accepted"));
+
+                var signed = await Receive(station);
+
+                await Send(station, new JArray(3, signed[1]!.Value<String>()!, new JObject(new JProperty("status", "Accepted"))));
+
+                await WaitFor(() => CSMS.StationCertificates.Get("cs016", "ChargingStationCertificate")?.Source == "signed",
+                              "the certificate the station of OCPP 1.6 took is not known");
+
+            }
+
+            await Send(station, new JArray(2, "b1", "BootNotification",
+                                           new JObject(new JProperty("chargePointVendor", "OpenChargingCloud"),
+                                                       new JProperty("chargePointModel",  "Test"))));
+
+            var booted  = await Receive(station);
+
+            Assert.That(booted[2]!["status"]!.Value<String>(), Is.EqualTo("Accepted"), booted.ToString());
+
+            var trigger = await Receive(station);
+
+            Assert.Multiple(() => {
+                Assert.That(trigger[0]!.Value<Int32>(),                         Is.EqualTo(2), trigger.ToString());
+                Assert.That(trigger[2]!.Value<String>(),                        Is.EqualTo("ExtendedTriggerMessage"));
+                Assert.That(trigger[3]!["requestedMessage"]!.Value<String>(),   Is.EqualTo("SignChargePointCertificate"));
+            });
+
+            await Send(station, new JArray(3, trigger[1]!.Value<String>()!, new JObject(new JProperty("status", "Accepted"))));
+
+            await WaitFor(() => CSMS.StationCertificates.Get("cs016", "ChargingStationCertificate")?.RenewalAnswer == "Accepted",
+                          "what the station of OCPP 1.6 answered was not noted");
 
         }
 

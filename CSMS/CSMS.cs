@@ -39,6 +39,7 @@ using cloud.charging.open.protocols.OCPP.Node.Serving;
 using cloud.charging.open.protocols.WWCP.Node.Logins;
 
 using OCPPv2_1_CSMS = cloud.charging.open.protocols.OCPPv2_1.CSMS;
+using OCPPv1_6_CS   = cloud.charging.open.protocols.OCPPv1_6;
 
 using cloud.charging.open.CSMS.Configuration;
 using cloud.charging.open.CSMS.CommandLine;
@@ -212,7 +213,8 @@ namespace cloud.charging.open.CSMS
         /// </remarks>
         public const String  DefaultOrganization           = "CSMS";
 
-        private readonly  OCPPv2_1_CSMS.TestCSMSNode  csms01;
+        private readonly  OCPPv2_1_CSMS.TestCSMSNode            csms01;
+        private readonly  OCPPv1_6_CS.TestCentralSystemNode     csms16;
 
         #endregion
 
@@ -234,6 +236,14 @@ namespace cloud.charging.open.CSMS
         /// </summary>
         public OCPPv2_1_CSMS.TestCSMSNode  Node
             => csms01;
+
+        /// <summary>
+        /// The OCPP 1.6 central system node this CSMS speaks through to the
+        /// charging stations of OCPP 1.6, under the same name as the one of
+        /// OCPP 2.1.
+        /// </summary>
+        public OCPPv1_6_CS.TestCentralSystemNode  Node1_6
+            => csms16;
 
         /// <summary>
         /// The JSON API at "/api/".
@@ -383,10 +393,16 @@ namespace cloud.charging.open.CSMS
 
             csms01 = BuildOCPPNode(this.OCPP);
 
+            // The charging stations of OCPP 1.6 are served by a node of their
+            // own, under the same name: the station port hands it every
+            // WebSocket that asks for OCPP 1.6 (CSMS.Connecting.cs, Node16).
+            csms16 = BuildOCPP16Node(this.OCPP);
+
             // Before anything that takes a request in a station's name: in the
             // overlay network a frame names its sender itself, and a station's
             // connection speaks for itself alone (see CSMS.SenderGate.cs).
             AttachSenderGate(csms01);
+            AttachSenderGate(csms16);
 
             AttachSSHKeyEnrolment(csms01);
 
@@ -396,6 +412,7 @@ namespace cloud.charging.open.CSMS
             BuildKeyPins();
 
             this.Log.Info($"OCPP 2.1 CSMS '{csms01.Id}' is set up as {csms01.VendorName} {csms01.Model}.", "ocpp");
+            this.Log.Info($"OCPP 1.6 central system '{csms16.Id}' is set up beside it, for the charging stations of OCPP 1.6.", "ocpp");
 
             // The CSRs of the charging stations, to the PKI the file names -
             // and not to the test CA of the node.
@@ -701,6 +718,39 @@ namespace cloud.charging.open.CSMS
                    DisableMaintenanceTasks:        true,
 
                    DNSClient:                      this.DNSClient
+
+               );
+
+        #endregion
+
+        #region (private) BuildOCPP16Node(Configuration)
+
+        /// <summary>
+        /// The OCPP 1.6 node this CSMS speaks through to the charging stations
+        /// of OCPP 1.6: under the same name, vendor and model as the one of
+        /// OCPP 2.1, and with every HTTP API of its own switched off for the
+        /// same reason (see <see cref="BuildOCPPNode"/>).
+        /// </summary>
+        private OCPPv1_6_CS.TestCentralSystemNode BuildOCPP16Node(OCPPConfiguration Configuration)
+
+            => new (
+
+                   Id:                        NetworkingNode_Id.Parse(Configuration.NodeId     ?? OCPPConfiguration.DefaultNodeId),
+                   VendorName:                Configuration.VendorName                         ?? OCPPConfiguration.DefaultVendorName,
+                   Model:                     Configuration.Model                              ?? OCPPConfiguration.DefaultModel,
+                   SerialNumber:              Configuration.SerialNumber,
+                   SoftwareVersion:           Configuration.SoftwareVersion                    ?? Version,
+                   Description:               I18NString.Empty,
+
+                   HTTPAPI_Disabled:          true,
+                   HTTPUploadAPI_Disabled:    true,
+
+                   ControlWebSocketServer:    null,
+
+                   DisableSendHeartbeats:     true,
+                   DisableMaintenanceTasks:   true,
+
+                   DNSClient:                 this.DNSClient
 
                );
 

@@ -172,7 +172,7 @@ namespace cloud.charging.open.CSMS.Tests
 
             using var cli = Console();
 
-            Assert.That((await Run(cli, "use cs001")).Single(), Is.EqualTo("Using the charging station 'cs001': the OCPP commands go to it."));
+            Assert.That((await Run(cli, "use cs001")).Single(), Is.EqualTo("Using the charging station 'cs001': the OCPP 2.1 commands go to it."));
 
             var lines = await Run(cli, "reset immediate");
 
@@ -300,7 +300,106 @@ namespace cloud.charging.open.CSMS.Tests
             var lines = await Run(cli, "connections");
 
             Assert.That(lines.First(),  Is.EqualTo("1 charging station connection(s):"));
-            Assert.That(lines[1],       Does.Match(@"^  cs001  from 127\.0\.0\.1:\d+, frames in/out \d+/\d+, last in .+, last out .+$"));
+            Assert.That(lines[1],       Does.Match(@"^  cs001  OCPP 2\.1, from 127\.0\.0\.1:\d+, frames in/out \d+/\d+, last in .+, last out .+$"));
+
+        }
+
+        #endregion
+
+    }
+
+
+    /// <summary>
+    /// A CSMS whose file names no subprotocols offers OCPP 1.6 as well: a
+    /// station of OCPP 1.6 gets in, and is served by the node of OCPP 1.6.
+    /// </summary>
+    [TestFixture]
+    public class StationOfOCPP16ByDefaultTests : AConnectedStationTests
+    {
+
+        protected override String Subprotocol
+            => "ocpp1.6";
+
+        protected override JObject Configuration
+        {
+            get
+            {
+                var configuration = base.Configuration;
+                ((JObject) configuration["webSocketServer"]!).Remove("subprotocols");
+                return configuration;
+            }
+        }
+
+        [Test]
+        public void AStationOfOCPP16GetsInWhereTheFileNamesNoSubprotocols()
+        {
+
+            Assert.Multiple(() => {
+                Assert.That(CSMS.OCPPServerSettings.Subprotocols,                                     Is.EqualTo(new[] { "ocpp2.1", "ocpp2.0.1", "ocpp1.6" }));
+                Assert.That(CSMS.StationConnections.Single(connection => connection.Station == "cs001").OCPPVersion,  Is.EqualTo("1.6"));
+            });
+
+        }
+
+    }
+
+
+    /// <summary>
+    /// The OCPP commands of the console for a charging station of OCPP 1.6:
+    /// 'use' says which version it speaks, and the library's commands of OCPP
+    /// 1.6 go to it through the node of OCPP 1.6.
+    /// </summary>
+    [TestFixture]
+    public class StationOperationOfOCPP16Tests : AConnectedStationTests
+    {
+
+        protected override String Subprotocol
+            => "ocpp1.6";
+
+        private static async Task<String[]> Run(CSMSCLI  CLI,
+                                                String   CommandLine)
+        {
+
+            var lines = await CLI.Execute(CommandLine);
+
+            TestContext.Out.WriteLine($"> {CommandLine}");
+            TestContext.Out.WriteLine(String.Join(Environment.NewLine, lines));
+
+            return lines;
+
+        }
+
+        #region AnOCPP16CommandGoesToTheStationOfOCPP16InUse()
+
+        /// <summary>
+        /// 'use' chooses the station of OCPP 1.6, and reset is sent to it as a
+        /// Reset of OCPP 1.6; a command OCPP 1.6 has not is said to be none,
+        /// and nothing is sent.
+        /// </summary>
+        [Test]
+        public async Task AnOCPP16CommandGoesToTheStationOfOCPP16InUse()
+        {
+
+            OnCall = (action, payload, n) => action == "Reset"
+                                                 ? [ new JArray(3, "{id}", new JObject(new JProperty("status", "Accepted"))) ]
+                                                 : [];
+
+            using var cli = new CSMSCLI(CSMS);
+
+            Assert.That((await Run(cli, "use cs001")).Single(), Is.EqualTo("Using the charging station 'cs001': the OCPP 1.6 commands go to it."));
+
+            var lines = await Run(cli, "reset hard");
+
+            Assert.Multiple(() => {
+                Assert.That(lines.First(),                               Does.StartWith("reset hard => "));
+                Assert.That(String.Join(" ", lines),                     Does.Contain("Accepted"));
+                Assert.That(Calls.Single()[2]!.Value<String>(),          Is.EqualTo("Reset"));
+                Assert.That(Calls.Single()[3]!["type"]!.Value<String>(), Is.EqualTo("Hard"));
+            });
+
+            var connections = await Run(cli, "connections");
+
+            Assert.That(connections[1], Does.StartWith("  cs001  OCPP 1.6, from 127.0.0.1:"));
 
         }
 

@@ -75,11 +75,22 @@ namespace cloud.charging.open.CSMS.Tests
 
         #endregion
 
+        #region (protected virtual) Subprotocol
+
+        /// <summary>
+        /// What the station speaks: OCPP 2.1, unless a test says otherwise.
+        /// </summary>
+        protected virtual String Subprotocol
+            => "ocpp2.1";
+
+        #endregion
+
         #region (override) Configuration
 
         /// <summary>
         /// A CSMS whose charging station server is switched on, on the
-        /// loopback address, over security profile 1.
+        /// loopback address, over security profile 1 - and offers OCPP 2.1,
+        /// and what the station speaks.
         /// </summary>
         protected override JObject Configuration
             => new (
@@ -89,7 +100,9 @@ namespace cloud.charging.open.CSMS.Tests
                        new JProperty("address",           "127.0.0.1"),
                        new JProperty("port",              TestPorts.Free().ToUInt16()),
                        new JProperty("clientAuthentication",  new JArray("httpAuthWithoutTLS")),
-                       new JProperty("subprotocols",      new JArray("ocpp2.1"))
+                       new JProperty("subprotocols",      Subprotocol == "ocpp2.1"
+                                                              ? new JArray("ocpp2.1")
+                                                              : new JArray("ocpp2.1", Subprotocol))
                    ))
                );
 
@@ -116,7 +129,7 @@ namespace cloud.charging.open.CSMS.Tests
             Assert.That(CSMS.WebSocketLogins.TrySetPasswordAuthentication(User_Id.Parse("cs001"), ThePassword, null, null, out var error), Is.True, error);
 
             station = new ClientWebSocket();
-            station.Options.AddSubProtocol("ocpp2.1");
+            station.Options.AddSubProtocol(Subprotocol);
             station.Options.SetRequestHeader("Authorization", "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes($"cs001:{ThePassword}")));
 
             await station.ConnectAsync(new Uri($"ws://127.0.0.1:{CSMS.OCPPServerSettings.TCPPort}"), CancellationToken.None);

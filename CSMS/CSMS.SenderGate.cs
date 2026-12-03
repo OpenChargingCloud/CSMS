@@ -64,17 +64,36 @@ namespace cloud.charging.open.CSMS
 
         private void AttachSenderGate(OCPPv2_1_CSMS.TestCSMSNode Node)
         {
-            Node.OCPP.IN.SenderGate = (connection, node, path, action) => {
+            Node.OCPP.IN.SenderGate = SenderGate;
+        }
 
-                if (WhyNotFrom(connection, node, path) is not String why)
-                    return null;
+        /// <summary>
+        /// The same for the node of OCPP 1.6: a station of OCPP 1.6 speaks for
+        /// itself alone as well.
+        /// </summary>
+        private void AttachSenderGate(protocols.OCPPv1_6.TestCentralSystemNode Node)
+        {
+            Node.OCPP.IN.SenderGate = SenderGate;
+        }
 
-                Log.Warning($"'{node}' sent {action} in the name of '{SourceOf(path)}', and it is dropped: {why}",
-                            "ocpp", "station", "security");
+        /// <summary>
+        /// Why a frame that came in is dropped, said in the log; null where it
+        /// is taken.
+        /// </summary>
+        private String? SenderGate(IMessageConnection  Connection,
+                                   NetworkingNode_Id?  Node,
+                                   NetworkPath         Path,
+                                   String              Action)
+        {
 
-                return why;
+            if (WhyNotFrom(Connection, Node, Path) is not String why)
+                return null;
 
-            };
+            Log.Warning($"'{Node}' sent {Action} in the name of '{SourceOf(Path)}', and it is dropped: {why}",
+                        "ocpp", "station", "security");
+
+            return why;
+
         }
 
         #endregion

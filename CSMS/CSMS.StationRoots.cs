@@ -21,6 +21,8 @@ using System.Security.Cryptography.X509Certificates;
 
 using Newtonsoft.Json.Linq;
 
+using org.GraphDefined.Vanaheimr.Hermod.WebSocket;
+
 using cloud.charging.open.protocols.WWCP.NetworkingNode;
 using cloud.charging.open.protocols.WWCP.Node.Logging;
 using cloud.charging.open.protocols.OCPPv2_1;
@@ -46,6 +48,7 @@ namespace cloud.charging.open.CSMS
     /// <param name="LastIn">When the last came.</param>
     /// <param name="LastOut">When the last went.</param>
     /// <param name="Outbound">Whether this CSMS connected to it, at the address <paramref name="From"/> says.</param>
+    /// <param name="OCPPVersion">The version of OCPP it speaks: "2.1" - OCPP 2.0.1 included -, or "1.6".</param>
     public sealed record StationConnection(String           Station,
                                            Boolean          OverSSH,
                                            String?          From,
@@ -53,7 +56,8 @@ namespace cloud.charging.open.CSMS
                                            UInt64?          FramesOut,
                                            DateTimeOffset?  LastIn,
                                            DateTimeOffset?  LastOut,
-                                           Boolean          Outbound   = false);
+                                           Boolean          Outbound      = false,
+                                           String           OCPPVersion   = "2.1");
 
     /// <summary>
     /// A certificate a charging station says it has, as GetInstalledCertificateIds
@@ -228,6 +232,28 @@ namespace cloud.charging.open.CSMS
         #endregion
 
 
+        #region (private) StationWebSockets / StationsOverSSH
+
+        /// <summary>
+        /// The WebSockets of the charging stations at the station port: of
+        /// OCPP 2.1 and of OCPP 1.6 alike.
+        /// </summary>
+        private IEnumerable<WebSocketServerConnection> StationWebSockets
+            => StationServers.SelectMany(server => server.WebSocketConnections);
+
+        /// <summary>
+        /// The charging stations connected over SSH, in OCPP 2.1 and OCPP 1.6
+        /// alike - none where OCPP is not served over SSH.
+        /// </summary>
+        private IEnumerable<NetworkingNode_Id> StationsOverSSH
+
+            => ocppOverSSHServed
+                   ? (ocppSshServer?.  ConnectedNetworkingNodeIds ?? []).
+                         Concat(ocppSshServer16?.ConnectedNetworkingNodeIds ?? [])
+                   : [];
+
+        #endregion
+
         #region ConnectedStations
 
         /// <summary>
@@ -235,8 +261,8 @@ namespace cloud.charging.open.CSMS
         /// </summary>
         public IReadOnlyList<String> ConnectedStations
 
-            => [.. (ocppWebSocketServer?.WebSocketConnections.Select(StationOn).OfType<String>() ?? []).
-                   Concat(ocppOverSSHServed ? (ocppSshServer?.ConnectedNetworkingNodeIds.Select(id => id.ToString()) ?? []) : []).
+            => [.. StationWebSockets.Select(StationOn).OfType<String>().
+                   Concat(StationsOverSSH.Select(id => id.ToString())).
                    Concat(NodesConnectedTo.Select(connection => connection.RemoteNodeId!)).
                    Where(station => station.Length > 0).
                    Distinct().
@@ -258,28 +284,32 @@ namespace cloud.charging.open.CSMS
 
                 var connections = new List<StationConnection>();
 
-                foreach (var connection in ocppWebSocketServer?.WebSocketConnections ?? [])
-                    connections.Add(new StationConnection(
-                                        Station:    StationOn(connection),
-                                        OverSSH:    false,
-                                        From:       connection.RemoteSocket.ToString(),
-                                        FramesIn:   connection.FramesReceivedCounter,
-                                        FramesOut:  connection.FramesSentCounter,
-                                        LastIn:     connection.LastReceivedTimestamp,
-                                        LastOut:    connection.LastSentTimestamp
-                                    ));
+                foreach (var (server, version) in new[] { (ocppWebSocketServer, "2.1"), (ocppWebSocketServer16, "1.6") })
+                    foreach (var connection in server?.WebSocketConnections ?? [])
+                        connections.Add(new StationConnection(
+                                            Station:      StationOn(connection),
+                                            OverSSH:      false,
+                                            From:         connection.RemoteSocket.ToString(),
+                                            FramesIn:     connection.FramesReceivedCounter,
+                                            FramesOut:    connection.FramesSentCounter,
+                                            LastIn:       connection.LastReceivedTimestamp,
+                                            LastOut:      connection.LastSentTimestamp,
+                                            OCPPVersion:  version
+                                        ));
 
                 if (ocppOverSSHServed)
-                    foreach (var id in ocppSshServer?.ConnectedNetworkingNodeIds ?? [])
-                        connections.Add(new StationConnection(
-                                            Station:    id.ToString(),
-                                            OverSSH:    true,
-                                            From:       null,
-                                            FramesIn:   null,
-                                            FramesOut:  null,
-                                            LastIn:     null,
-                                            LastOut:    null
-                                        ));
+                    foreach (var (server, version) in new[] { (ocppSshServer, "2.1"), (ocppSshServer16, "1.6") })
+                        foreach (var id in server?.ConnectedNetworkingNodeIds ?? [])
+                            connections.Add(new StationConnection(
+                                                Station:      id.ToString(),
+                                                OverSSH:      true,
+                                                From:         null,
+                                                FramesIn:     null,
+                                                FramesOut:    null,
+                                                LastIn:       null,
+                                                LastOut:      null,
+                                                OCPPVersion:  version
+                                            ));
 
                 // And the ones this CSMS connected to itself: at their address,
                 // which is where they are, and no more is said of them here -
@@ -314,6 +344,9 @@ namespace cloud.charging.open.CSMS
 
             if (!NetworkingNode_Id.TryParse(Station, out var id) || !IsConnected(Station))
                 return new StationCertificatesAnswer(false, NotConnected, $"The charging station '{Station}' is not connected.");
+
+            if (SpeaksOCPP16(id))
+                return await InstalledOn16(Station, id);
 
             try
             {
@@ -379,6 +412,9 @@ namespace cloud.charging.open.CSMS
             if (!NetworkingNode_Id.TryParse(Station, out var id) || !IsConnected(Station))
                 answer = new StationCertificatesAnswer(false, NotConnected, $"The charging station '{Station}' is not connected.");
 
+            else if (SpeaksOCPP16(id))
+                answer = await InstallRoot16(Station, id, Root);
+
             else
             {
                 try
@@ -434,6 +470,9 @@ namespace cloud.charging.open.CSMS
 
             if (!NetworkingNode_Id.TryParse(Station, out var id) || !IsConnected(Station))
                 answer = new StationCertificatesAnswer(false, NotConnected, $"The charging station '{Station}' is not connected.");
+
+            else if (SpeaksOCPP16(id))
+                answer = await DeleteFrom16(Station, id, HashAlgorithm, IssuerNameHash, IssuerKeyHash, SerialNumber);
 
             else
             {

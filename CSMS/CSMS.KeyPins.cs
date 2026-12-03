@@ -586,9 +586,9 @@ namespace cloud.charging.open.CSMS
         /// </summary>
         public Boolean InOverlayNetwork(String Node)
 
-            => (ocppWebSocketServer?.WebSocketConnections.Any(connection => StationOn(connection) == Node &&
-                                                                            connection.TryGetCustomDataAs<NetworkingMode>(WebSocketKeys.NetworkingMode, out var mode) &&
-                                                                            mode == NetworkingMode.OverlayNetwork) ?? false) ||
+            => StationWebSockets.Any(connection => StationOn(connection) == Node &&
+                                                   connection.TryGetCustomDataAs<NetworkingMode>(WebSocketKeys.NetworkingMode, out var mode) &&
+                                                   mode == NetworkingMode.OverlayNetwork) ||
                // One this CSMS connected to itself, as a local controller or a
                // gateway: both are connected to in the overlay network.
                ConnectedAs(Node) is { ConnectionType: protocols.WWCP.Node.Connections.ConnectionType.LocalController or
