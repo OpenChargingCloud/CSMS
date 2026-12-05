@@ -197,18 +197,17 @@ namespace cloud.charging.open.CSMS
             Connections = new ConnectionStore(
                               System.IO.Path.Combine(directory, ConnectionStore.DefaultDirectoryName),
                               TimeProvider,
-                              NodeNoun
-                          ) {
+                              NodeNoun,
 
-                              // The one rule of every node, but in OCPP 2.1:
-                              // a CSMS has no node of OCPP 1.6 that connects.
-                              // And an EMSP besides, which it connects to over OCPI.
-                              Rules = new ConnectionRules {
-                                          Types    = [ .. ConnectionRules.Every, ConnectionType.EMSP ],
-                                          OCPP1_6  = false
-                                      }
+                              // OCPP's rules, but in OCPP 2.1: a CSMS has no
+                              // node of OCPP 1.6 that connects. And an EMSP
+                              // besides, which it connects to over OCPI.
+                              OCPPConnecting.Rules with {
+                                  Types     = [ .. ConnectionRules.Every, ConnectionType.EMSP ],
+                                  Versions  = [ OCPPVersion.OCPP2_1 ]
+                              }
 
-                          };
+                          );
 
             keyPinning       = NewKeyPinning();
             OCPPConnecting.MakeTLSClientSource();
