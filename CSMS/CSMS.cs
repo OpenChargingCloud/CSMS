@@ -482,6 +482,14 @@ namespace cloud.charging.open.CSMS
 
             #endregion
 
+            #region The charging tickets the stations started on
+
+            // After OCPI, because a transaction that ended is a charge detail
+            // record of OCPI 2.3.0 - see CSMS.ChargingTickets.cs.
+            BuildChargingTickets();
+
+            #endregion
+
             #region What somebody signed in over SSH gets
 
             // A CSMS's command line, with its commands beside the node's -
@@ -535,6 +543,10 @@ namespace cloud.charging.open.CSMS
             // The payment page, after the stations' port: a page that sells
             // charges at stations that cannot connect yet is no use to anybody.
             await StartWebPayments();
+
+            // The charge detail records of the charging tickets the EMSPs did
+            // not take yet, sent again - see CSMS.ChargingTickets.cs.
+            StartChargingTickets();
 
         }
 
@@ -602,7 +614,14 @@ namespace cloud.charging.open.CSMS
                 {
                     // First, so that nobody is shown a price for a station
                     // this CSMS is about to hang up on.
-                    await StopWebPayments();
+                    try
+                    {
+                        await StopWebPayments();
+                    }
+                    finally
+                    {
+                        await StopChargingTickets();
+                    }
                 }
                 finally
                 {

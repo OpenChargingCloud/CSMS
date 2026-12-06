@@ -567,6 +567,58 @@ Behind it, `/api/v1/key-pins`:
 Reading is at the stations' permission; a pin set, a rollover, forgetting where
 a station is and the signing key at the certificates'.
 
+### Charging tickets the stations started on
+
+A station checks a charging ticket of an EMSP by itself, offline, and starts on
+it ("Charging Tickets" 0.4, section 10). The CSMS hears of it once the station
+is online again: in OCPP 2.1 from the `TransactionEvent`, its idToken of the
+type `ChargingTicket` - the ticket's id, 32 hexadecimal characters, lower case -,
+the EMSP in its `additionalInfo` (`{"additionalIdToken": "DE*GDF", "type":
+"EMSP"}`), the ticket and the start request in its `customData`; in OCPP 1.6
+from the `StartTransaction`, whose idTag is the first 20 characters of the id.
+Every such transaction is kept in `charging-tickets/ticket-uses.json` beside
+the configuration file, with its evidence, for 90 days after it ended.
+
+- **Section 10.9, a ticket started on twice.** One ticket in two transactions -
+  at two stations, both offline - means its key was copied. The CSMS says so
+  in the log, with every transaction, as soon as the second station reports,
+  and each use names the others. An idTag of OCPP 1.6 of 20 hexadecimal
+  characters may be a card's UID as well: it is a ticket's only where the full
+  id of a ticket the CSMS knows begins with it, before or after, and never
+  where the card was accepted as a roaming partner's token.
+- **The EMSP is told.** The CSMS POSTs the ticket started on twice to
+  `/api/v1/tickets/doubleUses` on the EMSP's own HTTP API, beside OCPI - at its
+  versions URL without the `/ext/versions` it ends in, which keeps the path of a
+  reverse proxy, and otherwise at its scheme, host and port -, with
+  `Authorization: Token` and
+  the token of OCPI the EMSP handed out, encoded as for OCPI: `{"ticketId",
+  "emsp", "uses": [...]}`, each use with this operator's `countryCode` and
+  `partyId`, the `locationId` and `evseUId` where the station stands at a
+  location, `stationId`, `transactionId`, `start`, the `idTagShort` of OCPP 1.6
+  and the `evidence`. It is told again with every further start. A report the
+  EMSP does not take is sent again as a CDR is; one it cannot read (400), or of
+  a ticket it did not issue (404), is not.
+- **The charge detail record.** When the transaction ends it is a CDR of OCPI
+  2.3.0, POSTed to the cdrs module of the EMSP that issued the ticket: its token
+  of the type `APP_USER`, `uid` and `contract_id` the full id of the ticket
+  (also for a transaction of OCPP 1.6), `auth_method` `WHITELIST`, the location
+  the station stands at and the EVSE `{station}-{evse}` there, the cost by the
+  tariff the connector names, settled as a charge on the payment page is - and
+  none, said in its remark, where the connector names no tariff. One the EMSP
+  does not take is sent again after 1, 5 and 30 minutes, 2 hours and then every
+  6 hours, while it is kept. A station at no location of OCPI 2.3.0, or an EVSE
+  without an EVSE ID of eMI3, is no CDR, and the use says why. The CDR is kept
+  once in the store of the OCPI library, as a CPO's CDR is, under the party of
+  its token: the EMSP is given it when it asks for its own.
+
+Behind it, `/api/v1/charging-tickets`, at the permission to read the roaming:
+
+| | |
+|---|---|
+| `GET .../uses` | every transaction of a ticket, without its evidence, and how many tickets were started on twice |
+| `GET .../uses?twice=true` | the tickets started on twice, each with its transactions |
+| `GET .../uses/{station}/{transactionId}` | one transaction, with its evidence and its CDR; 404 where it is not known |
+
 ### Stations, local controllers and gateways the CSMS connects to
 
 A charging station, a local controller or a gateway that cannot connect to the CSMS - behind a

@@ -1,0 +1,1047 @@
+/*
+ * Copyright (c) 2014-2026 GraphDefined GmbH <achim.friedland@graphdefined.com>
+ * This file is part of CSMS <https://github.com/OpenChargingCloud/CSMS>
+ *
+ * Licensed under the Affero GPL license, Version 3.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.gnu.org/licenses/agpl.html
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#region Usings
+
+using System.Net;
+using System.Net.WebSockets;
+using System.Text;
+
+using Newtonsoft.Json.Linq;
+
+using NUnit.Framework;
+
+using org.GraphDefined.Vanaheimr.Illias;
+using org.GraphDefined.Vanaheimr.Hermod;
+using org.GraphDefined.Vanaheimr.Hermod.HTTP;
+
+using cloud.charging.open.protocols.OCPI;
+using cloud.charging.open.protocols.WWCP.Node.TestKit;
+using cloud.charging.open.protocols.WWCP.Node.Logins;
+
+using cloud.charging.open.CSMS.ChargingTickets;
+using cloud.charging.open.CSMS.OCPI;
+using cloud.charging.open.CSMS.WebPayments;
+
+#endregion
+
+namespace cloud.charging.open.CSMS.Tests
+{
+
+    #region ChargingTickets
+
+    /// <summary>
+    /// What the fixtures below send and look for: a ticket, the frames of a
+    /// station that started on it, a second station, and an EMSP that takes
+    /// charge detail records.
+    /// </summary>
+    internal static class ChargingTickets
+    {
+
+        /// <summary>
+        /// The id of a ticket: 32 hexadecimal characters, lower case.
+        /// </summary>
+        public const String  TicketId  = "3f2a91c04b7d4e18a6c2d0f9b1e87a55";
+
+        /// <summary>
+        /// The idTag of OCPP 1.6 the ticket is started with: its first 20
+        /// characters.
+        /// </summary>
+        public const String  ShortId   = "3f2a91c04b7d4e18a6c2";
+
+        /// <summary>
+        /// The EMSP that issued it.
+        /// </summary>
+        public const String  EMSP      = "DE*GDF";
+
+        /// <summary>
+        /// A CSMS that speaks OCPI 2.3.0, and calls roaming partners on this
+        /// machine.
+        /// </summary>
+        public static JObject Configuration(JObject Base)
+            => TestCSMSs.LoopbackPartners(StationsAtLocations.With230(Base));
+
+        /// <summary>
+        /// A TransactionEvent of OCPP 2.1, with the meter in Wh; the idToken of
+        /// the ticket - or the given one - in the first.
+        /// </summary>
+        public static JArray TransactionEvent(String   EventType,
+                                              String   TransactionId,
+                                              Int32    SequenceNumber,
+                                              Decimal  MeterWh,
+                                              Int32    EVSEId     = 1,
+                                              JObject? IdToken    = null)
+        {
+
+            var transactionInfo = new JObject(
+                                      new JProperty("transactionId",  TransactionId),
+                                      new JProperty("chargingState",  EventType == "Ended" ? "Idle" : "Charging")
+                                  );
+
+            if (EventType == "Ended")
+                transactionInfo.Add("stoppedReason", "Local");
+
+            var payload = new JObject(
+                              new JProperty("eventType",        EventType),
+                              new JProperty("timestamp",        DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")),
+                              new JProperty("triggerReason",    EventType == "Started" ? "Authorized" : EventType == "Ended" ? "StopAuthorized" : "MeterValuePeriodic"),
+                              new JProperty("seqNo",            SequenceNumber),
+                              new JProperty("transactionInfo",  transactionInfo),
+                              new JProperty("evse",             new JObject(new JProperty("id", EVSEId), new JProperty("connectorId", 1))),
+                              new JProperty("meterValue",       new JArray(new JObject(
+                                  new JProperty("timestamp",     DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")),
+                                  new JProperty("sampledValue",  new JArray(new JObject(
+                                      new JProperty("value",          MeterWh),
+                                      new JProperty("measurand",      "Energy.Active.Import.Register"),
+                                      new JProperty("unitOfMeasure",  new JObject(new JProperty("unit", "Wh")))
+                                  )))
+                              )))
+                          );
+
+            if (EventType == "Started")
+            {
+                payload.Add("offline",     true);
+                payload.Add("idToken",     IdToken ?? TicketToken());
+                payload.Add("customData",  Evidence());
+            }
+
+            return new JArray(2, Guid.NewGuid().ToString(), "TransactionEvent", payload);
+
+        }
+
+        /// <summary>
+        /// The idToken of the ticket, the EMSP in its additionalInfo.
+        /// </summary>
+        public static JObject TicketToken(String Id = TicketId)
+
+            => new (
+                   new JProperty("idToken",         Id),
+                   new JProperty("type",            "ChargingTicket"),
+                   new JProperty("additionalInfo",  new JArray(new JObject(
+                       new JProperty("additionalIdToken",  EMSP),
+                       new JProperty("type",               "EMSP")
+                   )))
+               );
+
+        /// <summary>
+        /// What a station keeps of the start, in the customData: the ticket and
+        /// the start request, here stand-ins of them.
+        /// </summary>
+        public static JObject Evidence()
+
+            => new (
+                   new JProperty("vendorId",      "org.openchargingcloud.tickets"),
+                   new JProperty("ticket",        "o2F2AmN0eXBuQ2hhcmdpbmdUaWNrZXQ"),
+                   new JProperty("startRequest",  "o2F2AmZ0aWNrZXRYIA")
+               );
+
+        /// <summary>
+        /// A StatusNotification of OCPP 2.1: the EVSE is made at the location.
+        /// </summary>
+        public static JArray StatusNotification(Int32 EVSEId)
+
+            => new (2, Guid.NewGuid().ToString(), "StatusNotification", new JObject(
+                       new JProperty("timestamp",        DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")),
+                       new JProperty("connectorStatus",  "Available"),
+                       new JProperty("evseId",           EVSEId),
+                       new JProperty("connectorId",      1)
+                   ));
+
+        /// <summary>
+        /// The EMSP DE*GDF as a roaming partner of OCPI 2.3.0, at the stub.
+        /// </summary>
+        public static async Task AddTheEMSP(CSMS CSMS, StubEMSP EMSP)
+        {
+
+            var result = await StationsAtLocations.Of(CSMS).AddRemoteParty(new RemotePartySpec(
+                                   CountryCode.Parse("DE"),
+                                   Party_Id.   Parse("GDF"),
+                                   Role.EMSP,
+                                   "Stub EMSP",
+                                   null,
+                                   AccessToken.Parse("csms-token-for-the-stub-emsp"),
+                                   AccessToken.Parse(StubEMSP.Token),
+                                   URL.Parse(EMSP.VersionsURL)
+                               ));
+
+            Assert.That(result.Success, Is.True, result.Message);
+
+        }
+
+    }
+
+    #endregion
+
+    #region StubEMSP
+
+    /// <summary>
+    /// An EMSP of OCPI 2.3.0 with what a charge detail record needs: its
+    /// versions, the details of 2.3.0, and the cdrs module it is POSTed to -
+    /// which takes it, or refuses it as often as it is told to.
+    /// </summary>
+    internal sealed class StubEMSP : IAsyncDisposable
+    {
+
+        /// <summary>The token the EMSP handed out for the CSMS to call it with.</summary>
+        public const String Token = "stub-emsp-token-for-cdrs";
+
+        private readonly HTTPServer  server;
+        private readonly ClosedPort  port;
+
+        public String         VersionsURL  { get; }
+
+        /// <summary>The charge detail records the CSMS POSTed, as they came.</summary>
+        public List<JObject>  CDRs         { get; } = [];
+
+        /// <summary>How many of them to refuse before one is taken.</summary>
+        public Int32          Refuse       { get; set; }
+
+        /// <summary>The reports of tickets started on twice the CSMS POSTed, with the Authorization they came with.</summary>
+        public List<(String? Authorization, JObject Report)>  DoubleUses  { get; } = [];
+
+        /// <summary>The HTTP status codes to answer the next reports with, before one is taken.</summary>
+        public Queue<HTTPStatusCode>  RefuseDoubleUses  { get; } = new();
+
+
+        private StubEMSP(HTTPServer Server, ClosedPort Port, String VersionsURL)
+        {
+            this.server       = Server;
+            this.port         = Port;
+            this.VersionsURL  = VersionsURL;
+        }
+
+
+        public static async Task<StubEMSP> Start()
+        {
+
+            var port    = new ClosedPort();
+
+            port.HandOver();
+
+            var server  = new HTTPServer(IPAddress: IPv4Address.Localhost, TCPPort: port.Number);
+            var origin  = $"http://127.0.0.1:{port}";
+            var stub    = new StubEMSP(server, port, $"{origin}/versions");
+            var api     = server.AddHTTPAPI(HTTPPath.Root);
+
+            api.AddHandler(
+                HTTPPath.Parse("/versions"),
+                request => Task.FromResult(JSON(request, new JArray(
+                               new JObject(
+                                   new JProperty("version",  "2.3.0"),
+                                   new JProperty("url",      $"{origin}/versions/2.3.0")
+                               )
+                           ))),
+                HTTPMethod.GET
+            );
+
+            api.AddHandler(
+                HTTPPath.Parse("/versions/2.3.0"),
+                request => Task.FromResult(JSON(request, new JObject(
+                               new JProperty("version",    "2.3.0"),
+                               new JProperty("endpoints",  new JArray(
+                                   new JObject(
+                                       new JProperty("identifier",  "credentials"),
+                                       new JProperty("role",        "RECEIVER"),
+                                       new JProperty("url",         $"{origin}/2.3.0/credentials")
+                                   ),
+                                   new JObject(
+                                       new JProperty("identifier",  "cdrs"),
+                                       new JProperty("role",        "RECEIVER"),
+                                       new JProperty("url",         $"{origin}/2.3.0/cdrs")
+                                   )
+                               ))
+                           ))),
+                HTTPMethod.GET
+            );
+
+            api.AddHandler(
+                HTTPPath.Parse("/2.3.0/cdrs"),
+                request => {
+
+                    lock (stub.CDRs)
+                    {
+
+                        if (stub.Refuse > 0)
+                        {
+                            stub.Refuse--;
+                            return Task.FromResult(JSON(request, null, 3000, "Not now."));
+                        }
+
+                        stub.CDRs.Add(JObject.Parse(request.HTTPBodyAsUTF8String ?? "{}"));
+
+                    }
+
+                    return Task.FromResult(JSON(request, null));
+
+                },
+                HTTPMethod.POST
+            );
+
+            // Beside OCPI, on the EMSP's own API.
+            api.AddHandler(
+                HTTPPath.Parse("/api/v1/tickets/doubleUses"),
+                request => {
+
+                    lock (stub.DoubleUses)
+                    {
+
+                        if (stub.RefuseDoubleUses.TryDequeue(out var refused))
+                            return Task.FromResult(new HTTPResponse.Builder(request) {
+                                                       HTTPStatusCode  = refused,
+                                                       ContentType     = HTTPContentType.Text.PLAIN,
+                                                       Content         = Encoding.UTF8.GetBytes("Not taken."),
+                                                       Connection      = ConnectionType.Close
+                                                   }.AsImmutable);
+
+                        stub.DoubleUses.Add((request.GetHeaderField("Authorization"), JObject.Parse(request.HTTPBodyAsUTF8String ?? "{}")));
+
+                    }
+
+                    return Task.FromResult(new HTTPResponse.Builder(request) {
+                                               HTTPStatusCode  = HTTPStatusCode.OK,
+                                               ContentType     = HTTPContentType.Application.JSON_UTF8,
+                                               Content         = Encoding.UTF8.GetBytes(new JObject(new JProperty("ticketId", ChargingTickets.TicketId), new JProperty("revoked", 0)).ToString()),
+                                               Connection      = ConnectionType.Close
+                                           }.AsImmutable);
+
+                },
+                HTTPMethod.POST
+            );
+
+            await server.Start();
+
+            return stub;
+
+        }
+
+
+        private static HTTPResponse JSON(HTTPRequest Request, JToken? Data, Int32 StatusCode = 1000, String StatusMessage = "OK")
+
+            => new HTTPResponse.Builder(Request) {
+                   HTTPStatusCode  = HTTPStatusCode.OK,
+                   ContentType     = HTTPContentType.Application.JSON_UTF8,
+                   Content         = Encoding.UTF8.GetBytes(
+                                         new JObject(
+                                             new JProperty("data",            Data),
+                                             new JProperty("status_code",     StatusCode),
+                                             new JProperty("status_message",  StatusMessage),
+                                             new JProperty("timestamp",       DateTimeOffset.UtcNow.ToString("o"))
+                                         ).ToString()
+                                     ),
+                   Connection      = ConnectionType.Close
+               }.AsImmutable;
+
+
+        public async ValueTask DisposeAsync()
+        {
+            await server.Stop();
+            port.Dispose();
+        }
+
+    }
+
+    #endregion
+
+    #region AnotherStation
+
+    /// <summary>
+    /// A second charging station, beside the one of the fixture: a plain
+    /// WebSocket that says what the test tells it, and reads whatever it is
+    /// answered.
+    /// </summary>
+    internal sealed class AnotherStation : IAsyncDisposable
+    {
+
+        private const String ThePassword = "another-password-long-enough-for-ocpp";
+
+        private readonly ClientWebSocket          socket  = new();
+        private readonly CancellationTokenSource  stop    = new();
+        private          Task?                    reading;
+
+        public static async Task<AnotherStation> Connect(CSMS CSMS, String Name, String Subprotocol = "ocpp2.1")
+        {
+
+            Assert.That(CSMS.WebSocketLogins.TrySetPasswordAuthentication(User_Id.Parse(Name), ThePassword, null, null, out var error), Is.True, error);
+
+            var station = new AnotherStation();
+
+            station.socket.Options.AddSubProtocol(Subprotocol);
+            station.socket.Options.SetRequestHeader("Authorization", "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes($"{Name}:{ThePassword}")));
+
+            await station.socket.ConnectAsync(new Uri($"ws://127.0.0.1:{CSMS.OCPPServerSettings.TCPPort}"), CancellationToken.None);
+
+            station.reading = Task.Run(station.Read);
+
+            for (var i = 0; i < 50 && !CSMS.IsConnected(Name); i++)
+                await Task.Delay(100);
+
+            Assert.That(CSMS.IsConnected(Name), Is.True, $"the station '{Name}' never counted as connected");
+
+            return station;
+
+        }
+
+        public Task Send(JArray Frame)
+
+            => socket.SendAsync(Encoding.UTF8.GetBytes(Frame.ToString(Newtonsoft.Json.Formatting.None)),
+                                WebSocketMessageType.Text,
+                                true,
+                                stop.Token);
+
+        private async Task Read()
+        {
+
+            var buffer = new Byte[1 << 16];
+
+            try
+            {
+                while (!stop.IsCancellationRequested && socket.State == WebSocketState.Open)
+                    if ((await socket.ReceiveAsync(buffer, stop.Token)).MessageType == WebSocketMessageType.Close)
+                        return;
+            }
+            catch (Exception)
+            { }
+
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+
+            stop.Cancel();
+
+            try { socket.Abort(); }                        catch { }
+            try { if (reading is not null) await reading; } catch { }
+
+            socket.Dispose();
+            stop.Dispose();
+
+        }
+
+    }
+
+    #endregion
+
+
+    /// <summary>
+    /// The charging tickets a station of OCPP 2.1 started on - white paper
+    /// "Charging Tickets" 0.4, section 10.9: kept with their evidence, a
+    /// ticket started on twice said, and every transaction that ended a
+    /// charge detail record for the EMSP that issued the ticket.
+    /// </summary>
+    [TestFixture]
+    public class ChargingTicketTests : AConnectedStationTests
+    {
+
+        #region (override) Configuration
+
+        protected override JObject Configuration
+            => ChargingTickets.Configuration(base.Configuration);
+
+        #endregion
+
+        #region (private) AtLOC1(EVSEs)
+
+        /// <summary>
+        /// The station cs001 at the location LOC1, with the given EVSEs made.
+        /// </summary>
+        private async Task AtLOC1(params Int32[] EVSEs)
+        {
+
+            Assert.That((await CSMS.AddLocationAsync(StationsAtLocations.ALocation("2.3.0", "LOC1", "cs001"))).Success, Is.True);
+
+            foreach (var evse in EVSEs)
+            {
+
+                await SendToTheCSMS(ChargingTickets.StatusNotification(evse));
+
+                await StationsAtLocations.Until(() => StationsAtLocations.EVSE(CSMS, "LOC1", $"cs001-{evse}") is not null,
+                                                $"The EVSE {evse} of the station was not made.");
+
+            }
+
+        }
+
+        #endregion
+
+
+        #region ATicketTransactionIsKeptAndItsCDRSentToItsEMSP()
+
+        /// <summary>
+        /// A transaction started with a ticket is kept from its start, with the
+        /// EMSP, the EVSE and the evidence the station sent; when it ends, its
+        /// charge detail record is POSTed to the EMSP: of the type APP_USER,
+        /// uid and contract_id the full id of the ticket.
+        /// </summary>
+        [Test]
+        public async Task ATicketTransactionIsKeptAndItsCDRSentToItsEMSP()
+        {
+
+            await using var emsp = await StubEMSP.Start();
+
+            await ChargingTickets.AddTheEMSP(CSMS, emsp);
+            await AtLOC1(1);
+
+            await SendToTheCSMS(ChargingTickets.TransactionEvent("Started", "T1", 0,  1_000));
+
+            await StationsAtLocations.Until(() => CSMS.TicketUseOf("cs001", "T1") is not null,
+                                            "The transaction of the ticket was not kept.");
+
+            var use = CSMS.TicketUseOf("cs001", "T1")!;
+
+            Assert.Multiple(() => {
+                Assert.That(use.IdToken,                              Is.EqualTo(ChargingTickets.TicketId));
+                Assert.That(use.EMSP,                                 Is.EqualTo(ChargingTickets.EMSP));
+                Assert.That(use.Offline,                              Is.True);
+                Assert.That(use.EVSEId,                               Is.EqualTo(1));
+                Assert.That(use.Evidence?.Value<String>("ticket"),    Is.EqualTo("o2F2AmN0eXBuQ2hhcmdpbmdUaWNrZXQ"), "The ticket in the customData was not kept as the evidence.");
+                Assert.That(use.CDRState,                             Is.Null, "A transaction that runs has no charge detail record.");
+            });
+
+            await SendToTheCSMS(ChargingTickets.TransactionEvent("Updated", "T1", 1,  6_000));
+            await SendToTheCSMS(ChargingTickets.TransactionEvent("Ended",   "T1", 2, 11_000));
+
+            await StationsAtLocations.Until(() => use.CDRState == TicketCDRStates.Sent,
+                                            $"The charge detail record was not taken by the EMSP: {use.CDRState} {use.CDRProblem}");
+
+            JObject cdr;
+
+            lock (emsp.CDRs)
+                cdr = emsp.CDRs.Single();
+
+            Assert.Multiple(() => {
+
+                Assert.That(use.EnergyWh,                                                   Is.EqualTo(10_000));
+
+                Assert.That(cdr["cdr_token"]?.Value<String>("type"),                        Is.EqualTo("APP_USER"));
+                Assert.That(cdr["cdr_token"]?.Value<String>("uid"),                         Is.EqualTo(ChargingTickets.TicketId));
+                Assert.That(cdr["cdr_token"]?.Value<String>("contract_id"),                 Is.EqualTo(ChargingTickets.TicketId));
+                Assert.That(cdr["cdr_token"]?.Value<String>("country_code"),                Is.EqualTo("DE"));
+                Assert.That(cdr["cdr_token"]?.Value<String>("party_id"),                    Is.EqualTo("GDF"));
+                Assert.That(cdr.Value<String>("auth_method"),                               Is.EqualTo("WHITELIST"));
+                Assert.That(cdr["cdr_location"]?.Value<String>("id"),                       Is.EqualTo("LOC1"));
+                Assert.That(cdr["cdr_location"]?.Value<String>("evse_uid"),                 Is.EqualTo("cs001-1"));
+                Assert.That(cdr.Value<Decimal>("total_energy"),                             Is.EqualTo(10m));
+                Assert.That(cdr.Value<String>("id"),                                        Is.EqualTo(OCPIv2_3_0.TicketCDRIdOf(use)));
+
+                // The page reads it as one of the operator's.
+                Assert.That(StationsAtLocations.Of(CSMS).CDRs.Select(json => json.Value<String>("id")),
+                            Does.Contain(OCPIv2_3_0.TicketCDRIdOf(use)));
+
+            });
+
+        }
+
+        #endregion
+
+        #region ATicketStartedAtTwoStationsIsSaid()
+
+        /// <summary>
+        /// One ticket in transactions of two stations: said in the log, handed
+        /// to whoever listens, on the JSON API - and each use names the other.
+        /// </summary>
+        [Test]
+        public async Task ATicketStartedAtTwoStationsIsSaid()
+        {
+
+            var told = new List<TicketUsedTwice>();
+
+            CSMS.OnTicketUsedTwice += twice => {
+                lock (told)
+                    told.Add(twice);
+                return Task.CompletedTask;
+            };
+
+            await AtLOC1(1);
+
+            await SendToTheCSMS(ChargingTickets.TransactionEvent("Started", "T1", 0, 1_000));
+
+            await StationsAtLocations.Until(() => CSMS.TicketUseOf("cs001", "T1") is not null,
+                                            "The transaction of the ticket at cs001 was not kept.");
+
+            Assert.That(CSMS.TicketsUsedTwice, Is.Empty, "One use is no use twice.");
+
+            await using var cs002 = await AnotherStation.Connect(CSMS, "cs002");
+
+            await cs002.Send(ChargingTickets.TransactionEvent("Started", "T7", 0, 50_000));
+
+            await StationsAtLocations.Until(() => { lock (told) return told.Count == 1; },
+                                            "Nobody was told of the ticket started on twice.");
+
+            using var admin  = await SignedIn();
+            var json         = await GetJSON(admin, "/api/v1/charging-tickets/uses?twice=true");
+
+            Assert.Multiple(() => {
+
+                Assert.That(told[0].TicketId,                                    Is.EqualTo(ChargingTickets.TicketId));
+                Assert.That(told[0].EMSP,                                        Is.EqualTo(ChargingTickets.EMSP));
+                Assert.That(told[0].Uses.Select(use => use.Key),                 Is.EqualTo(new[] { "cs001/T1", "cs002/T7" }));
+
+                Assert.That(CSMS.TicketUseOf("cs001", "T1")?.UsedAlsoIn,         Is.EqualTo(new[] { "cs002/T7" }));
+                Assert.That(CSMS.TicketUseOf("cs002", "T7")?.UsedAlsoIn,         Is.EqualTo(new[] { "cs001/T1" }));
+
+                Assert.That(json["usedTwice"]?[0]?.Value<String>("ticketId"),    Is.EqualTo(ChargingTickets.TicketId));
+                Assert.That(json["usedTwice"]?[0]?["uses"]?.Count(),             Is.EqualTo(2));
+                Assert.That(json["usedTwice"]?[0]?["uses"]?[0]?["evidence"],     Is.Null, "The list shows the evidence.");
+
+                Assert.That(CSMS.Log.Recent(500).Select(entry => entry.Message),
+                            Has.Some.StartsWith("The charging ticket 3f2a91c0... of DE*GDF was started on 2 times: 'T1' of 'cs001'"));
+
+            });
+
+        }
+
+        #endregion
+
+        #region TheEMSPIsToldOfATicketStartedTwice()
+
+        /// <summary>
+        /// The EMSP that issued a ticket started on twice is told, on its own
+        /// API, by the token it handed out - and told again of a third start.
+        /// </summary>
+        [Test]
+        public async Task TheEMSPIsToldOfATicketStartedTwice()
+        {
+
+            await using var emsp = await StubEMSP.Start();
+
+            await ChargingTickets.AddTheEMSP(CSMS, emsp);
+            await AtLOC1(1);
+
+            await SendToTheCSMS(ChargingTickets.TransactionEvent("Started", "T1", 0, 1_000));
+
+            await StationsAtLocations.Until(() => CSMS.TicketUseOf("cs001", "T1") is not null,
+                                            "The transaction of the ticket at cs001 was not kept.");
+
+            await using var cs002 = await AnotherStation.Connect(CSMS, "cs002");
+
+            await cs002.Send(ChargingTickets.TransactionEvent("Started", "T7", 0, 50_000));
+
+            await StationsAtLocations.Until(() => { lock (emsp.DoubleUses) return emsp.DoubleUses.Count == 1; },
+                                            "The EMSP was not told of the ticket started on twice.");
+
+            var (authorization, report) = emsp.DoubleUses[0];
+            var first                   = report["uses"]?[0] as JObject;
+
+            Assert.Multiple(() => {
+
+                Assert.That(authorization,                               Is.EqualTo("Token " + Convert.ToBase64String(Encoding.UTF8.GetBytes(StubEMSP.Token))));
+
+                Assert.That(report.Value<String>("ticketId"),            Is.EqualTo(ChargingTickets.TicketId));
+                Assert.That(report.Value<String>("emsp"),                Is.EqualTo(ChargingTickets.EMSP));
+                Assert.That(report["uses"]?.Select(use => use.Value<String>("stationId")),
+                                                                         Is.EqualTo(new[] { "cs001", "cs002" }));
+
+                Assert.That(first?.Value<String>("countryCode"),         Is.EqualTo(CSMS.PartyId.CountryCode.ToString()));
+                Assert.That(first?.Value<String>("partyId"),             Is.EqualTo(CSMS.PartyId.PartyId.    ToString()));
+                Assert.That(first?.Value<String>("locationId"),          Is.EqualTo("LOC1"));
+                Assert.That(first?.Value<String>("evseUId"),             Is.EqualTo("cs001-1"));
+                Assert.That(first?.Value<String>("transactionId"),       Is.EqualTo("T1"));
+                Assert.That(first?["start"],                             Is.Not.Null);
+                Assert.That(first?["idTagShort"],                        Is.Null, "A start of OCPP 2.1 names the full id.");
+                Assert.That(first?["evidence"],                          Is.Not.Null, "The evidence is not sent.");
+
+                // cs002 stands at no location.
+                Assert.That(report["uses"]?[1]?["locationId"],           Is.Null);
+
+                Assert.That(CSMS.TicketUseOf("cs001", "T1")?.TwiceReported,  Is.Not.Null);
+                Assert.That(CSMS.TicketUseOf("cs002", "T7")?.TwiceReported,  Is.Not.Null);
+
+            });
+
+            await cs002.Send(ChargingTickets.TransactionEvent("Started", "T8", 0, 60_000));
+
+            await StationsAtLocations.Until(() => { lock (emsp.DoubleUses) return emsp.DoubleUses.Count == 2; },
+                                            "The EMSP was not told of the third start.");
+
+            Assert.That(emsp.DoubleUses[1].Report["uses"]?.Select(use => use.Value<String>("transactionId")),
+                        Is.EqualTo(new[] { "T1", "T7", "T8" }));
+
+        }
+
+        #endregion
+
+        #region TheReportGoesBesideTheVersionsOfTheEMSP(VersionsURL, Expected)
+
+        /// <summary>
+        /// The EMSP is told at its versions URL without the "/ext/versions" it
+        /// ends in - behind a reverse proxy with its path -, and otherwise at
+        /// its scheme, host and port.
+        /// </summary>
+        [TestCase("https://example.org/emsp/ext/versions",   "https://example.org/emsp/api/v1/tickets/doubleUses")]
+        [TestCase("https://example.org/emsp/ext/versions/",  "https://example.org/emsp/api/v1/tickets/doubleUses")]
+        [TestCase("http://127.0.0.1:8080/ext/versions",      "http://127.0.0.1:8080/api/v1/tickets/doubleUses")]
+        [TestCase("http://127.0.0.1:8080/versions",          "http://127.0.0.1:8080/api/v1/tickets/doubleUses")]
+        [TestCase("https://example.org/ocpi/versions",       "https://example.org/api/v1/tickets/doubleUses")]
+        [TestCase("ftp://example.org/ext/versions",          null)]
+        [TestCase("not a URL",                               null)]
+        public void TheReportGoesBesideTheVersionsOfTheEMSP(String VersionsURL, String? Expected)
+        {
+            Assert.That(OCPIv2_3_0.TicketReportURLOf(VersionsURL)?.ToString(), Is.EqualTo(Expected));
+        }
+
+        #endregion
+
+        #region AReportTheEMSPDidNotTakeIsSentAgain()
+
+        /// <summary>
+        /// A report the EMSP did not take is sent again once it is time to -
+        /// and one it cannot read, or of a ticket it did not issue, not.
+        /// </summary>
+        [Test]
+        public async Task AReportTheEMSPDidNotTakeIsSentAgain()
+        {
+
+            await using var emsp = await StubEMSP.Start();
+
+            emsp.RefuseDoubleUses.Enqueue(HTTPStatusCode.ServiceUnavailable);
+
+            await ChargingTickets.AddTheEMSP(CSMS, emsp);
+            await AtLOC1(1);
+
+            await SendToTheCSMS(ChargingTickets.TransactionEvent("Started", "T1", 0, 1_000));
+
+            await StationsAtLocations.Until(() => CSMS.TicketUseOf("cs001", "T1") is not null,
+                                            "The transaction of the ticket at cs001 was not kept.");
+
+            await using var cs002 = await AnotherStation.Connect(CSMS, "cs002");
+
+            await cs002.Send(ChargingTickets.TransactionEvent("Started", "T7", 0, 50_000));
+
+            await StationsAtLocations.Until(() => CSMS.TicketUseOf("cs001", "T1") is { TwiceReportAttempts: 1 },
+                                            "The report was not sent.");
+
+            var use = CSMS.TicketUseOf("cs001", "T1")!;
+
+            Assert.Multiple(() => {
+                Assert.That(use.TwiceReported,       Is.Null);
+                Assert.That(use.TwiceReportProblem,  Does.Contain("503"));
+                Assert.That(use.NextTwiceReport,     Is.GreaterThan(DateTimeOffset.UtcNow));
+            });
+
+            // Time to send it again.
+            use.NextTwiceReport = DateTimeOffset.UtcNow.AddSeconds(-1);
+
+            await CSMS.SweepTicketUsesNow();
+
+            Assert.Multiple(() => {
+                Assert.That(use.TwiceReported,  Is.Not.Null, use.TwiceReportProblem);
+                Assert.That(emsp.DoubleUses,    Has.Count.EqualTo(1));
+            });
+
+            // A third start, of a ticket the EMSP says it did not issue: not sent again.
+            emsp.RefuseDoubleUses.Enqueue(HTTPStatusCode.NotFound);
+
+            await cs002.Send(ChargingTickets.TransactionEvent("Started", "T8", 0, 60_000));
+
+            await StationsAtLocations.Until(() => CSMS.TicketUseOf("cs002", "T8") is { TwiceReportAttempts: 1 },
+                                            "The report of the third start was not sent.");
+
+            var third = CSMS.TicketUseOf("cs002", "T8")!;
+
+            Assert.Multiple(() => {
+                Assert.That(third.TwiceReportProblem,  Does.Contain("404"));
+                Assert.That(third.NextTwiceReport,     Is.Null, "It is sent again.");
+            });
+
+        }
+
+        #endregion
+
+        #region ACDRTheEMSPDidNotTakeIsSentAgain()
+
+        /// <summary>
+        /// A charge detail record the EMSP did not take stays pending, with why,
+        /// and is sent again once it is time to.
+        /// </summary>
+        [Test]
+        public async Task ACDRTheEMSPDidNotTakeIsSentAgain()
+        {
+
+            await using var emsp = await StubEMSP.Start();
+
+            emsp.Refuse = 1;
+
+            await ChargingTickets.AddTheEMSP(CSMS, emsp);
+            await AtLOC1(1);
+
+            await SendToTheCSMS(ChargingTickets.TransactionEvent("Started", "T1", 0, 1_000));
+            await SendToTheCSMS(ChargingTickets.TransactionEvent("Ended",   "T1", 1, 3_000));
+
+            await StationsAtLocations.Until(() => CSMS.TicketUseOf("cs001", "T1") is { CDRAttempts: 1 },
+                                            "The charge detail record was not sent.");
+
+            var use = CSMS.TicketUseOf("cs001", "T1")!;
+
+            Assert.Multiple(() => {
+                Assert.That(use.CDRState,        Is.EqualTo(TicketCDRStates.Pending));
+                Assert.That(use.CDRProblem,      Does.Contain("Not now."));
+                Assert.That(use.NextCDRAttempt,  Is.GreaterThan(DateTimeOffset.UtcNow));
+            });
+
+            // Time to send it again.
+            use.NextCDRAttempt = DateTimeOffset.UtcNow.AddSeconds(-1);
+
+            await CSMS.SweepTicketUsesNow();
+
+            Assert.Multiple(() => {
+                Assert.That(use.CDRState,  Is.EqualTo(TicketCDRStates.Sent), use.CDRProblem);
+                Assert.That(emsp.CDRs,     Has.Count.EqualTo(1));
+
+                // Sent twice, and kept once.
+                Assert.That(StationsAtLocations.Of(CSMS).CDRs.Count(json => json.Value<String>("id") == OCPIv2_3_0.TicketCDRIdOf(use)),
+                            Is.EqualTo(1));
+            });
+
+        }
+
+        #endregion
+
+        #region AStationAtNoLocationIsNoCDR()
+
+        /// <summary>
+        /// A transaction of a station at no location is kept, and is no charge
+        /// detail record: there is no place to name.
+        /// </summary>
+        [Test]
+        public async Task AStationAtNoLocationIsNoCDR()
+        {
+
+            await SendToTheCSMS(ChargingTickets.TransactionEvent("Started", "T1", 0, 1_000));
+            await SendToTheCSMS(ChargingTickets.TransactionEvent("Ended",   "T1", 1, 2_000));
+
+            await StationsAtLocations.Until(() => CSMS.TicketUseOf("cs001", "T1")?.CDRState is not null,
+                                            "The end of the transaction was not heard.");
+
+            var use = CSMS.TicketUseOf("cs001", "T1")!;
+
+            Assert.Multiple(() => {
+                Assert.That(use.CDRState,    Is.EqualTo(TicketCDRStates.None));
+                Assert.That(use.CDRProblem,  Does.Contain("stands at no location"));
+            });
+
+        }
+
+        #endregion
+
+        #region AnotherIdTokenIsNoTicket()
+
+        /// <summary>
+        /// A transaction started with a card, or with an idToken of the type
+        /// ChargingTicket that is no ticket's id, is not kept.
+        /// </summary>
+        [TestCase("ISO14443",        "04A2B3C4D5E6F7")]
+        [TestCase("ChargingTicket",  "not-a-ticket-id")]
+        public async Task AnotherIdTokenIsNoTicket(String Type, String IdToken)
+        {
+
+            await SendToTheCSMS(ChargingTickets.TransactionEvent("Started", "T1", 0, 1_000, IdToken: new JObject(
+                                    new JProperty("idToken",  IdToken),
+                                    new JProperty("type",     Type)
+                                )));
+
+            // Nothing to wait for: what is not kept never shows.
+            await Task.Delay(1000);
+
+            Assert.That(CSMS.TicketUses, Is.Empty);
+
+        }
+
+        #endregion
+
+        #region TheUsesAreKeptBetweenStarts()
+
+        /// <summary>
+        /// The file of the uses holds what was kept, and is read back as it
+        /// was written.
+        /// </summary>
+        [Test]
+        public void TheUsesAreKeptBetweenStarts()
+        {
+
+            var path   = Path.Combine(Directory, "kept", "ticket-uses.json");
+            var store  = new TicketUseStore(path);
+
+            var use    = new TicketUse("cs001", "T1", "ocpp2.1", ChargingTickets.TicketId, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddMinutes(-30)) {
+                             EMSP          = ChargingTickets.EMSP,
+                             EVSEId        = 2,
+                             ConnectorId   = 1,
+                             Offline       = true,
+                             Evidence      = ChargingTickets.Evidence(),
+                             MeterStartWh  = 1_000,
+                             MeterStopWh   = 4_500,
+                             Ended         = DateTimeOffset.UtcNow,
+                             CDRState      = TicketCDRStates.Pending,
+                             CDRAttempts   = 2
+                         };
+
+            use.UsedAlsoIn.Add("cs002/T7");
+            use.AddSample(new ChargeSample(use.Started, 0, true));
+
+            store.Save([ use ]);
+
+            var read = store.Load().Single();
+
+            Assert.Multiple(() => {
+                Assert.That(read.ToJSON().ToString(), Is.EqualTo(use.ToJSON().ToString()));
+                Assert.That(read.EnergyWh,            Is.EqualTo(3_500));
+            });
+
+        }
+
+        #endregion
+
+    }
+
+
+    /// <summary>
+    /// A charging ticket a station of OCPP 1.6 started on, with the first 20
+    /// characters of its id as the idTag: a ticket's only where a full id this
+    /// CSMS knows begins with it.
+    /// </summary>
+    [TestFixture]
+    public class ChargingTicketsOfOCPP16Tests : AConnectedStationTests
+    {
+
+        #region (override) Subprotocol / Configuration
+
+        protected override String Subprotocol
+            => "ocpp1.6";
+
+        protected override JObject Configuration
+            => ChargingTickets.Configuration(base.Configuration);
+
+        #endregion
+
+        #region (private) StartTransaction16(IdTag) / StopTransaction16(TransactionId, MeterStop)
+
+        private Task StartTransaction16(String IdTag)
+
+            => SendToTheCSMS(new JArray(2, Guid.NewGuid().ToString(), "StartTransaction", new JObject(
+                                 new JProperty("connectorId",  1),
+                                 new JProperty("idTag",        IdTag),
+                                 new JProperty("meterStart",   2_000),
+                                 new JProperty("timestamp",    DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"))
+                             )));
+
+        private Task StopTransaction16(String TransactionId, Int32 MeterStop)
+
+            => SendToTheCSMS(new JArray(2, Guid.NewGuid().ToString(), "StopTransaction", new JObject(
+                                 new JProperty("transactionId",  Int32.Parse(TransactionId)),
+                                 new JProperty("meterStop",      MeterStop),
+                                 new JProperty("timestamp",      DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")),
+                                 new JProperty("reason",         "Local")
+                             )));
+
+        #endregion
+
+
+        #region AnIdTagOfATicketKnownIsAUseOfIt()
+
+        /// <summary>
+        /// A ticket started at cs002 in OCPP 2.1, and with its first 20
+        /// characters at cs001 in OCPP 1.6: one ticket started on twice, the
+        /// EMSP of the first the EMSP of the second, and the charge detail
+        /// record of the second with the full id.
+        /// </summary>
+        [Test]
+        public async Task AnIdTagOfATicketKnownIsAUseOfIt()
+        {
+
+            await using var emsp = await StubEMSP.Start();
+
+            await ChargingTickets.AddTheEMSP(CSMS, emsp);
+
+            Assert.That((await CSMS.AddLocationAsync(StationsAtLocations.ALocation("2.3.0", "LOC1", "cs001"))).Success, Is.True);
+
+            await SendToTheCSMS(new JArray(2, Guid.NewGuid().ToString(), "StatusNotification", new JObject(
+                                    new JProperty("connectorId",  1),
+                                    new JProperty("errorCode",    "NoError"),
+                                    new JProperty("status",       "Available"),
+                                    new JProperty("timestamp",    DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"))
+                                )));
+
+            await StationsAtLocations.Until(() => StationsAtLocations.EVSE(CSMS, "LOC1", "cs001-1") is not null,
+                                            "The EVSE of the station was not made.");
+
+            await using var cs002 = await AnotherStation.Connect(CSMS, "cs002");
+
+            await cs002.Send(ChargingTickets.TransactionEvent("Started", "T7", 0, 50_000));
+
+            await StationsAtLocations.Until(() => CSMS.TicketUseOf("cs002", "T7") is not null,
+                                            "The transaction of the ticket at cs002 was not kept.");
+
+            await StartTransaction16(ChargingTickets.ShortId);
+
+            await StationsAtLocations.Until(() => CSMS.TicketUses.Any(use => use.Station == "cs001"),
+                                            "The transaction of OCPP 1.6 was not kept as one of the ticket.");
+
+            var use16 = CSMS.TicketUses.Single(use => use.Station == "cs001");
+
+            Assert.Multiple(() => {
+                Assert.That(use16.Protocol,                                     Is.EqualTo("ocpp1.6"));
+                Assert.That(use16.IdToken,                                      Is.EqualTo(ChargingTickets.ShortId));
+                Assert.That(use16.EMSP,                                         Is.EqualTo(ChargingTickets.EMSP));
+                Assert.That(CSMS.TicketsUsedTwice.Single().TicketId,            Is.EqualTo(ChargingTickets.TicketId));
+            });
+
+            await StopTransaction16(use16.TransactionId, 9_000);
+
+            await StationsAtLocations.Until(() => use16.CDRState == TicketCDRStates.Sent,
+                                            $"The charge detail record was not taken by the EMSP: {use16.CDRState} {use16.CDRProblem}");
+
+            JObject cdr;
+
+            lock (emsp.CDRs)
+                cdr = emsp.CDRs.Single();
+
+            Assert.Multiple(() => {
+                Assert.That(cdr["cdr_token"]?.Value<String>("uid"),          Is.EqualTo(ChargingTickets.TicketId), "The charge detail record names the shortened id, not the ticket's.");
+                Assert.That(cdr["cdr_token"]?.Value<String>("contract_id"),  Is.EqualTo(ChargingTickets.TicketId));
+                Assert.That(cdr.Value<Decimal>("total_energy"),              Is.EqualTo(7m));
+            });
+
+        }
+
+        #endregion
+
+        #region AnIdTagOfNoTicketKnownIsNone()
+
+        /// <summary>
+        /// An idTag of 20 hexadecimal characters that no full id this CSMS
+        /// knows begins with may be a card's UID: no ticket's.
+        /// </summary>
+        [Test]
+        public async Task AnIdTagOfNoTicketKnownIsNone()
+        {
+
+            await StartTransaction16("0123456789abcdef0123");
+
+            // Nothing to wait for: what is not kept never shows.
+            await Task.Delay(1000);
+
+            Assert.Multiple(() => {
+                Assert.That(CSMS.TicketUses,        Is.Empty);
+                Assert.That(CSMS.TicketsUsedTwice,  Is.Empty);
+            });
+
+        }
+
+        #endregion
+
+    }
+
+}

@@ -18,6 +18,8 @@
 #region Usings
 
 using System.Diagnostics.CodeAnalysis;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 
 using Newtonsoft.Json.Linq;
@@ -28,6 +30,9 @@ using cloud.charging.open.protocols.OCPI;
 using cloud.charging.open.protocols.OCPI.Transport;
 using cloud.charging.open.protocols.WWCP.NetworkingNode;
 using cloud.charging.open.protocols.WWCP.Node.Logging;
+
+using cloud.charging.open.CSMS.ChargingTickets;
+using cloud.charging.open.CSMS.WebPayments;
 
 using V        = cloud.charging.open.protocols.OCPIv2_3_0;
 using VHTTP    = cloud.charging.open.protocols.OCPIv2_3_0.CPO.HTTP;
@@ -413,8 +418,20 @@ namespace cloud.charging.open.CSMS.OCPI
         public override IEnumerable<JObject> Sessions
             => commonAPI.GetSessions (CSMS.PartyId).Select(session  => WithVersion(session. ToJSON()));
 
+        /// <summary>
+        /// The charge detail records of this operator, those of the
+        /// transactions started with a charging ticket among them (see
+        /// CSMS.ChargingTickets.cs).
+        /// </summary>
+        /// <remarks>
+        /// As a CPO the library keeps each under the party of its token - the
+        /// EMSP it is for - and not under this operator's: they are found by
+        /// the party that made them.
+        /// </remarks>
         public override IEnumerable<JObject> CDRs
-            => commonAPI.GetCDRs     (CSMS.PartyId).Select(cdr      => WithVersion(cdr.     ToJSON()));
+            => commonAPI.GetCDRs     (cdr => cdr.CountryCode == CSMS.PartyId.CountryCode &&
+                                             cdr.PartyId     == CSMS.PartyId.PartyId).
+                         Select      (cdr => WithVersion(cdr.ToJSON()));
 
 
         public override Boolean HasLocation(Location_Id Id)
@@ -1154,6 +1171,472 @@ namespace cloud.charging.open.CSMS.OCPI
             }
 
         }
+
+        #endregion
+
+        #region The charge detail records of the charging tickets
+
+        #region (static) EMSPPartyOf(EMSP)
+
+        /// <summary>
+        /// The party of an EMSP as a charging station names it: "DE*GDF", or
+        /// "DE-GDF" - or null where it is neither.
+        /// </summary>
+        public static Party_Idv3? EMSPPartyOf(String? EMSP)
+        {
+
+            var parts = (EMSP ?? "").Split('*', '-');
+
+            return parts.Length == 2                              &&
+                   CountryCode.TryParse(parts[0], out var country) &&
+                   Party_Id.   TryParse(parts[1], out var party)
+                       ? Party_Idv3.From(country, party)
+                       : null;
+
+        }
+
+        #endregion
+
+        #region (static) TicketCDRIdOf(Use)
+
+        /// <summary>
+        /// The id of the charge detail record of a use of a ticket: "TKT" and
+        /// the first 32 hexadecimal characters of the SHA-256 of its station
+        /// and transaction - the same however often it is made, and within
+        /// the 39 characters OCPI allows.
+        /// </summary>
+        public static String TicketCDRIdOf(TicketUse Use)
+
+            => "TKT" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Use.Key)))[..32];
+
+        #endregion
+
+        #region TicketCDR(Use, TicketId, out CDR, out Why)
+
+        /// <summary>
+        /// The charge detail record of a transaction started with a charging
+        /// ticket, as OCPI 2.3.0 writes it - white paper "Charging Tickets"
+        /// 0.4, section 10.9: its token of the type APP_USER, uid and
+        /// contract_id the full id of the ticket, of the EMSP that issued it.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// Where the transaction was: the location its station stands at, the
+        /// EVSE "{station}-{evse}" there and its connector, as the station
+        /// made them by saying how they stand (see EVSEStatusChanged). A
+        /// station at no location, or an EVSE without an EVSE ID of eMI3, is
+        /// no place a charge detail record can name.
+        /// </para>
+        /// <para>
+        /// What it cost: by the tariff the connector names, valid when it
+        /// started, settled as a charge paid for on the payment page is - and
+        /// nothing, said in its remark, where the connector names none. The
+        /// station checked the ticket by itself: its auth_method is WHITELIST.
+        /// </para>
+        /// </remarks>
+        /// <param name="Use">The use of the ticket, its transaction ended.</param>
+        /// <param name="TicketId">The full id of the ticket.</param>
+        /// <param name="CDR">The charge detail record, as OCPI writes it.</param>
+        /// <param name="Why">Why there is none.</param>
+        public Boolean TicketCDR(TicketUse                                Use,
+                                 String                                   TicketId,
+                                 [NotNullWhen(true)]  out JObject?        CDR,
+                                 [NotNullWhen(false)] out String?         Why)
+        {
+
+            CDR = null;
+
+            if (Use.Ended is not DateTimeOffset end)
+            {
+                Why = "it has not ended";
+                return false;
+            }
+
+            if (EMSPPartyOf(Use.EMSP) is not Party_Idv3 emsp)
+            {
+                Why = Use.EMSP is null
+                          ? "no station named the EMSP that issued the ticket"
+                          : $"'{Use.EMSP}' is no EMSP of OCPI";
+                return false;
+            }
+
+            if (Use.EVSEId is not UInt16 evseId)
+            {
+                Why = "the station did not name the EVSE";
+                return false;
+            }
+
+            if (!NetworkingNode_Id.TryParse(Use.Station, out var station))
+            {
+                Why = $"'{Use.Station}' is no name of a charging station";
+                return false;
+            }
+
+            V.Location? location = null;
+
+            foreach (var locationId in stations.LocationsOf(station))
+                if (commonAPI.TryGetLocation(CSMS.PartyId, locationId, out location))
+                    break;
+
+            if (location is null)
+            {
+                Why = $"the station '{Use.Station}' stands at no location of OCPI {Label}";
+                return false;
+            }
+
+            if (!EVSE_UId.TryParse(EVSEUIdOf(station, evseId), out var uid) ||
+                !location.TryGetEVSE(uid, out var evse))
+            {
+                Why = $"the location '{location.Id}' has no EVSE '{EVSEUIdOf(station, evseId)}': the station never said how it stands";
+                return false;
+            }
+
+            if (evse.EVSEId is not EVSE_Id evseIdOfeMI3)
+            {
+                Why = $"the EVSE '{uid}' has no EVSE ID of eMI3, which a charge detail record names";
+                return false;
+            }
+
+            var connector = evse.TryGetConnector(Connector_Id.Parse((Use.ConnectorId ?? 1).ToString()), out var named)
+                                ? named
+                                : evse.Connectors.FirstOrDefault();
+
+            if (connector is null)
+            {
+                Why = $"the EVSE '{uid}' has no connector";
+                return false;
+            }
+
+            if (!Token_Id.   TryParse(TicketId, out var tokenId) ||
+                !Contract_Id.TryParse(TicketId, out var contractId))
+            {
+                Why = $"'{TicketIds.Masked(TicketId)}' is no token of OCPI";
+                return false;
+            }
+
+            var start     = Use.Started;
+            var now       = CSMS.TimeProvider.GetUtcNow();
+            var energyWh  = Use.EnergyWh;
+
+            if (end < start)
+                end = start;
+
+            #region What it cost
+
+            V.Tariff? tariff = null;
+
+            foreach (var tariffId in connector.TariffIds)
+                if (commonAPI.TryGetTariff(CSMS.PartyId, tariffId, out var candidate) &&
+                    (!candidate.Start.HasValue || candidate.Start.Value <= start) &&
+                    (!candidate.End.  HasValue || candidate.End.  Value >  start) &&
+                    candidate.TariffElements.Any())
+                {
+                    tariff = candidate;
+                    break;
+                }
+
+            V.Price   totalCost;
+            Currency  currency;
+            String?   remark = null;
+
+            if (tariff is not null)
+            {
+
+                var timeZone    = TimeZoneInfo.TryFindSystemTimeZoneById(location.TimeZone ?? "", out var zone) ? zone : TimeZoneInfo.Local;
+                var samples     = Use.Samples.Count > 0 ? Use.Samples : [ new ChargeSample(start, 0, null), new ChargeSample(end, energyWh, null) ];
+                var settlement  = WebPaymentSettlement.Settle(tariff, timeZone, start, end, samples);
+
+                totalCost       = new V.Price(
+                                      settlement.Net,
+                                      settlement.VAT > 0
+                                          ? [ new V.TaxAmount(Tax_Id.Parse("VAT"), settlement.VAT) ]
+                                          : null
+                                  );
+
+                currency        = tariff.Currency;
+
+            }
+            else
+            {
+                totalCost       = new V.Price(0);
+                currency        = Currency.EUR;
+                remark          = "The connector names no tariff of this operator.";
+            }
+
+            #endregion
+
+            var cdr = new V.CDR(
+
+                          CountryCode:       CSMS.PartyId.CountryCode,
+                          PartyId:           CSMS.PartyId.PartyId,
+                          Id:                CDR_Id.Parse(TicketCDRIdOf(Use)),
+                          Start:             start,
+                          End:               end,
+                          CDRToken:          new V.CDRToken(
+                                                 emsp.CountryCode,
+                                                 emsp.PartyId,
+                                                 tokenId,
+                                                 TokenType.APP_USER,
+                                                 contractId
+                                             ),
+                          AuthMethod:        V.AuthMethod.WHITELIST,
+                          Location:          new V.CDRLocation(
+                                                 location.Id,
+                                                 location.Address,
+                                                 location.City,
+                                                 location.Country,
+                                                 location.Coordinates,
+                                                 uid,
+                                                 evseIdOfeMI3,
+                                                 connector.Id,
+                                                 connector.Standard,
+                                                 connector.Format,
+                                                 connector.PowerType,
+                                                 Name:        location.Name,
+                                                 PostalCode:  location.PostalCode,
+                                                 State:       location.State
+                                             ),
+                          Currency:          currency,
+                          ChargingPeriods:   [
+                                                 V.ChargingPeriod.Create(
+                                                     start,
+                                                     [
+                                                         CDRDimension.ENERGY(WattHour.FromWh(energyWh)),
+                                                         CDRDimension.Create(CDRDimensionType.TIME, Math.Round((Decimal) (end - start).TotalHours, 4))
+                                                     ],
+                                                     tariff?.Id
+                                                 )
+                                             ],
+                          TotalCosts:        totalCost,
+                          TotalEnergy:       WattHour.FromWh(energyWh),
+                          TotalTime:         end - start,
+
+                          Tariffs:           tariff is not null ? [ tariff ] : null,
+                          Remark:            remark,
+
+                          Created:           now,
+                          LastUpdated:       now
+
+                      );
+
+            CDR  = cdr.ToJSON();
+            Why  = null;
+
+            return true;
+
+        }
+
+        #endregion
+
+        #region SendCDR(CDR, EMSP)
+
+        /// <summary>
+        /// Keep a charge detail record with the others of this operator, and
+        /// POST it to the cdrs module of the EMSP it is for: why it was not
+        /// taken, or null where it was.
+        /// </summary>
+        /// <remarks>
+        /// Kept as the library keeps those of a CPO, under the party of its
+        /// token: the EMSP it is for is given it when it asks for its own.
+        /// Kept once - it is sent again as it was made. POSTed over HTTP
+        /// alone: the messages of OCPI over a line carry no charge detail
+        /// records.
+        /// </remarks>
+        /// <param name="CDR">The charge detail record, as OCPI writes it.</param>
+        /// <param name="EMSP">The EMSP: "DE*GDF".</param>
+        public async Task<String?> SendCDR(JObject  CDR,
+                                           String   EMSP)
+        {
+
+            if (!V.CDR.TryParse(CDR, out var cdr, out var problem))
+                return $"the charge detail record cannot be read: {problem}";
+
+            if (EMSPPartyOf(EMSP) is not Party_Idv3 emsp)
+                return $"'{EMSP}' is no EMSP of OCPI";
+
+            var kept = await commonAPI.AddCDRIfNotExists(cdr);
+
+            if (!kept.IsSuccess)
+                CSMS.Log.Warning($"The charge detail record '{cdr.Id}' for {EMSP} is not kept with the others of this operator: {kept.ErrorResponse ?? "the library did not say why"}", "cdrs", "ocpi");
+
+            var client = cpoAPI.GetEMSPClient(emsp.CountryCode, emsp.PartyId);
+
+            if (client is null)
+                return CSMS.OCPILineTo(emsp, Label) is not null
+                           ? $"{EMSP} is connected over its line of OCPI {Label} alone, which carries no charge detail records, and has handed out no versions URL and token to POST them to"
+                           : $"there is no way to reach {EMSP} on OCPI {Label}: it is no roaming partner of this operator, or has handed out no versions URL and token";
+
+            try
+            {
+
+                var response = await client.PostCDR(
+                                         cdr,
+                                         From:  CSMS.PartyId,
+                                         To:    emsp
+                                     );
+
+                return response.StatusCode == StatusCode.Success
+                           ? null
+                           : $"{response.StatusCode} {response.StatusMessage}".Trim();
+
+            }
+            catch (Exception e)
+            {
+                return e.Message;
+            }
+
+        }
+
+        #endregion
+
+        #region TicketUsedTwiceReport(Twice, out Target, out Authorization, out Report, out Why)
+
+        /// <summary>
+        /// Where a ticket started on twice is told to the EMSP that issued it,
+        /// and what it is told: POST {its base}/api/v1/tickets/doubleUses on
+        /// its own HTTP API, beside OCPI (see <see cref="TicketReportURLOf"/>),
+        /// authorized by the token of OCPI it handed this operator, encoded as
+        /// for OCPI.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// The ticket, as the uses of the full id name it, the EMSP, and each
+        /// use: this operator, the location and the EVSE of OCPI where the
+        /// station stands at one, the station and the transaction, when it
+        /// started, the first 20 characters a station of OCPP 1.6 named the
+        /// ticket by, and the evidence the station kept - the ticket and the
+        /// start request.
+        /// </para>
+        /// <para>
+        /// The EMSP answers 200 where it took it, 401 for no token or one it
+        /// does not know, 400 for a report it cannot read, and 404 for a
+        /// ticket it did not issue.
+        /// </para>
+        /// </remarks>
+        /// <param name="Twice">The ticket started on twice.</param>
+        /// <param name="Target">Where it is POSTed.</param>
+        /// <param name="Authorization">The value of the Authorization header.</param>
+        /// <param name="Report">What is POSTed.</param>
+        /// <param name="Why">Why it cannot be.</param>
+        public Boolean TicketUsedTwiceReport(TicketUsedTwice                   Twice,
+                                             [NotNullWhen(true)]  out Uri?      Target,
+                                             [NotNullWhen(true)]  out String?   Authorization,
+                                             [NotNullWhen(true)]  out JObject?  Report,
+                                             [NotNullWhen(false)] out String?   Why)
+        {
+
+            Target         = null;
+            Authorization  = null;
+            Report         = null;
+
+            if (EMSPPartyOf(Twice.EMSP) is not Party_Idv3 emsp)
+            {
+                Why = Twice.EMSP is null
+                          ? "no station named the EMSP that issued the ticket"
+                          : $"'{Twice.EMSP}' is no EMSP of OCPI";
+                return false;
+            }
+
+            var access = commonAPI.RemoteParties.
+                             Where       (remote => remote.Roles.Any(role => role.Role == Role.EMSP && role.PartyId.Equals(emsp))).
+                             SelectMany  (remote => remote.RemoteAccessInfos).
+                             FirstOrDefault(info => info.VersionsURL is not null && info.AccessToken is not null);
+
+            if (access is null ||
+                TicketReportURLOf(access.VersionsURL!.Value.ToString()) is not Uri target)
+            {
+                Why = CSMS.OCPILineTo(emsp, Label) is not null
+                          ? $"{Twice.EMSP} is connected over its line of OCPI {Label} alone, and has handed out no versions URL and token to tell it at"
+                          : $"there is no way to reach {Twice.EMSP} on OCPI {Label}: it is no roaming partner of this operator, or has handed out no versions URL and token";
+                return false;
+            }
+
+            var token      = access.AccessToken!.Value.ToString();
+
+            Target         = target;
+            Authorization  = "Token " + ((access.AccessTokenIsBase64Encoded ?? true) ? token.ToBase64() : token);
+            Report         = new JObject(
+                                 new JProperty("ticketId",  Twice.TicketId),
+                                 new JProperty("emsp",      Twice.EMSP),
+                                 new JProperty("uses",      new JArray(Twice.Uses.Select(UseInATicketReport)))
+                             );
+            Why            = null;
+
+            return true;
+
+        }
+
+        /// <summary>
+        /// Where an EMSP is told of a ticket started on twice, by its versions
+        /// URL: {its base}/api/v1/tickets/doubleUses - the base its versions
+        /// URL without the "/ext/versions" it ends in, which keeps a path a
+        /// reverse proxy puts it behind, and otherwise the scheme, host and
+        /// port of it. Null for no absolute URL of HTTP.
+        /// </summary>
+        /// <param name="VersionsURL">The versions URL of OCPI the EMSP handed out.</param>
+        public static Uri? TicketReportURLOf(String VersionsURL)
+        {
+
+            if (!Uri.TryCreate(VersionsURL, UriKind.Absolute, out var versions) ||
+                versions.Scheme is not ("http" or "https"))
+            {
+                return null;
+            }
+
+            var path = versions.AbsolutePath.TrimEnd('/');
+
+            var basePath = path.EndsWith("/ext/versions", StringComparison.Ordinal)
+                               ? path[..^"/ext/versions".Length]
+                               : "";
+
+            return new Uri($"{versions.Scheme}://{versions.Authority}{basePath}/api/v1/tickets/doubleUses");
+
+        }
+
+        /// <summary>
+        /// A use of a ticket, as a report of it started on twice names it.
+        /// </summary>
+        private JObject UseInATicketReport(TicketUse Use)
+        {
+
+            var json = new JObject(
+                           new JProperty("countryCode",  CSMS.PartyId.CountryCode.ToString()),
+                           new JProperty("partyId",      CSMS.PartyId.PartyId.    ToString())
+                       );
+
+            if (NetworkingNode_Id.TryParse(Use.Station, out var station))
+                foreach (var locationId in stations.LocationsOf(station))
+                    if (commonAPI.TryGetLocation(CSMS.PartyId, locationId, out var location))
+                    {
+
+                        json.Add("locationId", location.Id.ToString());
+
+                        if (Use.EVSEId is UInt16 evseId                                     &&
+                            EVSE_UId.TryParse(EVSEUIdOf(station, evseId), out var uid) &&
+                            location.TryGetEVSE(uid, out _))
+                        {
+                            json.Add("evseUId", uid.ToString());
+                        }
+
+                        break;
+
+                    }
+
+            json.Add("stationId",      Use.Station);
+            json.Add("transactionId",  Use.TransactionId);
+            json.Add("start",          Use.Started.ToString("o"));
+
+            if (!Use.HasFullId)
+                json.Add("idTagShort", Use.IdToken);
+
+            if (Use.Evidence is not null)
+                json.Add("evidence", Use.Evidence.DeepClone());
+
+            return json;
+
+        }
+
+        #endregion
 
         #endregion
 
