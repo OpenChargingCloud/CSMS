@@ -70,7 +70,53 @@ export type State = 'checked' | 'paying' | 'starting' | 'charging' | 'stopping' 
 /** Why a payment never started a charge. */
 export type Failure = 'declined' | 'timeout' | 'refused' | 'offline';
 
+/** One line of a settlement - see WebPaymentSettlement.cs. */
+export interface SettlementLine {
+    dimension:  'ENERGY' | 'TIME' | 'PARKING_TIME' | 'FLAT' | 'MIN_PRICE' | 'MAX_PRICE' | string;
+    element?:   number;
+    unit:       'kWh' | 'h' | 'session' | string;
+    /** What was billed, step sizes included. */
+    quantity:   number;
+    /** What was used. */
+    used:       number;
+    unitPrice:  number;
+    vatRate?:   number;
+    net:        number;
+    vat:        number;
+    gross:      number;
+}
+
+/** What a charge cost by its tariff, line by line. */
+export interface Settlement {
+    currency:         string;
+    taxIncluded:      'yes' | 'no' | 'na';
+    lines:            SettlementLine[];
+    net:              number;
+    vat:              number;
+    gross:            number;
+    vatByRate:        { rate: number; net: number; vat: number }[];
+    energyKWh:        number;
+    chargingSeconds:  number;
+    parkingSeconds:   number;
+}
+
+/** Who sold the charge, as the configuration names them. */
+export interface Issuer {
+    name:     string;
+    address:  string;
+    vatId?:   string;
+}
+
+/** Where taking the money stands. */
+export type CaptureState = 'pending' | 'captured' | 'released' | 'failed';
+
 export interface Receipt {
+    number?:          string | null;
+    issuer?:          Issuer | null;
+    captureState?:    CaptureState | null;
+    limitReached?:    boolean;
+    /** Null for a charge paid for before the settlement line by line. */
+    settlement?:      Settlement | null;
     session:          string;
     started:          string | null;
     ended:            string | null;
@@ -92,7 +138,7 @@ export interface ChargingView {
     state:       State;
     validUntil:  string;
     failure?:    Failure;
-    charging?:   { started: string | null; energyKWh: number; costSoFar: number; canStop: boolean };
+    charging?:   { started: string | null; energyKWh: number; costSoFar: number; canStop: boolean; limitReached?: boolean };
     receipt?:    Receipt;
     station: {
         payId:     string;
@@ -285,6 +331,16 @@ export interface Vocabulary {
     held:             string;
     charged:          string;
     released:         string;
+    receiptNumber:    string;
+    date:             string;
+    vatId:            string;
+    lines:            Record<string, string>;
+    net:              string;
+    vatAt:            (rate: string) => string;
+    total:            string;
+    captureStates:    Record<CaptureState, string>;
+    limitReached:     string;
+    notAnInvoice:     string;
     fakePSP:          string;
     fakeAmount:       (amount: string) => string;
     fakeAccept:       string;
@@ -370,6 +426,21 @@ const de: Vocabulary = {
     held:             'Vorgemerkt',
     charged:          'Abgebucht',
     released:         'Freigegeben',
+    receiptNumber:    'Belegnummer',
+    date:             'Datum',
+    vatId:            'USt-IdNr.',
+    lines:            { ENERGY: 'Energie', TIME: 'Ladezeit', PARKING_TIME: 'Standzeit', FLAT: 'Grundpreis', MIN_PRICE: 'Mindestpreis', MAX_PRICE: 'Höchstpreis' },
+    net:              'Netto',
+    vatAt:            rate => `USt. ${rate} %`,
+    total:            'Gesamt',
+    captureStates: {
+        pending:      'Die Abbuchung steht noch aus.',
+        captured:     'Abgebucht; der Rest der Vormerkung ist freigegeben.',
+        released:     'Es wurde nichts abgebucht; die Vormerkung ist freigegeben.',
+        failed:       'Die Abbuchung ist fehlgeschlagen. Der Betreiber meldet sich, falls nötig.'
+    },
+    limitReached:     'Die Ladung wurde beendet, weil sie den vorgemerkten Betrag erreicht hat.',
+    notAnInvoice:     'Dieser Beleg ist keine Rechnung.',
     fakePSP:          'Test-Zahlung',
     fakeAmount:       amount => `Es sollen ${amount} vorgemerkt werden. Hier wird kein Geld bewegt: Wie soll die Zahlung ausgehen?`,
     fakeAccept:       'Zahlung annehmen',
@@ -455,6 +526,21 @@ const en: Vocabulary = {
     held:             'Held',
     charged:          'Charged',
     released:         'Released',
+    receiptNumber:    'Receipt number',
+    date:             'Date',
+    vatId:            'VAT ID',
+    lines:            { ENERGY: 'Energy', TIME: 'Charging time', PARKING_TIME: 'Parking time', FLAT: 'Flat fee', MIN_PRICE: 'Minimum price', MAX_PRICE: 'Maximum price' },
+    net:              'Net',
+    vatAt:            rate => `VAT ${rate} %`,
+    total:            'Total',
+    captureStates: {
+        pending:      'The amount has not been taken yet.',
+        captured:     'Taken; the rest of the hold was released.',
+        released:     'Nothing was taken; the hold was released.',
+        failed:       'Taking the amount failed. The operator will be in touch if need be.'
+    },
+    limitReached:     'The charge was stopped because it reached the amount held.',
+    notAnInvoice:     'This receipt is not an invoice.',
     fakePSP:          'Test payment',
     fakeAmount:       amount => `${amount} is to be held. No money moves here: how should the payment go?`,
     fakeAccept:       'Accept the payment',
@@ -525,6 +611,33 @@ export function priceLine(price: Price, tariff: Tariff, words: Vocabulary, langu
 
     return { amount, unit, note: notes.join(', ') };
 
+}
+
+/**
+ * One line of a receipt: what it was, how much of it, and what it cost - the
+ * gross, which is what was paid. Time is counted in minutes, as a phone's
+ * owner counts it; a fee once a charge has no quantity worth saying.
+ */
+export function receiptLine(line: SettlementLine, currency: string, words: Vocabulary, language: Language): { label: string; quantity: string; amount: string } {
+
+    const locale  = language === 'de' ? 'de-DE' : 'en-GB';
+    const label   = words.lines[line.dimension] ?? line.dimension;
+
+    let quantity = '';
+
+    if (line.unit === 'kWh')
+        quantity = `${line.quantity.toLocaleString(locale, { maximumFractionDigits: 3 })} kWh × ${money(line.unitPrice, currency, language)}`;
+
+    else if (line.unit === 'h')
+        quantity = `${(line.quantity * 60).toLocaleString(locale, { maximumFractionDigits: 1 })} min × ${money(line.unitPrice, currency, language)}/h`;
+
+    return { label, quantity, amount: money(line.gross, currency, language) };
+
+}
+
+/** A VAT rate as a receipt writes it: 19, 7, 5.5. */
+export function rateOf(rate: number, language: Language): string {
+    return rate.toLocaleString(language === 'de' ? 'de-DE' : 'en-GB', { maximumFractionDigits: 2 });
 }
 
 /** What an element of the tariff depends on, in a few words; '' for nothing. */

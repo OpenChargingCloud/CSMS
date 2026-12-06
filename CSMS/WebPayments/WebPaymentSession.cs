@@ -23,6 +23,8 @@ using System.Text;
 
 using Newtonsoft.Json.Linq;
 
+using V = cloud.charging.open.protocols.OCPIv2_3_0;
+
 #endregion
 
 namespace cloud.charging.open.CSMS.WebPayments
@@ -76,6 +78,27 @@ namespace cloud.charging.open.CSMS.WebPayments
 
         /// <summary>The station could not be reached when it had to be.</summary>
         public const String  Offline   = "offline";
+
+    }
+
+
+    /// <summary>
+    /// Where taking what a charge cost stands.
+    /// </summary>
+    public static class WebPaymentCaptures
+    {
+
+        /// <summary>Not yet taken: tried again until it is, or until it is given up on.</summary>
+        public const String  Pending   = "pending";
+
+        /// <summary>Taken from the amount held; the rest let go of.</summary>
+        public const String  Captured  = "captured";
+
+        /// <summary>Nothing was owed: all of the amount held let go of.</summary>
+        public const String  Released  = "released";
+
+        /// <summary>Given up on: the payment provider would not take it.</summary>
+        public const String  Failed    = "failed";
 
     }
 
@@ -155,6 +178,15 @@ namespace cloud.charging.open.CSMS.WebPayments
         /// <summary>The SHA-256, in hex, of the OCPI tariff it was shown from.</summary>
         public String?          TariffHash          { get; set; }
 
+        /// <summary>
+        /// The OCPI tariff itself, as it was when it was paid for: what the
+        /// charge is settled by. Null for a session paid for before phase 3.
+        /// </summary>
+        public JObject?         TariffOCPI          { get; set; }
+
+        /// <summary>The time zone of the location, as the tariff was shown in.</summary>
+        public String?          TimeZone            { get; set; }
+
         /// <summary>The token the station was told to start with: made for this session, and for nothing else.</summary>
         public String?          IdToken             { get; set; }
         public UInt64?          RemoteStartId       { get; set; }
@@ -172,11 +204,43 @@ namespace cloud.charging.open.CSMS.WebPayments
 
         public String?          StoppedReason       { get; set; }
 
+        /// <summary>
+        /// What the meter said while the charge ran, since its start - the
+        /// settlement is worked out from it.
+        /// </summary>
+        public List<ChargeSample>  Samples          { get; } = [];
+
         /// <summary>What it cost, by the frozen tariff.</summary>
         public Decimal?         Cost                { get; set; }
 
+        /// <summary>What it cost, line by line, once it ended.</summary>
+        public JObject?         Settlement          { get; set; }
+
+        /// <summary>Whether it was stopped for having cost what was held.</summary>
+        public Boolean          LimitReached        { get; set; }
+
         /// <summary>What was taken of the amount held.</summary>
         public Decimal?         Captured            { get; set; }
+
+        /// <summary>Where taking it stands, one of <see cref="WebPaymentCaptures"/>.</summary>
+        public String?          CaptureState        { get; set; }
+
+        /// <summary>How often it was tried, and when it is tried next.</summary>
+        public Int32            CaptureAttempts     { get; set; }
+        public DateTimeOffset?  NextCaptureAt       { get; set; }
+
+        /// <summary>Whether it is being tried right now: never written.</summary>
+        internal Boolean        Capturing           { get; set; }
+
+        /// <summary>
+        /// The receipt's number: the day it ended, and the start of the
+        /// session's id - which no two sessions share in practice, and which
+        /// gives nothing away that the receipt's link does not.
+        /// </summary>
+        public String?          ReceiptNumber
+            => Ended.HasValue
+                   ? $"WP-{Ended.Value.UtcDateTime:yyyyMMdd}-{Id[..Math.Min(8, Id.Length)].ToUpperInvariant()}"
+                   : null;
 
         /// <summary>
         /// Whether it is past being looked at: money is or was involved, so
@@ -193,6 +257,11 @@ namespace cloud.charging.open.CSMS.WebPayments
                      or WebPaymentState.Starting
                      or WebPaymentState.Charging
                      or WebPaymentState.Stopping;
+
+        /// <summary>How many readings are kept at most; more are thinned out.</summary>
+        public const Int32      MaxSamples          = 5000;
+
+        private V.Tariff?       parsedTariff;
 
         #endregion
 
@@ -252,6 +321,66 @@ namespace cloud.charging.open.CSMS.WebPayments
 
         private static String Base64URL(Byte[] Bytes)
             => Convert.ToBase64String(Bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+        #endregion
+
+        #region AddSample(Sample) / Settle(Until)
+
+        /// <summary>
+        /// Keep what the meter said. Beyond <see cref="MaxSamples"/>, every
+        /// other reading that does not say whether the car charges is let go
+        /// of: the settlement then takes the energy to have flowed evenly over
+        /// a little longer, which is all a station that reports this often can
+        /// mean anyway.
+        /// </summary>
+        public void AddSample(ChargeSample Sample)
+        {
+
+            Samples.Add(Sample);
+
+            if (Samples.Count <= MaxSamples)
+                return;
+
+            var kept = new List<ChargeSample>(MaxSamples);
+
+            for (var i = 0; i < Samples.Count; i++)
+                if (i == 0 || i == Samples.Count - 1 || Samples[i].Charging.HasValue || i % 2 == 0)
+                    kept.Add(Samples[i]);
+
+            // Only readings that say whether the car charges: keep the newest.
+            if (kept.Count > MaxSamples)
+                kept.RemoveRange(1, kept.Count - MaxSamples);
+
+            Samples.Clear();
+            Samples.AddRange(kept);
+
+        }
+
+        /// <summary>
+        /// What the charge cost up to the given moment, by the OCPI tariff it
+        /// was paid for at; null where that tariff was not kept (paid for
+        /// before phase 3) or cannot be read.
+        /// </summary>
+        public Settlement? Settle(DateTimeOffset Until)
+        {
+
+            if (TariffOCPI is null || Started is null)
+                return null;
+
+            if (parsedTariff is null)
+            {
+                if (!V.Tariff.TryParse(TariffOCPI, out var tariff, out _))
+                    return null;
+                parsedTariff = tariff;
+            }
+
+            var timeZone = TimeZone is not null && TimeZoneInfo.TryFindSystemTimeZoneById(TimeZone, out var zone)
+                               ? zone
+                               : TimeZoneInfo.Utc;
+
+            return WebPaymentSettlement.Settle(parsedTariff, timeZone, Started.Value, Until, Samples);
+
+        }
 
         #endregion
 
@@ -316,6 +445,8 @@ namespace cloud.charging.open.CSMS.WebPayments
             if (PaymentDeadline is not null) json.Add("paymentDeadline", PaymentDeadline.Value.ToString("o"));
             if (Tariff          is not null) json.Add("tariff",          Tariff.DeepClone());
             if (TariffHash      is not null) json.Add("tariffHash",      TariffHash);
+            if (TariffOCPI      is not null) json.Add("tariffOCPI",      TariffOCPI.DeepClone());
+            if (TimeZone        is not null) json.Add("timeZone",        TimeZone);
             if (IdToken         is not null) json.Add("idToken",         IdToken);
             if (RemoteStartId   is not null) json.Add("remoteStartId",   RemoteStartId.Value.ToString(CultureInfo.InvariantCulture));
             if (TransactionId   is not null) json.Add("transactionId",   TransactionId);
@@ -326,6 +457,19 @@ namespace cloud.charging.open.CSMS.WebPayments
             if (StoppedReason   is not null) json.Add("stoppedReason",   StoppedReason);
             if (Cost            is not null) json.Add("cost",            Cost.Value);
             if (Captured        is not null) json.Add("captured",        Captured.Value);
+            if (Settlement      is not null) json.Add("settlement",      Settlement.DeepClone());
+            if (LimitReached)                json.Add("limitReached",    true);
+            if (CaptureState    is not null) json.Add("captureState",    CaptureState);
+            if (CaptureAttempts > 0)         json.Add("captureAttempts", CaptureAttempts);
+            if (NextCaptureAt   is not null) json.Add("nextCaptureAt",   NextCaptureAt.Value.ToString("o"));
+
+            if (Samples.Count > 0)
+                json.Add("samples", new JArray(Samples.Select(sample => {
+                                        var entry = new JArray(sample.At.ToString("o"), sample.EnergyWh);
+                                        if (sample.Charging is Boolean charging)
+                                            entry.Add(charging);
+                                        return entry;
+                                    })));
 
             return json;
 
@@ -372,6 +516,8 @@ namespace cloud.charging.open.CSMS.WebPayments
                           Currency         = JSON.Value<String>("currency"),
                           Tariff           = JSON["tariff"] as JObject,
                           TariffHash       = JSON.Value<String>("tariffHash"),
+                          TariffOCPI       = JSON["tariffOCPI"] as JObject,
+                          TimeZone         = JSON.Value<String>("timeZone"),
                           IdToken          = JSON.Value<String>("idToken"),
                           RemoteStartId    = UInt64.TryParse(JSON.Value<String>("remoteStartId"), NumberStyles.None, CultureInfo.InvariantCulture, out var remoteStartId) ? remoteStartId : null,
                           TransactionId    = JSON.Value<String>("transactionId"),
@@ -379,8 +525,26 @@ namespace cloud.charging.open.CSMS.WebPayments
                           MeterStartWh     = JSON.Value<Decimal?>("meterStartWh"),
                           StoppedReason    = JSON.Value<String>("stoppedReason"),
                           Cost             = JSON.Value<Decimal?>("cost"),
-                          Captured         = JSON.Value<Decimal?>("captured")
+                          Captured         = JSON.Value<Decimal?>("captured"),
+                          Settlement       = JSON["settlement"] as JObject,
+                          LimitReached     = JSON.Value<Boolean?>("limitReached") ?? false,
+                          CaptureState     = JSON.Value<String>("captureState"),
+                          CaptureAttempts  = JSON.Value<Int32?>("captureAttempts") ?? 0
                       };
+
+            Session.NextCaptureAt    = Timestamp(JSON, "nextCaptureAt",   out var nextCapture) ? nextCapture : null;
+
+            // A reading that cannot be read is left out, not the session.
+            foreach (var entry in (JSON["samples"] as JArray ?? []).OfType<JArray>())
+                if (entry.Count >= 2                                      &&
+                    entry[0].Type == JTokenType.String                    &&
+                    DateTimeOffset.TryParse(entry[0].Value<String>(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var at) &&
+                    entry[1].Type is JTokenType.Integer or JTokenType.Float)
+                {
+                    Session.Samples.Add(new ChargeSample(at,
+                                                         entry[1].Value<Decimal>(),
+                                                         entry.Count >= 3 && entry[2].Type == JTokenType.Boolean ? entry[2].Value<Boolean>() : null));
+                }
 
             Session.PaymentDeadline  = Timestamp(JSON, "paymentDeadline", out var deadline)  ? deadline  : null;
             Session.StartRequested   = Timestamp(JSON, "startRequested",  out var requested) ? requested : null;

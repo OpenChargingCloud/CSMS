@@ -315,7 +315,7 @@ namespace cloud.charging.open.CSMS.WebPayments
 
         #endregion
 
-        #region (private static) ByTheClock(Element, TimeZone, At)
+        #region (internal static) ByTheClock(Element, TimeZone, At)
 
         /// <summary>
         /// Whether the restrictions of the clock of an element hold at the
@@ -324,9 +324,9 @@ namespace cloud.charging.open.CSMS.WebPayments
         /// the start), day of the week, dates (from the start date, to before
         /// the end date).
         /// </summary>
-        private static Boolean ByTheClock(V.TariffElement  Element,
-                                          TimeZoneInfo     TimeZone,
-                                          DateTimeOffset   At)
+        internal static Boolean ByTheClock(V.TariffElement  Element,
+                                           TimeZoneInfo     TimeZone,
+                                           DateTimeOffset   At)
         {
 
             if (Element.TariffRestrictions is not V.TariffRestrictions restrictions)

@@ -63,6 +63,7 @@ namespace cloud.charging.open.CSMS.Configuration
     /// <param name="PaymentProvider">Who takes the money: <see cref="FakeProvider"/> for the test bench, or nobody - and then the page shows the price and sells nothing.</param>
     /// <param name="HoldAmount">How much is held before a charge starts, in the tariff's currency; the station is told to stop before it costs more. <see cref="DefaultHoldAmount"/> by default.</param>
     /// <param name="PaymentTimeout">How long the payment provider is given, and the station told to keep the EVSE for it. <see cref="DefaultPaymentTimeout"/> by default.</param>
+    /// <param name="Issuer">Who sells the charge, as the receipt names them: with it, the receipt is an invoice of a small amount (§ 33 UStDV).</param>
     public sealed record WebPaymentsConfiguration(Boolean?                                Enabled          = null,
                                                   IPAddress?                              Address          = null,
                                                   IPPort?                                 Port             = null,
@@ -70,7 +71,8 @@ namespace cloud.charging.open.CSMS.Configuration
                                                   IReadOnlyList<WebPaymentStation>?       Stations         = null,
                                                   String?                                 PaymentProvider  = null,
                                                   Decimal?                                HoldAmount       = null,
-                                                  TimeSpan?                               PaymentTimeout   = null)
+                                                  TimeSpan?                               PaymentTimeout   = null,
+                                                  WebPaymentIssuer?                       Issuer           = null)
     {
 
         #region Data
@@ -132,7 +134,7 @@ namespace cloud.charging.open.CSMS.Configuration
         /// </summary>
         public Boolean IsEmpty
             => Enabled is null && Address is null && Port is null && PublicBaseURL is null && Stations is null &&
-               PaymentProvider is null && HoldAmount is null && PaymentTimeout is null;
+               PaymentProvider is null && HoldAmount is null && PaymentTimeout is null && Issuer is null;
 
         /// <summary>
         /// The stations this section names; none, where it names none.
@@ -227,6 +229,26 @@ namespace cloud.charging.open.CSMS.Configuration
 
             #endregion
 
+            #region Issuer
+
+            WebPaymentIssuer? issuer = null;
+
+            if (JSON["issuer"] is JToken issuerToken && issuerToken.Type != JTokenType.Null)
+            {
+
+                if (issuerToken is not JObject issuerJSON)
+                {
+                    Error = $"'{SectionName}.issuer' must be a JSON object.";
+                    return false;
+                }
+
+                if (!WebPaymentIssuer.TryParse(issuerJSON, $"{SectionName}.issuer", out issuer, out Error))
+                    return false;
+
+            }
+
+            #endregion
+
             #region Stations
 
             List<WebPaymentStation>? stations = null;
@@ -288,7 +310,8 @@ namespace cloud.charging.open.CSMS.Configuration
             Configuration = new WebPaymentsConfiguration(enabled, address, port, publicBaseURL, stations,
                                                          provider,
                                                          holdAmount.HasValue ? Math.Round((Decimal) holdAmount.Value, 2) : null,
-                                                         paymentTimeout);
+                                                         paymentTimeout,
+                                                         issuer);
             return true;
 
         }
@@ -315,6 +338,7 @@ namespace cloud.charging.open.CSMS.Configuration
             if (PaymentProvider is not null) json.Add("paymentProvider",       PaymentProvider);
             if (HoldAmount.HasValue)      json.Add("holdAmount",     HoldAmount.Value);
             if (PaymentTimeout.HasValue)  json.Add("paymentTimeoutSeconds", Math.Round(PaymentTimeout.Value.TotalSeconds, 3));
+            if (Issuer is not null)       json.Add("issuer",         Issuer.ToJSON());
 
             return json;
 
@@ -335,6 +359,63 @@ namespace cloud.charging.open.CSMS.Configuration
                    : "web payments switched off";
 
         #endregion
+
+    }
+
+
+    /// <summary>
+    /// Who sells the charges paid for on the page, as their receipts name
+    /// them.
+    /// </summary>
+    /// <param name="Name">The full name of the business.</param>
+    /// <param name="Address">Its full address, one line each, separated by line breaks.</param>
+    /// <param name="VATId">Its VAT identification number, where it has one.</param>
+    public sealed record WebPaymentIssuer(String   Name,
+                                          String   Address,
+                                          String?  VATId)
+    {
+
+        public static Boolean TryParse(JObject                                     JSON,
+                                       String                                      Where,
+                                       [NotNullWhen(true)]  out WebPaymentIssuer?  Issuer,
+                                       [NotNullWhen(false)] out String?            Error)
+        {
+
+            Issuer = null;
+
+            if (!ConfigurationReader.TryReadString(JSON, "name",     Where, 200,  out var name,     out Error) ||
+                !ConfigurationReader.TryReadString(JSON, "address",  Where, 400,  out var address,  out Error) ||
+                !ConfigurationReader.TryReadString(JSON, "vatId",    Where, 32,   out var vatId,    out Error))
+            {
+                return false;
+            }
+
+            // A receipt without either is no invoice: better none at all.
+            if (String.IsNullOrWhiteSpace(name) || String.IsNullOrWhiteSpace(address))
+            {
+                Error = $"'{Where}' must have a \"name\" and an \"address\".";
+                return false;
+            }
+
+            Issuer = new WebPaymentIssuer(name.Trim(), address.Trim(), String.IsNullOrWhiteSpace(vatId) ? null : vatId.Trim());
+            return true;
+
+        }
+
+        public JObject ToJSON()
+        {
+
+            var json = new JObject(
+                           new JProperty("name",     Name),
+                           new JProperty("address",  Address)
+                       );
+
+            if (VATId is not null)
+                json.Add("vatId", VATId);
+
+            return json;
+
+        }
 
     }
 

@@ -6,6 +6,8 @@ import { addressAfter,
          conditionsOf,
          languageOf,
          priceLine,
+         rateOf,
+         receiptLine,
          refreshAfter_ms,
          returnLink,
          routeOf,
@@ -17,6 +19,7 @@ import { addressAfter,
          type Price,
          type Refusal,
          type Route,
+         type Settlement,
          type Vocabulary } from './pay-rules';
 
 import { config } from '@node/config';
@@ -420,25 +423,74 @@ function payment(view: ChargingView): TemplateResult {
 
 function receipt(view: ChargingView): TemplateResult {
 
-    const r         = view.receipt!;
-    const currency  = r.currency ?? view.tariff.currency;
-    const released  = r.held !== null && r.captured !== null ? r.held - r.captured : null;
+    const r           = view.receipt!;
+    const currency    = r.currency ?? view.tariff.currency;
+    const released    = r.held !== null && r.captured !== null ? r.held - r.captured : null;
+    const settlement  = r.settlement ?? null;
+    const issuer      = r.issuer ?? null;
 
     return html`
         <section class="card receipt">
             <h2>${words.receipt}</h2>
+            ${issuer
+                  ? html`<address class="issuer">
+                             <strong>${issuer.name}</strong><br />
+                             ${issuer.address.split(/\r?\n/).map((line, i) => i === 0 ? html`${line}` : html`<br />${line}`)}
+                             ${issuer.vatId ? html`<br />${words.vatId} ${issuer.vatId}` : nothing}
+                         </address>`
+                  : nothing}
             <dl class="figures">
+                ${r.number ? html`<dt>${words.receiptNumber}</dt><dd>${r.number}</dd>` : nothing}
+                ${r.ended  ? html`<dt>${words.date}</dt><dd>${dateOf(r.ended, view.tariff.timeZone)}</dd>` : nothing}
                 <dt>${words.energy}</dt>
                 <dd>${r.energyKWh.toLocaleString(language === 'de' ? 'de-DE' : 'en-GB', { maximumFractionDigits: 3 })} kWh</dd>
                 ${r.durationMinutes !== null ? html`<dt>${words.durationLabel}</dt><dd>${words.duration(r.durationMinutes)}</dd>` : nothing}
-                ${r.cost     !== null ? html`<dt>${words.cost}</dt><dd>${money(r.cost, currency, language)}</dd>` : nothing}
+            </dl>
+            ${settlement ? settlementOf(settlement, currency) : nothing}
+            <dl class="figures">
+                ${!settlement && r.cost !== null ? html`<dt>${words.cost}</dt><dd>${money(r.cost, currency, language)}</dd>` : nothing}
                 ${r.held     !== null ? html`<dt>${words.held}</dt><dd>${money(r.held, currency, language)}</dd>` : nothing}
                 ${r.captured !== null ? html`<dt>${words.charged}</dt><dd>${money(r.captured, currency, language)}</dd>` : nothing}
                 ${released   !== null ? html`<dt>${words.released}</dt><dd>${money(released, currency, language)}</dd>` : nothing}
             </dl>
+            ${r.limitReached ? html`<p class="muted">${words.limitReached}</p>` : nothing}
+            ${r.captureState ? html`<p class="muted">${words.captureStates[r.captureState]}</p>` : nothing}
             ${r.started ? html`<p class="muted">${clockTime(r.started, view.tariff.timeZone, language)} – ${r.ended ? clockTime(r.ended, view.tariff.timeZone, language) : ''}</p>` : nothing}
+            ${!issuer ? html`<p class="muted">${words.notAnInvoice}</p>` : nothing}
         </section>`;
 
+}
+
+function settlementOf(settlement: Settlement, currency: string): TemplateResult {
+    return html`
+        <ul class="prices lines">
+            ${settlement.lines.map(line => {
+                  const words_ = receiptLine(line, currency, words, language);
+                  return html`
+                      <li>
+                          <span class="dimension">${words_.label}</span>
+                          <span class="amount">${words_.amount}</span>
+                          ${words_.quantity ? html`<span class="note">${words_.quantity}</span>` : nothing}
+                      </li>`;
+              })}
+        </ul>
+        <dl class="figures">
+            ${settlement.taxIncluded !== 'na' ? html`<dt>${words.net}</dt><dd>${money(settlement.net, currency, language)}</dd>` : nothing}
+            ${settlement.vatByRate.map(rate => html`<dt>${words.vatAt(rateOf(rate.rate, language))}</dt><dd>${money(rate.vat, currency, language)}</dd>`)}
+            <dt><strong>${words.total}</strong></dt>
+            <dd><strong>${money(settlement.gross, currency, language)}</strong></dd>
+        </dl>`;
+}
+
+/** The day of a moment, as the clock at the charging point has it. */
+function dateOf(iso: string, timeZone: string): string {
+    const moment = new Date(iso);
+    try {
+        return new Intl.DateTimeFormat(language === 'de' ? 'de-DE' : 'en-GB', { dateStyle: 'medium', timeZone }).format(moment);
+    }
+    catch {
+        return new Intl.DateTimeFormat(language === 'de' ? 'de-DE' : 'en-GB', { dateStyle: 'medium' }).format(moment);
+    }
 }
 
 function priceItem(price: Price, view: ChargingView): TemplateResult {

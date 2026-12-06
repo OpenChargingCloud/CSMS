@@ -17,11 +17,14 @@ import { addressAfter,
          languageOf,
          money,
          priceLine,
+         rateOf,
+         receiptLine,
          refreshAfter_ms,
          returnLink,
          routeOf,
          vocabularyOf,
          type Price,
+         type SettlementLine,
          type Tariff } from './pay-rules.ts';
 
 const tariff: Tariff = {
@@ -189,6 +192,46 @@ describe('prices', () => {
     it('uses the tariff\'s own words in the phone\'s language', () => {
         assert.equal(altTextOf(tariff, 'de'), 'Nachts günstiger');
         assert.equal(altTextOf({ ...tariff, altText: [] }, 'de'), null);
+    });
+
+});
+
+
+describe('the receipt', () => {
+
+    const energy: SettlementLine = { dimension: 'ENERGY', element: 0, unit: 'kWh', quantity: 20, used: 20, unitPrice: 0.49, vatRate: 19, net: 8.24, vat: 1.56, gross: 9.8 };
+
+    it('says how much of what, at which price, and what was paid', () => {
+        const line = receiptLine(energy, 'EUR', vocabularyOf('de'), 'de');
+        assert.equal(line.label,  'Energie');
+        assert.match(line.quantity, /^20 kWh × 0,49\s€$/);
+        assert.match(line.amount,   /^9,80\s€$/);
+    });
+
+    it('counts time in minutes, step sizes included', () => {
+        const line = receiptLine({ ...energy, dimension: 'PARKING_TIME', unit: 'h', quantity: 0.75, used: 0.7, unitPrice: 6, gross: 4.5 }, 'EUR', vocabularyOf('en'), 'en');
+        assert.equal(line.label, 'Parking time');
+        assert.match(line.quantity, /^45 min × €6\.00\/h$/);
+    });
+
+    it('names a fee once a charge, and the least and most a tariff costs, without a quantity', () => {
+        for (const dimension of [ 'FLAT', 'MIN_PRICE', 'MAX_PRICE' ]) {
+            const line = receiptLine({ ...energy, dimension, unit: 'session', quantity: 1, used: 1 }, 'EUR', vocabularyOf('de'), 'de');
+            assert.notEqual(line.label, dimension);
+            assert.equal(line.quantity, '');
+        }
+    });
+
+    it('writes a VAT rate as the language of the phone does', () => {
+        assert.equal(rateOf(19,  'de'), '19');
+        assert.equal(rateOf(5.5, 'de'), '5,5');
+        assert.equal(rateOf(5.5, 'en'), '5.5');
+    });
+
+    it('has words for every way taking the money can stand, in both languages', () => {
+        for (const language of [ 'de', 'en' ] as const)
+            for (const state of [ 'pending', 'captured', 'released', 'failed' ] as const)
+                assert.ok(vocabularyOf(language).captureStates[state]);
     });
 
 });

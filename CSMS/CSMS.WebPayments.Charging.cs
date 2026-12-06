@@ -139,6 +139,17 @@ namespace cloud.charging.open.CSMS
         #endregion
 
 
+        #region (internal) WebPaymentSessionById(Id)
+
+        /// <summary>
+        /// A payment session by its id, as it stands - for the tests.
+        /// </summary>
+        internal WebPaymentSession? WebPaymentSessionById(String Id)
+
+            => paySessions.TryGetValue(Id, out var session) ? session : null;
+
+        #endregion
+
         #region (private) SessionHolding(Station, EVSEId)
 
         /// <summary>
@@ -274,7 +285,9 @@ namespace cloud.charging.open.CSMS
                 session.Currency         = tariff.Currency.ISOCode;
                 session.PaymentDeadline  = now + webPayments.Timeout;
                 session.Tariff           = (JObject) view!["tariff"]!.DeepClone();
-                session.TariffHash       = WebPaymentSession.HashOf(tariff.ToJSON().ToString(Newtonsoft.Json.Formatting.None));
+                session.TariffOCPI       = tariff.ToJSON();
+                session.TariffHash       = WebPaymentSession.HashOf(session.TariffOCPI.ToString(Newtonsoft.Json.Formatting.None));
+                session.TimeZone         = view["tariff"]?["timeZone"]?.Value<String>();
                 session.ValidUntil       = now + KeepRunningWebPaymentsFor;
 
                 SaveWebPayments();
@@ -414,6 +427,84 @@ namespace cloud.charging.open.CSMS
                 await FailWebPayment(session, WebPaymentFailures.Declined, TellTheStation: true);
 
             return session;
+
+        }
+
+        #endregion
+
+        #region WebPaymentWebhook(Provider, Header, Body)
+
+        /// <summary>
+        /// What a webhook of a payment provider was answered.
+        /// </summary>
+        /// <param name="Accepted">Whether it was one: the provider need not send it again.</param>
+        /// <param name="Error">Why not.</param>
+        /// <param name="Session">The session it was about, where one waited for it.</param>
+        public sealed record WebPaymentWebhookAnswer(Boolean             Accepted,
+                                                     String?             Error,
+                                                     WebPaymentSession?  Session);
+
+        /// <summary>
+        /// A webhook of the payment provider: believed once its signature, its
+        /// age and its id were checked, and acted on once.
+        /// </summary>
+        /// <remarks>
+        /// <b>A hold of another amount starts nothing.</b> A provider that says
+        /// it holds less than was asked for, or in another currency, would buy
+        /// a charge the CSMS cannot take the money for: the payment fails, and
+        /// what was held is let go of.
+        /// </remarks>
+        /// <param name="Provider">Its name in the path.</param>
+        /// <param name="Header">The request's header fields, by name.</param>
+        /// <param name="Body">The request's body, as it came.</param>
+        public async Task<WebPaymentWebhookAnswer> WebPaymentWebhook(String?                Provider,
+                                                                     Func<String, String?>  Header,
+                                                                     Byte[]                 Body)
+        {
+
+            if (payProvider is null || Provider != payProvider.Name)
+                return new (false, "unknown provider", null);
+
+            if (!payProvider.TryVerifyWebhook(Header, Body, TimeProvider.GetUtcNow(), out var @event, out var error))
+            {
+                Log.Notice($"A webhook of the payment provider '{payProvider.Name}' was turned away: {error}.", "webpayment");
+                return new (false, error, null);
+            }
+
+            var session = paySessions.Values.FirstOrDefault(candidate => candidate.PaymentId == @event!.PaymentId);
+
+            switch (@event!.Kind)
+            {
+
+                case WebPaymentEventKind.Authorized:
+
+                    if (session is null || session.State != WebPaymentState.Paying)
+                        return new (true, null, null);
+
+                    if (@event.Amount != session.HoldAmount ||
+                        !String.Equals(@event.Currency, session.Currency, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Log.Error($"The payment provider '{payProvider.Name}' says it holds {@event.Amount} {@event.Currency} for the EVSE {session.EVSEId} of {session.Station}, but {session.HoldAmount} {session.Currency} were asked for: no charge.", "webpayment");
+                        await FailWebPayment(session, WebPaymentFailures.Declined, TellTheStation: true);
+                        return new (false, "not the amount asked for", session);
+                    }
+
+                    return new (true, null, await WebPaymentAuthorized(@event.PaymentId));
+
+                case WebPaymentEventKind.Declined:
+                    return new (true, null, await WebPaymentDeclined(@event.PaymentId));
+
+                case WebPaymentEventKind.Captured:
+
+                    if (session is not null && @event.Amount is Decimal taken && taken != session.Captured)
+                        Log.Error($"The payment provider '{payProvider.Name}' says it took {taken} {@event.Currency} for the EVSE {session.EVSEId} of {session.Station}, but {session.Captured} {session.Currency} were asked for.", "webpayment");
+
+                    return new (true, null, session);
+
+                default:
+                    return new (true, null, session);
+
+            }
 
         }
 
@@ -560,7 +651,8 @@ namespace cloud.charging.open.CSMS
             var transactionId  = Request.TransactionInfo.Id.ToString();
             var remoteStartId  = Request.TransactionInfo.RemoteStartId;
 
-            WebPaymentSession? ended = null;
+            WebPaymentSession? ended    = null;
+            WebPaymentSession? tooMuch  = null;
 
             lock (payLock)
             {
@@ -575,8 +667,9 @@ namespace cloud.charging.open.CSMS
                     return;
 
                 session.TransactionId ??= transactionId;
+                session.Started       ??= Request.Timestamp;
 
-                foreach (var reading in EnergyReadingsOf(Request))
+                foreach (var (at, reading) in EnergyReadingsOf(Request))
                 {
 
                     session.MeterStartWh ??= reading;
@@ -584,7 +677,14 @@ namespace cloud.charging.open.CSMS
                     if (reading - session.MeterStartWh.Value > session.EnergyWh)
                         session.EnergyWh = reading - session.MeterStartWh.Value;
 
+                    session.AddSample(new ChargeSample(at, Math.Max(0, reading - session.MeterStartWh.Value), null));
+
                 }
+
+                // Whether the car takes energy, from now on: what tells
+                // charging from parking.
+                if (ChargingOf(Request) is Boolean charging)
+                    session.AddSample(new ChargeSample(Request.Timestamp, session.EnergyWh, charging));
 
                 if (Request.EventType == OCPPv2_1.TransactionEvents.Ended)
                 {
@@ -593,8 +693,15 @@ namespace cloud.charging.open.CSMS
                     session.Started      ??= Request.Timestamp;
                     session.Ended          = Request.Timestamp;
                     session.StoppedReason  = Request.TransactionInfo.StoppedReason?.ToString();
-                    session.Cost           = CostOf(session, Request.Timestamp);
+
+                    var settlement         = session.Settle(Request.Timestamp);
+
+                    session.Settlement     = settlement?.ToJSON();
+                    session.Cost           = settlement?.Gross ?? CostOf(session, Request.Timestamp);
                     session.Captured       = Math.Min(session.Cost.Value, session.HoldAmount ?? session.Cost.Value);
+                    session.CaptureState   = WebPaymentCaptures.Pending;
+                    session.NextCaptureAt  = TimeProvider.GetUtcNow();
+                    session.Capturing      = true;
                     session.ValidUntil     = TimeProvider.GetUtcNow() + KeepEndedWebPaymentsFor;
 
                     ended = session;
@@ -607,7 +714,16 @@ namespace cloud.charging.open.CSMS
                     if (session.State == WebPaymentState.Starting)
                         session.State = WebPaymentState.Charging;
 
-                    session.Started ??= Request.Timestamp;
+                    // What was held is spent: stopped once, by the CSMS - the
+                    // station was given the same limit, should it not listen.
+                    if (!session.LimitReached                                   &&
+                        session.HoldAmount is Decimal held                      &&
+                        session.State is WebPaymentState.Charging               &&
+                        CostSoFar(session, Request.Timestamp) >= held)
+                    {
+                        session.LimitReached = true;
+                        tooMuch = session;
+                    }
 
                 }
 
@@ -615,24 +731,21 @@ namespace cloud.charging.open.CSMS
 
             }
 
+            if (tooMuch is not null)
+            {
+                Log.Notice($"The charge paid for at the EVSE {tooMuch.EVSEId} of {tooMuch.Station} cost what was held, {tooMuch.HoldAmount} {tooMuch.Currency}, and is stopped.", "webpayment");
+
+                // Not awaited: the station's answer comes over the connection
+                // whose message is being handled here.
+                _ = Task.Run(() => StopForTheLimit(tooMuch));
+            }
+
             if (ended is null)
                 return;
 
             Log.Info($"The charge paid for at the EVSE {ended.EVSEId} of {ended.Station} ended: {ended.EnergyWh / 1000m:0.###} kWh, {ended.Cost:0.00} {ended.Currency}.", "webpayment");
 
-            if (payProvider is not null && ended.PaymentId is not null)
-            {
-                try
-                {
-                    await payProvider.Capture(ended.PaymentId, ended.Captured!.Value);
-                }
-                catch (Exception e)
-                {
-                    Log.Error($"What the charge paid for at the EVSE {ended.EVSEId} of {ended.Station} cost could not be taken by '{payProvider.Name}': {e.Message}", "webpayment");
-                }
-            }
-            else
-                Log.Error($"What the charge paid for at the EVSE {ended.EVSEId} of {ended.Station} cost cannot be taken: no payment provider is configured now.", "webpayment");
+            await CaptureWebPayment(ended);
 
         }
 
@@ -641,9 +754,10 @@ namespace cloud.charging.open.CSMS
         #region (private static) EnergyReadingsOf(Request)
 
         /// <summary>
-        /// The readings of the meter of a TransactionEvent, in Wh.
+        /// The readings of the meter of a TransactionEvent, in Wh, and when
+        /// they were taken.
         /// </summary>
-        private static IEnumerable<Decimal> EnergyReadingsOf(OCPPv2_1.CS.TransactionEventRequest Request)
+        private static IEnumerable<(DateTimeOffset At, Decimal Wh)> EnergyReadingsOf(OCPPv2_1.CS.TransactionEventRequest Request)
         {
 
             foreach (var meterValue in Request.MeterValues)
@@ -665,11 +779,43 @@ namespace cloud.charging.open.CSMS
                     if (String.Equals(unit, "kWh", StringComparison.OrdinalIgnoreCase))
                         value *= 1000;
 
-                    yield return value;
+                    yield return (meterValue.Timestamp, value);
 
                 }
 
         }
+
+        #endregion
+
+        #region (private static) ChargingOf(Request)
+
+        /// <summary>
+        /// Whether a TransactionEvent says the car takes energy - null where
+        /// it does not say.
+        /// </summary>
+        private static Boolean? ChargingOf(OCPPv2_1.CS.TransactionEventRequest Request)
+
+            => Request.TransactionInfo.ChargingState switch {
+                   OCPPv2_1.ChargingStates.Charging       => true,
+                   OCPPv2_1.ChargingStates.EVConnected    or
+                   OCPPv2_1.ChargingStates.SuspendedEV    or
+                   OCPPv2_1.ChargingStates.SuspendedEVSE  or
+                   OCPPv2_1.ChargingStates.Idle           => false,
+                   _                                      => null
+               };
+
+        #endregion
+
+        #region (private static) CostSoFar(Session, Until)
+
+        /// <summary>
+        /// What a charge cost up to the given moment, with VAT: by its
+        /// settlement, or - for one paid for before phase 3 - as phase 2 did.
+        /// </summary>
+        private static Decimal CostSoFar(WebPaymentSession  Session,
+                                         DateTimeOffset     Until)
+
+            => Session.Settle(Until)?.Gross ?? CostOf(Session, Until);
 
         #endregion
 
@@ -681,11 +827,10 @@ namespace cloud.charging.open.CSMS
         /// within the tariff's least and most.
         /// </summary>
         /// <remarks>
-        /// Phase 2: the prices of the moment it was paid for, for the whole
-        /// charge, and none of those that depend on the car. Parking time is
-        /// not counted: the station does not say when the car stopped taking
-        /// energy. A settlement worth the name - elements that change during
-        /// the charge, step sizes - is phase 3.
+        /// Phase 2, kept for the sessions paid for before phase 3 kept the
+        /// OCPI tariff: the prices of the moment it was paid for, for the whole
+        /// charge, and none of those that depend on the car. Every other one
+        /// is settled by <see cref="WebPaymentSettlement"/>.
         /// </remarks>
         internal static Decimal CostOf(WebPaymentSession  Session,
                                        DateTimeOffset     Until)
@@ -847,6 +992,146 @@ namespace cloud.charging.open.CSMS
 
         #endregion
 
+        #region (private) StopForTheLimit(Session)
+
+        /// <summary>
+        /// Ask the station to end a charge that cost what was held.
+        /// </summary>
+        private async Task StopForTheLimit(WebPaymentSession Session)
+        {
+
+            if (Session.TransactionId is null || !IsConnected(Session.Station))
+                return;
+
+            try
+            {
+
+                var response = await csms01.OCPP.OUT.RequestStopTransaction(
+                                         new OCPPv2_1_CSMS.RequestStopTransactionRequest(
+                                             SourceRouting.To(NetworkingNode_Id.Parse(Session.Station)),
+                                             OCPPv2_1.Transaction_Id.Parse(Session.TransactionId),
+                                             RequestTimeout:  WebPaymentRequestTimeout,
+                                             NetworkPath:     FromThisCSMS
+                                         )
+                                     );
+
+                if (response.Result.ResultCode == OCPPResultCode.OK &&
+                    response.Status == OCPPv2_1.RequestStartStopStatus.Accepted)
+                {
+
+                    lock (payLock)
+                    {
+                        if (Session.State == WebPaymentState.Charging)
+                        {
+                            Session.State = WebPaymentState.Stopping;
+                            SaveWebPayments();
+                        }
+                    }
+
+                    return;
+
+                }
+
+                Log.Notice($"The station {Session.Station} did not stop the charge at its EVSE {Session.EVSEId} that cost what was held: " +
+                           (response.Result.ResultCode == OCPPResultCode.OK ? response.Status.ToString() : WhyNot(response.Result)) + ".",
+                           "webpayment", "ocpp");
+
+            }
+            catch (Exception e)
+            {
+                Log.Notice($"The station {Session.Station} could not be asked to stop the charge at its EVSE {Session.EVSEId} that cost what was held: {e.Message}", "webpayment", "ocpp");
+            }
+
+        }
+
+        #endregion
+
+        #region (private) CaptureWebPayment(Session)
+
+        /// <summary>
+        /// How many times taking what a charge cost is tried, and how long is
+        /// waited at most between two tries.
+        /// </summary>
+        public const           Int32     MaxCaptureAttempts   = 10;
+        public static readonly TimeSpan  MaxCaptureBackoff    = TimeSpan.FromHours(1);
+
+        /// <summary>
+        /// Take what a charge that ended cost, and let go of the rest - or of
+        /// all of it, where nothing is owed. Where the payment provider cannot
+        /// now, it is tried again by the sweep, ever later, up to
+        /// <see cref="MaxCaptureAttempts"/> times; a restart of the CSMS in
+        /// between does not lose it.
+        /// </summary>
+        /// <remarks>Called with <see cref="WebPaymentSession.Capturing"/> set.</remarks>
+        private async Task CaptureWebPayment(WebPaymentSession Session)
+        {
+
+            String? error = null;
+
+            if (payProvider is null || Session.PaymentId is null)
+                error = "no payment provider is configured now";
+
+            else
+            {
+                try
+                {
+
+                    if (Session.Captured is > 0)
+                        await payProvider.Capture(Session.PaymentId, Session.Captured.Value);
+                    else
+                        await payProvider.Cancel (Session.PaymentId);
+
+                }
+                catch (Exception e)
+                {
+                    error = e.Message;
+                }
+            }
+
+            lock (payLock)
+            {
+
+                Session.Capturing = false;
+
+                if (Session.CaptureState != WebPaymentCaptures.Pending)
+                    return;
+
+                Session.CaptureAttempts++;
+
+                if (error is null)
+                {
+                    Session.CaptureState   = Session.Captured is > 0 ? WebPaymentCaptures.Captured : WebPaymentCaptures.Released;
+                    Session.NextCaptureAt  = null;
+                }
+
+                else if (Session.CaptureAttempts >= MaxCaptureAttempts)
+                {
+                    Session.CaptureState   = WebPaymentCaptures.Failed;
+                    Session.NextCaptureAt  = null;
+                }
+
+                else
+                {
+                    var wait = TimeSpan.FromSeconds(Math.Pow(2, Session.CaptureAttempts) * 5);
+                    Session.NextCaptureAt  = TimeProvider.GetUtcNow() + (wait < MaxCaptureBackoff ? wait : MaxCaptureBackoff);
+                }
+
+                SaveWebPayments();
+
+            }
+
+            if (error is null)
+                return;
+
+            if (Session.CaptureState == WebPaymentCaptures.Failed)
+                Log.Error($"What the charge paid for at the EVSE {Session.EVSEId} of {Session.Station} cost, {Session.Captured:0.00} {Session.Currency}, could not be taken after {Session.CaptureAttempts} tries, and is given up on: {error}", "webpayment");
+            else
+                Log.Warning($"What the charge paid for at the EVSE {Session.EVSEId} of {Session.Station} cost could not be taken yet (try {Session.CaptureAttempts} of {MaxCaptureAttempts}), and is tried again at {Session.NextCaptureAt:o}: {error}", "webpayment");
+
+        }
+
+        #endregion
+
         #region (private) SweepWebPayments()
 
         /// <summary>
@@ -858,8 +1143,9 @@ namespace cloud.charging.open.CSMS
             try
             {
 
-                var now      = TimeProvider.GetUtcNow();
-                var failing  = new List<(WebPaymentSession Session, String Failure)>();
+                var now        = TimeProvider.GetUtcNow();
+                var failing    = new List<(WebPaymentSession Session, String Failure)>();
+                var capturing  = new List<WebPaymentSession>();
 
                 lock (payLock)
                 {
@@ -882,7 +1168,17 @@ namespace cloud.charging.open.CSMS
                             failing.Add((session, WebPaymentFailures.Refused));
                         }
 
-                        else if (session.ValidUntil <= now)
+                        else if (session.CaptureState == WebPaymentCaptures.Pending &&
+                                 !session.Capturing                                 &&
+                                 (session.NextCaptureAt ?? now) <= now)
+                        {
+                            session.Capturing = true;
+                            capturing.Add(session);
+                        }
+
+                        // Not let go of before what it cost was taken.
+                        else if (session.ValidUntil <= now &&
+                                 session.CaptureState != WebPaymentCaptures.Pending)
                         {
 
                             if (session.HoldsTheEVSE)
@@ -905,6 +1201,9 @@ namespace cloud.charging.open.CSMS
 
                 foreach (var (session, failure) in failing)
                     _ = FailWebPayment(session, failure, TellTheStation: true);
+
+                foreach (var session in capturing)
+                    _ = CaptureWebPayment(session);
 
             }
             catch (Exception e)
@@ -977,11 +1276,17 @@ namespace cloud.charging.open.CSMS
             if (Session.Failure is not null)
                 json.Add("failure", Session.Failure);
 
+            Decimal costSoFar;
+
+            lock (payLock)
+                costSoFar = Session.Cost ?? CostSoFar(Session, Now);
+
             if (Session.Started.HasValue || Session.State is WebPaymentState.Charging or WebPaymentState.Stopping)
                 json.Add("charging", new JObject(
                                          new JProperty("started",    Session.Started?.ToString("o")),
                                          new JProperty("energyKWh",  Math.Round(Session.EnergyWh / 1000m, 3)),
-                                         new JProperty("costSoFar",  Session.Cost ?? CostOf(Session, Now)),
+                                         new JProperty("costSoFar",  costSoFar),
+                                         new JProperty("limitReached", Session.LimitReached),
                                          new JProperty("canStop",    Session.TransactionId is not null &&
                                                                      Session.State is WebPaymentState.Charging or WebPaymentState.Starting)
                                      ));
@@ -995,14 +1300,16 @@ namespace cloud.charging.open.CSMS
 
         #endregion
 
-        #region (private static) ReceiptJSON(Session)
+        #region (private) ReceiptJSON(Session)
 
         /// <summary>
         /// What a charge that ended cost, and what it is worked out from.
         /// </summary>
-        private static JObject ReceiptJSON(WebPaymentSession Session)
+        private JObject ReceiptJSON(WebPaymentSession Session)
 
             => new (
+                   new JProperty("number",         Session.ReceiptNumber),
+                   new JProperty("issuer",         webPayments.Issuer?.ToJSON()),
                    new JProperty("session",        Session.Id),
                    new JProperty("payId",          Session.PayId),
                    new JProperty("evse",           Session.EVSEId),
@@ -1016,6 +1323,9 @@ namespace cloud.charging.open.CSMS
                    new JProperty("cost",           Session.Cost),
                    new JProperty("held",           Session.HoldAmount),
                    new JProperty("captured",       Session.Captured),
+                   new JProperty("captureState",   Session.CaptureState),
+                   new JProperty("limitReached",   Session.LimitReached),
+                   new JProperty("settlement",     Session.Settlement?.DeepClone()),
                    new JProperty("stoppedReason",  Session.StoppedReason),
                    new JProperty("tariffId",       Session.Tariff?.Value<String>("id")),
                    new JProperty("tariffHash",     Session.TariffHash),

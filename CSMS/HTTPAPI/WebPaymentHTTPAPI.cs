@@ -87,6 +87,11 @@ namespace cloud.charging.open.CSMS
         public const           UInt32    MaxRequestSize  = 4 * 1024;
 
         /// <summary>
+        /// The most a webhook of a payment provider may be.
+        /// </summary>
+        public const           UInt32    MaxWebhookSize  = 64 * 1024;
+
+        /// <summary>
         /// A one-time password in a path or query, wherever it is.
         /// </summary>
         private static readonly Regex    codeInAQuery    = new ("([?&]totp=)[^&#]*", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -136,6 +141,9 @@ namespace cloud.charging.open.CSMS
             AddHandler(HTTPPath.Root + "sessions/{id}/pay",      PostPay,      HTTPMethod.POST);
             AddHandler(HTTPPath.Root + "sessions/{id}/stop",     PostStop,     HTTPMethod.POST);
             AddHandler(HTTPPath.Root + "sessions/{id}/receipt",  GetReceipt,   HTTPMethod.GET);
+
+            // What the payment provider says, signed.
+            AddHandler(HTTPPath.Root + "webhooks/{provider}",    PostWebhook,  HTTPMethod.POST);
 
             // The page of the payment provider of the test bench, and what it
             // is told - only where the file names that provider.
@@ -309,6 +317,31 @@ namespace cloud.charging.open.CSMS
 
         #endregion
 
+        #region (private) PostWebhook(Request)
+
+        /// <summary>
+        /// POST /api/webhooks/{provider}: what the payment provider says about
+        /// a payment - 200 where it was believed, 400 where not.
+        /// </summary>
+        private async Task<HTTPResponse> PostWebhook(HTTPRequest Request)
+        {
+
+            var body = Request.HTTPBody ?? [];
+
+            if (body.Length == 0 || body.Length > MaxWebhookSize)
+                return ErrorJSON(Request, HTTPStatusCode.BadRequest, "invalid");
+
+            var answer = await CSMS.WebPaymentWebhook(Parameter(Request, 0), name => Request.GetHeaderField(name), body);
+
+            return answer.Accepted
+                       ? JSONResponse(Request, HTTPStatusCode.OK, new JObject(new JProperty("ok", true)))
+                       // What exactly was wrong is in the log, not for whoever tries.
+                       : ErrorJSON   (Request, HTTPStatusCode.BadRequest, "invalid");
+
+        }
+
+        #endregion
+
         #region (private) GetFakePayment(Request) / PostFakePayment(Request)
 
         /// <summary>
@@ -337,7 +370,9 @@ namespace cloud.charging.open.CSMS
 
         /// <summary>
         /// POST /api/psp/fake/{payment} with {"decision": "accept" | "decline"}:
-        /// what a real provider would say in its webhook.
+        /// the fake provider says so in a signed webhook, as a real one would,
+        /// and the CSMS takes it the way it takes theirs - before this is
+        /// answered, so that the page goes on to a charge that is starting.
         /// </summary>
         private async Task<HTTPResponse> PostFakePayment(HTTPRequest Request)
         {
@@ -356,9 +391,22 @@ namespace cloud.charging.open.CSMS
             if (payment is null)
                 return Answer(Request, WebPaymentAnswer.Refused(WebPaymentReasons.Gone));
 
-            var session = decision == "accept"
-                              ? await CSMS.WebPaymentAuthorized(payment.Id)
-                              : await CSMS.WebPaymentDeclined  (payment.Id);
+            var (body, signature) = provider.Webhook(
+                                        new WebPaymentEvent(
+                                            WebPaymentSession.NewId(),
+                                            payment.Id,
+                                            decision == "accept" ? WebPaymentEventKind.Authorized : WebPaymentEventKind.Declined,
+                                            payment.Amount,
+                                            payment.Currency
+                                        ),
+                                        CSMS.TimeProvider.GetUtcNow()
+                                    );
+
+            var session = (await CSMS.WebPaymentWebhook(
+                                     provider.Name,
+                                     name => name == FakeWebPaymentProvider.SignatureHeader ? signature : null,
+                                     body
+                                 )).Session;
 
             return JSONResponse(Request, HTTPStatusCode.OK, new JObject(
                        new JProperty("ok",       session is not null),
