@@ -147,7 +147,10 @@ namespace cloud.charging.open.CSMS.Tests
         public async Task DisconnectTheStation()
         {
 
-            stop.Cancel();
+            // A test may let the station go itself; the tear-down then has
+            // nothing left to do.
+            try { stop.Cancel(); }
+            catch (ObjectDisposedException) { return; }
 
             try { station?.Abort(); }               catch { }
             try { if (loop is not null) await loop; } catch { }

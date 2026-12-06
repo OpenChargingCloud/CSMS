@@ -60,11 +60,17 @@ namespace cloud.charging.open.CSMS.Configuration
     /// <param name="Port">The TCP port it listens on; <see cref="DefaultPort"/> by default.</param>
     /// <param name="PublicBaseURL">Where a phone reaches it, as the stations' URL templates say it - behind a reverse proxy, as a rule.</param>
     /// <param name="Stations">The stations that take web payments, each under its public name.</param>
-    public sealed record WebPaymentsConfiguration(Boolean?                                Enabled        = null,
-                                                  IPAddress?                              Address        = null,
-                                                  IPPort?                                 Port           = null,
-                                                  URL?                                    PublicBaseURL  = null,
-                                                  IReadOnlyList<WebPaymentStation>?       Stations       = null)
+    /// <param name="PaymentProvider">Who takes the money: <see cref="FakeProvider"/> for the test bench, or nobody - and then the page shows the price and sells nothing.</param>
+    /// <param name="HoldAmount">How much is held before a charge starts, in the tariff's currency; the station is told to stop before it costs more. <see cref="DefaultHoldAmount"/> by default.</param>
+    /// <param name="PaymentTimeout">How long the payment provider is given, and the station told to keep the EVSE for it. <see cref="DefaultPaymentTimeout"/> by default.</param>
+    public sealed record WebPaymentsConfiguration(Boolean?                                Enabled          = null,
+                                                  IPAddress?                              Address          = null,
+                                                  IPPort?                                 Port             = null,
+                                                  URL?                                    PublicBaseURL    = null,
+                                                  IReadOnlyList<WebPaymentStation>?       Stations         = null,
+                                                  String?                                 PaymentProvider  = null,
+                                                  Decimal?                                HoldAmount       = null,
+                                                  TimeSpan?                               PaymentTimeout   = null)
     {
 
         #region Data
@@ -84,7 +90,38 @@ namespace cloud.charging.open.CSMS.Configuration
         /// none: the one after the charging stations' (2352). A charging
         /// station uses 2348 and 2349, a local controller 2350.
         /// </summary>
-        public static readonly IPPort  DefaultPort  = IPPort.Parse(2353);
+        public static readonly IPPort    DefaultPort            = IPPort.Parse(2353);
+
+        /// <summary>
+        /// The payment provider that takes no money: a page of this server
+        /// that asks whoever pays whether the payment went through. For the
+        /// test bench and the tests, never for a station on the street.
+        /// </summary>
+        public const           String    FakeProvider           = "fake";
+
+        /// <summary>
+        /// How much is held before a charge starts, where the file says
+        /// nothing: enough for a long charge at a fast charger.
+        /// </summary>
+        public const           Decimal   DefaultHoldAmount      = 50m;
+
+        /// <summary>
+        /// The least and the most that may be held.
+        /// </summary>
+        public const           Double    MinimumHoldAmount      = 1;
+        public const           Double    MaximumHoldAmount      = 1000;
+
+        /// <summary>
+        /// How long the payment provider is given, where the file says
+        /// nothing.
+        /// </summary>
+        public static readonly TimeSpan  DefaultPaymentTimeout  = TimeSpan.FromMinutes(5);
+
+        /// <summary>
+        /// The least and the most it may be given.
+        /// </summary>
+        public static readonly TimeSpan  MinimumPaymentTimeout  = TimeSpan.FromSeconds(10);
+        public static readonly TimeSpan  MaximumPaymentTimeout  = TimeSpan.FromMinutes(30);
 
         #endregion
 
@@ -94,13 +131,26 @@ namespace cloud.charging.open.CSMS.Configuration
         /// Whether this section says anything at all.
         /// </summary>
         public Boolean IsEmpty
-            => Enabled is null && Address is null && Port is null && PublicBaseURL is null && Stations is null;
+            => Enabled is null && Address is null && Port is null && PublicBaseURL is null && Stations is null &&
+               PaymentProvider is null && HoldAmount is null && PaymentTimeout is null;
 
         /// <summary>
         /// The stations this section names; none, where it names none.
         /// </summary>
         public IReadOnlyList<WebPaymentStation>  StationsOrNone
             => Stations ?? [];
+
+        /// <summary>
+        /// How much is held before a charge starts.
+        /// </summary>
+        public Decimal   Hold
+            => HoldAmount     ?? DefaultHoldAmount;
+
+        /// <summary>
+        /// How long the payment provider is given.
+        /// </summary>
+        public TimeSpan  Timeout
+            => PaymentTimeout ?? DefaultPaymentTimeout;
 
         #endregion
 
@@ -121,8 +171,26 @@ namespace cloud.charging.open.CSMS.Configuration
             if (!ConfigurationReader.TryReadBoolean(JSON, "enabled",        SectionName,       out var enabled,        out Error) ||
                 !ConfigurationReader.TryReadPort   (JSON, "port",           SectionName,       out var port,           out Error) ||
                 !ConfigurationReader.TryReadString (JSON, "address",        SectionName, 45,   out var addressText,    out Error) ||
-                !ConfigurationReader.TryReadString (JSON, "publicBaseURL",  SectionName, 512,  out var baseURLText,    out Error))
+                !ConfigurationReader.TryReadString (JSON, "publicBaseURL",  SectionName, 512,  out var baseURLText,    out Error) ||
+                !ConfigurationReader.TryReadString (JSON, "paymentProvider", SectionName, 32,  out var provider,       out Error) ||
+                !ConfigurationReader.TryReadNumber (JSON, "holdAmount",     SectionName,
+                                                    MinimumHoldAmount,
+                                                    MaximumHoldAmount,
+                                                    out var holdAmount,     out Error) ||
+                !ConfigurationReader.TryReadSeconds(JSON, "paymentTimeoutSeconds", SectionName,
+                                                    MinimumPaymentTimeout.TotalSeconds,
+                                                    MaximumPaymentTimeout.TotalSeconds,
+                                                    out var paymentTimeout, out Error))
             {
+                return false;
+            }
+
+            // Only the one that takes no money, so far: a provider this CSMS
+            // does not know would be a page that sells nothing - or, worse, a
+            // typing mistake that sells for free.
+            if (provider is not null && provider != FakeProvider)
+            {
+                Error = $"'{SectionName}.paymentProvider' must be \"{FakeProvider}\" - the only one there is so far - or left out.";
                 return false;
             }
 
@@ -217,7 +285,10 @@ namespace cloud.charging.open.CSMS.Configuration
 
             #endregion
 
-            Configuration = new WebPaymentsConfiguration(enabled, address, port, publicBaseURL, stations);
+            Configuration = new WebPaymentsConfiguration(enabled, address, port, publicBaseURL, stations,
+                                                         provider,
+                                                         holdAmount.HasValue ? Math.Round((Decimal) holdAmount.Value, 2) : null,
+                                                         paymentTimeout);
             return true;
 
         }
@@ -241,6 +312,9 @@ namespace cloud.charging.open.CSMS.Configuration
             if (Port.HasValue)            json.Add("port",           Port.Value.ToUInt16());
             if (PublicBaseURL.HasValue)   json.Add("publicBaseURL",  PublicBaseURL.Value.ToString());
             if (Stations is not null)     json.Add("stations",       new JArray(Stations.Select(station => station.ToJSON())));
+            if (PaymentProvider is not null) json.Add("paymentProvider",       PaymentProvider);
+            if (HoldAmount.HasValue)      json.Add("holdAmount",     HoldAmount.Value);
+            if (PaymentTimeout.HasValue)  json.Add("paymentTimeoutSeconds", Math.Round(PaymentTimeout.Value.TotalSeconds, 3));
 
             return json;
 
@@ -256,7 +330,8 @@ namespace cloud.charging.open.CSMS.Configuration
         public override String ToString()
 
             => Enabled == true
-                   ? $"web payments on port {(Port ?? DefaultPort).ToUInt16()} for {StationsOrNone.Count} station(s)"
+                   ? $"web payments on port {(Port ?? DefaultPort).ToUInt16()} for {StationsOrNone.Count} station(s)" +
+                     (PaymentProvider is not null ? $", paid through '{PaymentProvider}'" : ", without a payment provider")
                    : "web payments switched off";
 
         #endregion

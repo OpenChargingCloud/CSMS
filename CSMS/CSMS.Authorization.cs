@@ -255,6 +255,19 @@ namespace cloud.charging.open.CSMS
 
             var station                 = Request.NetworkPath.Source.ToString();
             var uid                     = Request.IdToken.Value.ToString();
+
+            // The token a charge paid for on the payment page was started with
+            // (see CSMS.WebPayments.Charging.cs): this operator's own, for that
+            // station and that charge alone, and no partner's to judge.
+            if (Request.IdToken.Type == IdTokenType.Central && IsWebPaymentToken(station, uid))
+                return new AuthorizeResponse(
+                           Request:      Request,
+                           IdTokenInfo:  new IdTokenInfo(
+                                             Status:               AuthorizationStatus.Accepted,
+                                             CacheExpiryDateTime:  TimeProvider.GetUtcNow().Add(AuthorizationCacheTime)
+                                         )
+                       );
+
             var (status, partner, why)  = await AuthorizationOf(uid, CancellationToken);
 
             if (status == AuthorizationStatus.Accepted)

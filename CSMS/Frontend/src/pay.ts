@@ -6,6 +6,8 @@ import { addressAfter,
          conditionsOf,
          languageOf,
          priceLine,
+         refreshAfter_ms,
+         returnLink,
          routeOf,
          money,
          vocabularyOf,
@@ -29,24 +31,25 @@ import './styles/pay.scss';
  *
  * Its own entry point and its own page, served by its own server on its own
  * port - see WebPaymentHTTPAPI.cs. None of the web interface is in it: no
- * sign-in, no router, nothing that talks to /api/v1. It asks the CSMS one
- * question - is the code good, and what does a charge here cost - and then
- * keeps asking about the session that answer opened, so that a page left open
- * does not go on showing a free charging point somebody else has since taken.
+ * sign-in, no router, nothing that talks to /api/v1.
+ *
+ * It asks the CSMS whether the code is good and what a charge here costs;
+ * pays (the phone is sent to the payment provider's page and back); and then
+ * keeps asking how the charge goes, until it ended and there is a receipt.
  *
  * The code leaves the address bar as soon as it has been answered: a page
  * bookmarked, shared or put back on the screen tomorrow carries the session,
- * which runs out, and not the code.
+ * which runs out, and not the code. The key that may stop a charge is kept by
+ * the page (and as a cookie only the payment server reads), and offered as a
+ * link whose fragment no server ever sees.
  */
-
-/** How often a page that shows a charging point asks again. */
-const refreshEvery_ms = 15_000;
 
 const language: Language  = languageOf(globalThis.navigator?.languages ?? [ globalThis.navigator?.language ?? 'en' ]);
 const words: Vocabulary   = vocabularyOf(language);
 const root                = must<HTMLElement>(document, '#pay');
 
 let timer: number | undefined;
+let busy  = false;
 
 document.documentElement.lang  = language;
 document.title                 = words.title;
@@ -55,11 +58,21 @@ void start();
 
 async function start(): Promise<void> {
 
-    const route = routeOf(location.pathname, location.search);
+    const route = routeOf(location.pathname, location.search, location.hash);
 
     if (route.kind === 'nothing') {
         draw(nothingToAsk());
         return;
+    }
+
+    if (route.kind === 'fakePSP') {
+        await fakePSP(route.payment);
+        return;
+    }
+
+    if (route.kind === 'session' && route.key) {
+        keep(route.id, route.key);
+        history.replaceState(null, '', `/s/${encodeURIComponent(route.id)}`);
     }
 
     draw(asking());
@@ -68,8 +81,14 @@ async function start(): Promise<void> {
 
 }
 
+// ---------------------------------------------------------------------------
+// Asking
+// ---------------------------------------------------------------------------
+
+type Question = Exclude<Route, { kind: 'nothing' } | { kind: 'fakePSP' }>;
+
 /** One question to the CSMS, and the page drawn from its answer. */
-async function ask(route: Exclude<Route, { kind: 'nothing' }>): Promise<void> {
+async function ask(route: Question): Promise<void> {
 
     const answer = await question(route);
 
@@ -77,9 +96,20 @@ async function ask(route: Exclude<Route, { kind: 'nothing' }>): Promise<void> {
     if (address !== null && address !== location.pathname + location.search)
         history.replaceState(null, '', address);
 
+    show(answer, route);
+
+}
+
+function show(answer: Answer, route: Question): void {
+
     if (answer.ok) {
+
         draw(chargingView(answer));
-        later(() => ask({ kind: 'session', id: answer.session }));
+
+        const after = refreshAfter_ms(answer.state);
+        if (after !== null)
+            later(() => ask({ kind: 'session', id: answer.session }), after);
+
     }
     else {
         draw(refusal(answer));
@@ -91,39 +121,49 @@ async function ask(route: Exclude<Route, { kind: 'nothing' }>): Promise<void> {
 
 }
 
-async function question(route: Exclude<Route, { kind: 'nothing' }>): Promise<Answer> {
+async function question(route: Question): Promise<Answer> {
 
-    const init: RequestInit = {
-        cache:           'no-store',
-        credentials:     'omit',
-        referrerPolicy:  'no-referrer',
-        headers:         { 'Accept': 'application/json' }
-    };
+    return route.kind === 'check'
+               ? await call('POST', '/check', { payId: route.payId, evseId: route.evseId, totp: route.totp })
+               : await call('GET',  `/sessions/${encodeURIComponent(route.id)}`);
+
+}
+
+/** A question of the payment API, its answer as the page reads it. */
+async function call(method: 'GET' | 'POST', path: string, body?: object): Promise<Answer> {
+    return answerOf(await callJSON(method, path, body));
+}
+
+async function callJSON(method: 'GET' | 'POST', path: string, body?: object): Promise<unknown> {
 
     try {
 
-        const response = route.kind === 'check'
-                             ? await fetch(`${config.apiBase}/check`, {
-                                   ...init,
-                                   method:   'POST',
-                                   headers:  { ...init.headers, 'Content-Type': 'application/json' },
-                                   body:     JSON.stringify({ payId: route.payId, evseId: route.evseId, totp: route.totp })
-                               })
-                             : await fetch(`${config.apiBase}/sessions/${encodeURIComponent(route.id)}`, init);
+        const response = await fetch(`${config.apiBase}${path}`, {
+            method,
+            cache:           'no-store',
+            // The cookie of the payment server, which says who paid: sent to
+            // this server and no other.
+            credentials:     'same-origin',
+            referrerPolicy:  'no-referrer',
+            headers:         body === undefined
+                                 ? { 'Accept': 'application/json' }
+                                 : { 'Accept': 'application/json', 'Content-Type': 'application/json' },
+            ...(body === undefined ? {} : { body: JSON.stringify(body) })
+        });
 
         if (!response.ok && response.status !== 429)
-            return { ok: false, reason: 'unreachable' };
+            return null;
 
-        return answerOf(await response.json());
+        return await response.json();
 
     }
     catch {
-        return { ok: false, reason: 'unreachable' };
+        return null;
     }
 
 }
 
-function later(what: () => Promise<void>, after_ms: number = refreshEvery_ms): void {
+function later(what: () => Promise<void>, after_ms: number): void {
     if (timer !== undefined)
         clearTimeout(timer);
     timer = window.setTimeout(() => { timer = undefined; void what(); }, after_ms);
@@ -131,6 +171,74 @@ function later(what: () => Promise<void>, after_ms: number = refreshEvery_ms): v
 
 function draw(template: TemplateResult): void {
     render(root, template);
+}
+
+// ---------------------------------------------------------------------------
+// The key that may stop a charge
+// ---------------------------------------------------------------------------
+
+function keyOf(session: string): string | null {
+    try {
+        return globalThis.localStorage?.getItem(`wp:${session}`) ?? null;
+    }
+    catch {
+        return null;
+    }
+}
+
+function keep(session: string, key: string): void {
+    try {
+        globalThis.localStorage?.setItem(`wp:${session}`, key);
+    }
+    catch {
+        // A browser that keeps nothing still has the cookie, and the link.
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Doing
+// ---------------------------------------------------------------------------
+
+async function pay(view: ChargingView): Promise<void> {
+
+    if (busy) return;
+    busy = true;
+
+    try {
+
+        const answer = await callJSON('POST', `/sessions/${encodeURIComponent(view.session)}/pay`) as { ok?: boolean; key?: string; redirect?: string } | null;
+        const read   = answerOf(answer);
+
+        if (read.ok && answer?.key && answer.redirect) {
+            keep(view.session, answer.key);
+            // The provider's page; it sends the phone back to the session.
+            location.assign(answer.redirect);
+            return;
+        }
+
+        show(read, { kind: 'session', id: view.session });
+
+    }
+    finally {
+        busy = false;
+    }
+
+}
+
+async function stop(view: ChargingView): Promise<void> {
+
+    if (busy) return;
+    busy = true;
+
+    try {
+        const key = keyOf(view.session);
+        show(await call('POST', `/sessions/${encodeURIComponent(view.session)}/stop`, key ? { key } : {}),
+             { kind: 'session', id: view.session });
+    }
+    finally {
+        busy = false;
+    }
+
 }
 
 // ---------------------------------------------------------------------------
@@ -178,26 +286,32 @@ function refusal(answer: Refusal): TemplateResult {
 function chargingView(view: ChargingView): TemplateResult {
 
     const tariff    = view.tariff;
-    const location  = view.station.location;
+    const location_ = view.station.location;
     const altText   = altTextOf(tariff, language);
 
     return frame(html`
 
+        ${progress(view)}
+
         <section class="card station">
             <p class="label">${words.chargingPoint}</p>
             <h1 class="evse-id">${view.evse.evseId ?? view.evse.id}</h1>
-            <p class="status status-${view.evse.status.toLowerCase()}">${words.status[view.evse.status] ?? view.evse.status}</p>
-            ${location
+            ${view.state === 'checked'
+                  ? html`<p class="status status-${view.evse.status.toLowerCase()}">${words.status[view.evse.status] ?? view.evse.status}</p>`
+                  : nothing}
+            ${location_
                   ? html`<address>
-                             ${location.name ? html`<strong>${location.name}</strong><br />` : nothing}
-                             ${location.address}<br />
-                             ${location.postalCode ?? ''} ${location.city}
+                             ${location_.name ? html`<strong>${location_.name}</strong><br />` : nothing}
+                             ${location_.address}<br />
+                             ${location_.postalCode ?? ''} ${location_.city}
                          </address>`
                   : nothing}
             ${view.station.operator
                   ? html`<p class="muted">${words.operator}: ${view.station.operator}</p>`
                   : nothing}
         </section>
+
+        ${view.state === 'ended' && view.receipt ? receipt(view) : nothing}
 
         <section class="card tariff">
             <h2>${words.priceNow}</h2>
@@ -206,7 +320,7 @@ function chargingView(view: ChargingView): TemplateResult {
             </ul>
             ${tariff.minPrice ? html`<p class="muted">${words.minPrice(money(tariff.minPrice.inclVat ?? tariff.minPrice.exclVat, tariff.currency, language))}</p>` : nothing}
             ${tariff.maxPrice ? html`<p class="muted">${words.maxPrice(money(tariff.maxPrice.inclVat ?? tariff.maxPrice.exclVat, tariff.currency, language))}</p>` : nothing}
-            ${tariff.nextChange
+            ${view.state === 'checked' && tariff.nextChange
                   ? html`<p class="next-change">${words.nextChange(clockTime(tariff.nextChange, tariff.timeZone, language))}</p>`
                   : nothing}
             ${altText ? html`<p class="alt-text">${altText}</p>` : nothing}
@@ -216,10 +330,114 @@ function chargingView(view: ChargingView): TemplateResult {
                   : nothing}
         </section>
 
+        ${view.state === 'checked' ? payment(view) : nothing}`);
+
+}
+
+/** Where a paid charge stands, at the top of the page. */
+function progress(view: ChargingView): TemplateResult | typeof nothing {
+
+    const currency = view.payment.currency ?? view.tariff.currency;
+
+    switch (view.state) {
+
+        case 'paying':
+        case 'starting':
+        case 'stopping':
+            return html`
+                <section class="card progress" aria-busy="true">
+                    <p class="headline">${words[view.state]}</p>
+                </section>`;
+
+        case 'charging': {
+            const key = keyOf(view.session);
+            return html`
+                <section class="card progress charging">
+                    <p class="headline">${words.charging}</p>
+                    ${view.charging
+                          ? html`
+                              <dl class="figures">
+                                  <dt>${words.energy}</dt>
+                                  <dd>${view.charging.energyKWh.toLocaleString(language === 'de' ? 'de-DE' : 'en-GB', { maximumFractionDigits: 3 })} kWh</dd>
+                                  <dt>${words.costSoFar}</dt>
+                                  <dd>${money(view.charging.costSoFar, currency, language)}</dd>
+                              </dl>
+                              ${view.charging.started
+                                    ? html`<p class="muted">${words.since(clockTime(view.charging.started, view.tariff.timeZone, language))}</p>`
+                                    : nothing}`
+                          : nothing}
+                    ${key
+                          ? html`
+                              ${view.charging?.canStop
+                                    ? html`<button class="primary stop" type="button" ?disabled=${busy} @click=${() => void stop(view)}>${words.stop}</button>`
+                                    : nothing}
+                              <p class="muted keep-link">${words.keepThisLink}<br />
+                                  <a href=${returnLink(location.origin, view.session, key)} rel="noopener noreferrer">${words.stop}</a>
+                              </p>`
+                          : html`<p class="muted">${words.noStopHere}</p>`}
+                </section>`;
+        }
+
+        case 'failed':
+            return html`
+                <section class="card refusal" role="alert">
+                    <p class="headline">${view.failure ? words.failures[view.failure] : words.refusals.notNow.headline}</p>
+                    <p>${words.refusals.expired.text}</p>
+                </section>`;
+
+        case 'ended':
+            return html`
+                <section class="card progress ended">
+                    <p class="headline">${words.ended}</p>
+                </section>`;
+
+        default:
+            return nothing;
+
+    }
+
+}
+
+function payment(view: ChargingView): TemplateResult {
+
+    if (!view.payment.available || view.payment.hold === undefined)
+        return html`
+            <section class="card payment">
+                <p>${words.paymentSoon}</p>
+                <p class="muted">${words.validUntil(clockTime(view.validUntil, view.tariff.timeZone, language))}</p>
+            </section>`;
+
+    const hold = money(view.payment.hold, view.payment.currency ?? view.tariff.currency, language);
+
+    return html`
         <section class="card payment">
-            <p>${words.paymentSoon}</p>
-            <p class="muted">${words.validUntil(clockTime(view.validUntil, tariff.timeZone, language))}</p>
-        </section>`);
+            <button class="primary" type="button" ?disabled=${busy} @click=${() => void pay(view)}>${words.payAndCharge(hold)}</button>
+            <p class="muted">${words.holdNote(hold, Math.round((view.payment.timeoutSeconds ?? 300) / 60))}</p>
+            <p class="muted">${words.validUntil(clockTime(view.validUntil, view.tariff.timeZone, language))}</p>
+        </section>`;
+
+}
+
+function receipt(view: ChargingView): TemplateResult {
+
+    const r         = view.receipt!;
+    const currency  = r.currency ?? view.tariff.currency;
+    const released  = r.held !== null && r.captured !== null ? r.held - r.captured : null;
+
+    return html`
+        <section class="card receipt">
+            <h2>${words.receipt}</h2>
+            <dl class="figures">
+                <dt>${words.energy}</dt>
+                <dd>${r.energyKWh.toLocaleString(language === 'de' ? 'de-DE' : 'en-GB', { maximumFractionDigits: 3 })} kWh</dd>
+                ${r.durationMinutes !== null ? html`<dt>${words.durationLabel}</dt><dd>${words.duration(r.durationMinutes)}</dd>` : nothing}
+                ${r.cost     !== null ? html`<dt>${words.cost}</dt><dd>${money(r.cost, currency, language)}</dd>` : nothing}
+                ${r.held     !== null ? html`<dt>${words.held}</dt><dd>${money(r.held, currency, language)}</dd>` : nothing}
+                ${r.captured !== null ? html`<dt>${words.charged}</dt><dd>${money(r.captured, currency, language)}</dd>` : nothing}
+                ${released   !== null ? html`<dt>${words.released}</dt><dd>${money(released, currency, language)}</dd>` : nothing}
+            </dl>
+            ${r.started ? html`<p class="muted">${clockTime(r.started, view.tariff.timeZone, language)} – ${r.ended ? clockTime(r.ended, view.tariff.timeZone, language) : ''}</p>` : nothing}
+        </section>`;
 
 }
 
@@ -252,4 +470,45 @@ function allPrices(view: ChargingView): TemplateResult {
                     </li>`)}
             </ol>
         </details>`;
+}
+
+// ---------------------------------------------------------------------------
+// The payment provider of the test bench
+// ---------------------------------------------------------------------------
+
+/**
+ * The page of the fake payment provider: what a real provider's page would
+ * be, with the outcome chosen by hand. Its server offers it only where the
+ * CSMS is configured with that provider.
+ */
+async function fakePSP(payment: string): Promise<void> {
+
+    const json = await callJSON('GET', `/psp/fake/${encodeURIComponent(payment)}`) as
+                     { ok?: boolean; session?: string; amount?: number; currency?: string; state?: string } | null;
+
+    if (!json?.ok || !json.session || json.amount === undefined || !json.currency) {
+        draw(refusal({ ok: false, reason: 'gone' }));
+        return;
+    }
+
+    const session  = json.session;
+    const back     = (): void => location.assign(`/s/${encodeURIComponent(session)}`);
+
+    const decide   = async (decision: 'accept' | 'decline'): Promise<void> => {
+        await callJSON('POST', `/psp/fake/${encodeURIComponent(payment)}`, { decision });
+        back();
+    };
+
+    draw(frame(html`
+        <section class="card fake-psp">
+            <p class="label">${words.fakePSP}</p>
+            <h1>${money(json.amount, json.currency, language)}</h1>
+            <p>${words.fakeAmount(money(json.amount, json.currency, language))}</p>
+            <div class="buttons">
+                <button class="primary"   type="button" @click=${() => void decide('accept')}>${words.fakeAccept}</button>
+                <button class="secondary" type="button" @click=${() => void decide('decline')}>${words.fakeDecline}</button>
+                <button class="secondary" type="button" @click=${back}>${words.fakeNoAnswer}</button>
+            </div>
+        </section>`));
+
 }

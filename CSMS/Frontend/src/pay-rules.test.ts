@@ -17,6 +17,8 @@ import { addressAfter,
          languageOf,
          money,
          priceLine,
+         refreshAfter_ms,
+         returnLink,
          routeOf,
          vocabularyOf,
          type Price,
@@ -48,6 +50,15 @@ describe('routeOf', () => {
 
     it('reads a session', () => {
         assert.deepEqual(routeOf('/s/xyz', ''), { kind: 'session', id: 'xyz' });
+    });
+
+    it('reads the key of the link it offered, from the fragment alone', () => {
+        assert.deepEqual(routeOf('/s/xyz', '', '#key=abc-_1'), { kind: 'session', id: 'xyz', key: 'abc-_1' });
+        assert.deepEqual(routeOf('/s/xyz', '?key=abc', ''),    { kind: 'session', id: 'xyz' });
+    });
+
+    it('reads the page of the test payment provider', () => {
+        assert.deepEqual(routeOf('/fakepsp/p1', ''), { kind: 'fakePSP', payment: 'p1' });
     });
 
     it('has nothing to ask without a code', () => {
@@ -91,6 +102,38 @@ describe('answerOf', () => {
         assert.deepEqual(answerOf({ ok: true }),   { ok: false, reason: 'unreachable' });
         assert.deepEqual(answerOf(null),           { ok: false, reason: 'unreachable' });
         assert.deepEqual(answerOf('<html>'),       { ok: false, reason: 'unreachable' });
+    });
+
+});
+
+describe('the charge', () => {
+
+    it('offers a link that brings the stop button back', () => {
+        const link = returnLink('https://pay.example.org', 'a b', 'k/1');
+        assert.equal(link, 'https://pay.example.org/s/a%20b#key=k%2F1');
+        assert.deepEqual(routeOf(new URL(link).pathname, '', new URL(link).hash), { kind: 'session', id: 'a b', key: 'k/1' });
+    });
+
+    it('asks quickly while things happen, and not at all once they are over', () => {
+        assert.equal(refreshAfter_ms('paying'),   2_000);
+        assert.equal(refreshAfter_ms('charging'), 5_000);
+        assert.equal(refreshAfter_ms('ended'),    null);
+        assert.equal(refreshAfter_ms('failed'),   null);
+    });
+
+    it('knows the refusals of paying and stopping', () => {
+        for (const reason of [ 'busy', 'used', 'noPayment', 'notYours', 'notNow' ])
+            assert.deepEqual(answerOf({ ok: false, reason }), { ok: false, reason });
+    });
+
+    it('has words for every refusal and failure, in both languages', () => {
+        for (const language of [ 'de', 'en' ] as const) {
+            const words = vocabularyOf(language);
+            for (const said of Object.values(words.refusals))
+                assert.ok(said.headline.length > 0 && said.text.length > 0);
+            for (const failure of [ 'declined', 'timeout', 'refused', 'offline' ] as const)
+                assert.ok(words.failures[failure].length > 0);
+        }
     });
 
 });

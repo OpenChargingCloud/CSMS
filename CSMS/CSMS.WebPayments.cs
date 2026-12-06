@@ -83,6 +83,21 @@ namespace cloud.charging.open.CSMS
         /// <summary>The page was opened too long ago: scan again.</summary>
         public const String  Gone        = "gone";
 
+        /// <summary>Somebody else is paying for a charge there right now.</summary>
+        public const String  Busy        = "busy";
+
+        /// <summary>This code was already paid with: scan again.</summary>
+        public const String  Used        = "used";
+
+        /// <summary>Paying is not possible here: no payment provider, or a station that cannot be started this way.</summary>
+        public const String  NoPayment   = "noPayment";
+
+        /// <summary>Only whoever paid may stop the charge.</summary>
+        public const String  NotYours    = "notYours";
+
+        /// <summary>Not in the state it is in: nothing to stop, or already paid.</summary>
+        public const String  NotNow      = "notNow";
+
     }
 
 
@@ -172,6 +187,13 @@ namespace cloud.charging.open.CSMS
         public const           Int32     WebPaymentChecksPerStation   = 300;
 
         /// <summary>
+        /// How often one place may look at sessions it has in a minute: the
+        /// page asks every two seconds while somebody pays, and a session id
+        /// is nothing to guess - so more than codes, and still a limit.
+        /// </summary>
+        public const           Int32     WebPaymentViewsPerAddress    = 120;
+
+        /// <summary>
         /// How each EVSE of each station stands, as it last said - for the
         /// payment page, whichever version of OCPI keeps the station or none.
         /// </summary>
@@ -186,8 +208,25 @@ namespace cloud.charging.open.CSMS
         private          HTTPServer?                                                      webPaymentServer;
         private          Boolean                                                          webPaymentStarted;
 
+        /// <summary>
+        /// What every change of a payment session is made under, and its
+        /// writing to disk.
+        /// </summary>
+        private readonly Object                                                           payLock          = new ();
+
+        /// <summary>
+        /// The codes that were paid with, until they could not be used any
+        /// more anyway.
+        /// </summary>
+        private readonly ConcurrentDictionary<String, DateTimeOffset>                     usedCodes        = new (StringComparer.Ordinal);
+
+        private          WebPaymentStore?                                                 payStore;
+        private          IWebPaymentProvider?                                             payProvider;
+        private          ITimer?                                                          paySweep;
+
         private readonly InMemoryTokenBucketRateLimiter                                   checksPerAddress = new (WebPaymentChecksPerAddress, TimeSpan.FromMinutes(1));
         private readonly InMemoryTokenBucketRateLimiter                                   checksPerStation = new (WebPaymentChecksPerStation, TimeSpan.FromMinutes(1));
+        private readonly InMemoryTokenBucketRateLimiter                                   viewsPerAddress  = new (WebPaymentViewsPerAddress,  TimeSpan.FromMinutes(1));
 
         #endregion
 
@@ -221,6 +260,12 @@ namespace cloud.charging.open.CSMS
         /// where a phone reaches it, which is <c>publicBaseURL</c>.
         /// </summary>
         public URL?                      WebPaymentURL     { get; private set; }
+
+        /// <summary>
+        /// Who takes the money, where anybody does.
+        /// </summary>
+        public IWebPaymentProvider?      WebPaymentProvider
+            => payProvider;
 
         #endregion
 
@@ -259,6 +304,22 @@ namespace cloud.charging.open.CSMS
 
             if (webPayments.StationsOrNone.Count == 0)
                 Log.Warning($"The web payment server names no stations ('{WebPaymentsConfiguration.SectionName}.stations' in '{ConfigFile.Path}'): every code it is shown is one it does not know.", "webpayment", "config");
+
+            payProvider  = webPayments.PaymentProvider == WebPaymentsConfiguration.FakeProvider
+                               ? new FakeWebPaymentProvider()
+                               : null;
+
+            if (payProvider is FakeWebPaymentProvider)
+                Log.Warning("The web payment page pretends to take money: its payment provider is 'fake', which asks whoever pays whether it went through. " +
+                            "For the test bench only - never for a station on the street.", "webpayment", "config");
+
+            payStore     = new WebPaymentStore(Path.Combine(Path.GetDirectoryName(ConfigFile.Path) ?? ".", WebPaymentsDirectoryName, WebPaymentSessionsFileName));
+            payStore.OnProblem += problem => Log.Warning(problem, "webpayment", "store");
+
+            foreach (var kept in payStore.Load())
+                paySessions[kept.Id] = kept;
+
+            BuildWebPaymentTransactions();
 
             var server = new HTTPServer(
                              IPAddress:       address,
@@ -309,6 +370,8 @@ namespace cloud.charging.open.CSMS
 
             webPaymentStarted = true;
 
+            paySweep ??= TimeProvider.CreateTimer(_ => SweepWebPayments(), null, WebPaymentSweepPeriod, WebPaymentSweepPeriod);
+
             Log.Notice($"The web payment page listens on {WebPaymentURL}.", "webpayment", "http");
 
         }
@@ -323,6 +386,12 @@ namespace cloud.charging.open.CSMS
                 return;
 
             webPaymentStarted = false;
+
+            if (paySweep is not null)
+            {
+                await paySweep.DisposeAsync();
+                paySweep = null;
+            }
 
             await webPaymentServer.Stop();
 
@@ -405,7 +474,7 @@ namespace cloud.charging.open.CSMS
             if (WhyNotSoldAt(station, evseId, now, out var view) is String reason)
                 return WebPaymentAnswer.Refused(reason);
 
-            var session = OpenWebPaymentSession(station, evseId, now);
+            var session = OpenWebPaymentSession(station, evseId, Code!.Trim(), now);
 
             Log.Info($"The payment page was opened for the EVSE {evseId} of {station}.", "webpayment");
 
@@ -428,7 +497,7 @@ namespace cloud.charging.open.CSMS
 
             var now = TimeProvider.GetUtcNow();
 
-            if (checksPerAddress.TryAcquire(Caller, now) is { Allowed: false } tooOften)
+            if (viewsPerAddress.TryAcquire(Caller, now) is { Allowed: false } tooOften)
                 return WebPaymentAnswer.Refused(WebPaymentReasons.TooMany, tooOften.RetryAfter);
 
             if (String.IsNullOrEmpty(Id)                         ||
@@ -438,8 +507,12 @@ namespace cloud.charging.open.CSMS
                 return WebPaymentAnswer.Refused(WebPaymentReasons.Gone);
             }
 
+            // Paid for: what it bought, whatever the EVSE says now.
+            if (session.IsKept)
+                return KeptView(session, now);
+
             // The station of a session the file no longer names is gone with it.
-            var station = webPayments.StationsOrNone.FirstOrDefault(candidate => candidate.PayId == session.Station.PayId);
+            var station = webPayments.StationsOrNone.FirstOrDefault(candidate => candidate.PayId == session.PayId);
 
             if (station is null)
                 return WebPaymentAnswer.Refused(WebPaymentReasons.Gone);
@@ -470,6 +543,11 @@ namespace cloud.charging.open.CSMS
 
             if (!IsConnected(Station.Station.ToString()))
                 return WebPaymentReasons.Offline;
+
+            // Somebody else's payment is under way there: the EVSE may still
+            // say it is free, and nobody gets to pay for it twice.
+            if (SessionHolding(Station.Station.ToString(), EVSEId) is not null)
+                return WebPaymentReasons.Busy;
 
             // An EVSE the station never spoke of is none of its own, as far as
             // anybody here can tell - and a URL with another number typed in.
@@ -521,10 +599,7 @@ namespace cloud.charging.open.CSMS
 
                        new JProperty("tariff",   AdHocTariff.ToJSON(tariff, timeZone, Now)),
 
-                       // Phase 2: paying, starting and stopping.
-                       new JProperty("payment",  new JObject(
-                                                     new JProperty("available", false)
-                                                 ))
+                       new JProperty("payment",  PaymentJSON(Station, tariff.Currency.ISOCode))
 
                    );
 
@@ -629,23 +704,30 @@ namespace cloud.charging.open.CSMS
         /// </summary>
         private WebPaymentSession OpenWebPaymentSession(WebPaymentStation  Station,
                                                         UInt16             EVSEId,
+                                                        String             Code,
                                                         DateTimeOffset     Now)
         {
 
-            foreach (var gone in paySessions.Where(pair => pair.Value.ValidUntil <= Now).Select(pair => pair.Key).ToArray())
+            foreach (var gone in paySessions.Where(pair => !pair.Value.IsKept && pair.Value.ValidUntil <= Now).Select(pair => pair.Key).ToArray())
                 paySessions.TryRemove(gone, out _);
 
-            if (paySessions.Count >= MaxWebPaymentSessions)
-                foreach (var oldest in paySessions.OrderBy(pair => pair.Value.Opened).Take(paySessions.Count - MaxWebPaymentSessions + 1).Select(pair => pair.Key).ToArray())
+            // Only the ones nothing was paid for make room.
+            var looked = paySessions.Where(pair => !pair.Value.IsKept).ToArray();
+
+            if (looked.Length >= MaxWebPaymentSessions)
+                foreach (var oldest in looked.OrderBy(pair => pair.Value.Opened).Take(looked.Length - MaxWebPaymentSessions + 1).Select(pair => pair.Key))
                     paySessions.TryRemove(oldest, out _);
 
             var session = new WebPaymentSession(
-                              Convert.ToBase64String(RandomNumberGenerator.GetBytes(16)).TrimEnd('=').Replace('+', '-').Replace('/', '_'),
-                              Station,
+                              WebPaymentSession.NewId(),
+                              Station.PayId,
+                              Station.Station.ToString(),
                               EVSEId,
                               Now,
                               Now + WebPaymentSessionLifetime
-                          );
+                          ) {
+                              Code = Code
+                          };
 
             paySessions[session.Id] = session;
 
@@ -668,7 +750,7 @@ namespace cloud.charging.open.CSMS
             var json = new JObject(
                            new JProperty("ok",          true),
                            new JProperty("session",     Session.Id),
-                           new JProperty("state",       "checked"),
+                           new JProperty("state",       WebPaymentSession.StateName(Session.State)),
                            new JProperty("validUntil",  Session.ValidUntil.ToString("o"))
                        );
 
@@ -682,20 +764,5 @@ namespace cloud.charging.open.CSMS
         #endregion
 
     }
-
-
-    /// <summary>
-    /// A payment page opened with a good code.
-    /// </summary>
-    /// <param name="Id">What the page's address carries instead of the code.</param>
-    /// <param name="Station">The station.</param>
-    /// <param name="EVSEId">Its EVSE.</param>
-    /// <param name="Opened">When.</param>
-    /// <param name="ValidUntil">Until when it stands.</param>
-    public sealed record WebPaymentSession(String             Id,
-                                           WebPaymentStation  Station,
-                                           UInt16             EVSEId,
-                                           DateTimeOffset     Opened,
-                                           DateTimeOffset     ValidUntil);
 
 }

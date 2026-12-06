@@ -13,6 +13,7 @@
 export type Reason =
     | 'expired' | 'invalid' | 'occupied' | 'outOfOrder' | 'offline'
     | 'reserved' | 'noPrice' | 'tooMany' | 'gone'
+    | 'busy' | 'used' | 'noPayment' | 'notYours' | 'notNow'
     // Not the CSMS's: the page could not reach it, or did not understand it.
     | 'unreachable';
 
@@ -63,12 +64,36 @@ export interface Tariff {
     lastUpdated:  string;
 }
 
+/** Where a payment session stands - see WebPaymentSession.cs. */
+export type State = 'checked' | 'paying' | 'starting' | 'charging' | 'stopping' | 'ended' | 'failed';
+
+/** Why a payment never started a charge. */
+export type Failure = 'declined' | 'timeout' | 'refused' | 'offline';
+
+export interface Receipt {
+    session:          string;
+    started:          string | null;
+    ended:            string | null;
+    durationMinutes:  number | null;
+    energyKWh:        number;
+    currency:         string | null;
+    cost:             number | null;
+    held:             number | null;
+    captured:         number | null;
+    stoppedReason:    string | null;
+    tariffId:         string | null;
+    tariffHash:       string | null;
+}
+
 /** The EVSE a good code was scanned at, and what a charge there costs. */
 export interface ChargingView {
     ok:          true;
     session:     string;
-    state:       string;
+    state:       State;
     validUntil:  string;
+    failure?:    Failure;
+    charging?:   { started: string | null; energyKWh: number; costSoFar: number; canStop: boolean };
+    receipt?:    Receipt;
     station: {
         payId:     string;
         operator:  string | null;
@@ -80,7 +105,7 @@ export interface ChargingView {
         status:  string;
     };
     tariff:   Tariff;
-    payment:  { available: boolean };
+    payment:  { available: boolean; provider?: string; hold?: number; currency?: string; timeoutSeconds?: number };
 }
 
 export interface Refusal {
@@ -93,7 +118,8 @@ export type Answer = ChargingView | Refusal;
 
 const reasons: ReadonlySet<string> = new Set<Reason>([
     'expired', 'invalid', 'occupied', 'outOfOrder', 'offline',
-    'reserved', 'noPrice', 'tooMany', 'gone', 'unreachable'
+    'reserved', 'noPrice', 'tooMany', 'gone', 'unreachable',
+    'busy', 'used', 'noPayment', 'notYours', 'notNow'
 ]);
 
 /**
@@ -131,7 +157,8 @@ export function answerOf(json: unknown): Answer {
 
 export type Route =
     | { kind: 'check';    payId: string; evseId: string; totp: string }
-    | { kind: 'session';  id: string }
+    | { kind: 'session';  id: string; key?: string }
+    | { kind: 'fakePSP';  payment: string }
     | { kind: 'nothing' };
 
 /**
@@ -140,7 +167,7 @@ export type Route =
  * /s/{id}. A scanned address without a code is nothing: there is nothing to
  * ask the CSMS about.
  */
-export function routeOf(pathname: string, search: string): Route {
+export function routeOf(pathname: string, search: string, hash: string = ''): Route {
 
     const segments = pathname.split('/').filter(segment => segment.length > 0).map(safeDecode);
 
@@ -153,8 +180,15 @@ export function routeOf(pathname: string, search: string): Route {
 
     }
 
-    if (segments.length === 2 && segments[0] === 's' && segments[1]!.length > 0)
-        return { kind: 'session', id: segments[1]! };
+    if (segments.length === 2 && segments[0] === 's' && segments[1]!.length > 0) {
+        // The link the page offers to keep carries the key that may stop the
+        // charge in its fragment, which no server and no log ever sees.
+        const key = new URLSearchParams(hash.replace(/^#/, '')).get('key')?.trim();
+        return key ? { kind: 'session', id: segments[1]!, key } : { kind: 'session', id: segments[1]! };
+    }
+
+    if (segments.length === 2 && segments[0] === 'fakepsp' && segments[1]!.length > 0)
+        return { kind: 'fakePSP', payment: segments[1]! };
 
     return { kind: 'nothing' };
 
@@ -172,6 +206,7 @@ function safeDecode(segment: string): string {
 /** Where the page's address goes once the CSMS has answered: never back to the code. */
 export function addressAfter(route: Route, answer: Answer): string | null {
 
+    // The key goes too: it is kept by the page, not in the address bar.
     if (answer.ok)
         return `/s/${encodeURIComponent(answer.session)}`;
 
@@ -229,6 +264,32 @@ export interface Vocabulary {
     from:             (what: string) => string;
     until:            (what: string) => string;
     withReservation:  string;
+    payAndCharge:     (hold: string) => string;
+    holdNote:         (hold: string, minutes: number) => string;
+    paying:           string;
+    starting:         string;
+    charging:         string;
+    stopping:         string;
+    ended:            string;
+    failures:         Record<Failure, string>;
+    energy:           string;
+    costSoFar:        string;
+    since:            (time: string) => string;
+    stop:             string;
+    keepThisLink:     string;
+    noStopHere:       string;
+    receipt:          string;
+    duration:         (minutes: number) => string;
+    durationLabel:    string;
+    cost:             string;
+    held:             string;
+    charged:          string;
+    released:         string;
+    fakePSP:          string;
+    fakeAmount:       (amount: string) => string;
+    fakeAccept:       string;
+    fakeDecline:      string;
+    fakeNoAnswer:     string;
 }
 
 const de: Vocabulary = {
@@ -244,7 +305,12 @@ const de: Vocabulary = {
         noPrice:      { headline: 'Kein Preis hinterlegt',            text: 'Für diesen Ladepunkt ist gerade kein Preis bekannt - ohne Preis wird nichts verkauft.' },
         tooMany:      { headline: 'Zu viele Versuche',                text: 'Bitte warte einen Moment.' },
         gone:         { headline: 'Die Sitzung ist abgelaufen',       text: 'Bitte scanne den QR-Code am Ladepunkt noch einmal.' },
-        unreachable:  { headline: 'Keine Verbindung',                 text: 'Der Server antwortet gerade nicht. Bitte versuche es gleich noch einmal.' }
+        unreachable:  { headline: 'Keine Verbindung',                 text: 'Der Server antwortet gerade nicht. Bitte versuche es gleich noch einmal.' },
+        busy:         { headline: 'Gerade wird hier bezahlt',         text: 'Jemand anderes bezahlt gerade für diesen Ladepunkt.' },
+        used:         { headline: 'Mit diesem Code wurde schon bezahlt', text: 'Bitte scanne den QR-Code am Ladepunkt noch einmal.' },
+        noPayment:    { headline: 'Bezahlen ist hier nicht möglich',  text: 'An diesem Ladepunkt kann über diese Seite nicht bezahlt werden.' },
+        notYours:     { headline: 'Das darf nur, wer bezahlt hat',    text: 'Beenden kann die Ladung nur das Gerät, mit dem bezahlt wurde, oder wer den Link dazu hat.' },
+        notNow:       { headline: 'Das geht gerade nicht',            text: 'Bitte versuche es gleich noch einmal.' }
     },
     tryAgainIn:       seconds => `Neuer Versuch in ${seconds} s möglich.`,
     scanAgain:        'QR-Code erneut scannen',
@@ -277,7 +343,38 @@ const de: Vocabulary = {
     days:             { MONDAY: 'Mo', TUESDAY: 'Di', WEDNESDAY: 'Mi', THURSDAY: 'Do', FRIDAY: 'Fr', SATURDAY: 'Sa', SUNDAY: 'So' },
     from:             what => `ab ${what}`,
     until:            what => `bis ${what}`,
-    withReservation:  'bei Reservierung'
+    withReservation:  'bei Reservierung',
+    payAndCharge:     hold => `Bezahlen und laden (${hold} vormerken)`,
+    holdNote:         (hold, minutes) => `Vorgemerkt werden ${hold}; abgebucht wird nur, was die Ladung kostet. Die Ladestation hält den Ladepunkt ${minutes} Minuten für dich frei.`,
+    paying:           'Die Zahlung läuft …',
+    starting:         'Bezahlt. Die Ladestation startet …',
+    charging:         'Es wird geladen.',
+    stopping:         'Die Ladung wird beendet …',
+    ended:            'Die Ladung ist beendet.',
+    failures: {
+        declined:     'Die Zahlung wurde abgelehnt. Es wurde nichts abgebucht.',
+        timeout:      'Die Zahlung kam nicht rechtzeitig zustande. Es wurde nichts abgebucht.',
+        refused:      'Die Ladestation hat die Ladung nicht gestartet. Die Vormerkung wurde aufgehoben.',
+        offline:      'Die Ladestation war nicht erreichbar. Es wurde nichts abgebucht.'
+    },
+    energy:           'Energie',
+    costSoFar:        'Kosten bisher',
+    since:            time => `seit ${time}`,
+    stop:             'Laden beenden',
+    keepThisLink:     'Mit diesem Link kannst du die Ladung auch von einem anderen Gerät aus beenden - bitte aufheben:',
+    noStopHere:       'Beenden kann die Ladung nur, wer bezahlt hat. Hier lässt sie sich nur ansehen.',
+    receipt:          'Beleg',
+    duration:         minutes => `${minutes} min`,
+    durationLabel:    'Dauer',
+    cost:             'Kosten',
+    held:             'Vorgemerkt',
+    charged:          'Abgebucht',
+    released:         'Freigegeben',
+    fakePSP:          'Test-Zahlung',
+    fakeAmount:       amount => `Es sollen ${amount} vorgemerkt werden. Hier wird kein Geld bewegt: Wie soll die Zahlung ausgehen?`,
+    fakeAccept:       'Zahlung annehmen',
+    fakeDecline:      'Zahlung ablehnen',
+    fakeNoAnswer:     'Nicht antworten'
 };
 
 const en: Vocabulary = {
@@ -293,7 +390,12 @@ const en: Vocabulary = {
         noPrice:      { headline: 'No price known',                     text: 'There is no price for this charging point right now - and nothing is sold without one.' },
         tooMany:      { headline: 'Too many attempts',                  text: 'Please wait a moment.' },
         gone:         { headline: 'The session has expired',            text: 'Please scan the QR code at the charging point again.' },
-        unreachable:  { headline: 'No connection',                      text: 'The server does not answer right now. Please try again in a moment.' }
+        unreachable:  { headline: 'No connection',                      text: 'The server does not answer right now. Please try again in a moment.' },
+        busy:         { headline: 'Somebody is paying here',            text: 'Somebody else is paying for this charging point right now.' },
+        used:         { headline: 'This code was already paid with',    text: 'Please scan the QR code at the charging point again.' },
+        noPayment:    { headline: 'Paying is not possible here',        text: 'This charging point cannot be paid for on this page.' },
+        notYours:     { headline: 'Only whoever paid may do that',      text: 'Only the device that paid, or whoever has its link, can stop the charge.' },
+        notNow:       { headline: 'Not possible right now',             text: 'Please try again in a moment.' }
     },
     tryAgainIn:       seconds => `You can try again in ${seconds} s.`,
     scanAgain:        'Scan the QR code again',
@@ -326,8 +428,56 @@ const en: Vocabulary = {
     days:             { MONDAY: 'Mon', TUESDAY: 'Tue', WEDNESDAY: 'Wed', THURSDAY: 'Thu', FRIDAY: 'Fri', SATURDAY: 'Sat', SUNDAY: 'Sun' },
     from:             what => `from ${what}`,
     until:            what => `until ${what}`,
-    withReservation:  'with a reservation'
+    withReservation:  'with a reservation',
+    payAndCharge:     hold => `Pay and charge (hold ${hold})`,
+    holdNote:         (hold, minutes) => `${hold} is held; only what the charge costs is taken. The charging station keeps the charging point free for you for ${minutes} minutes.`,
+    paying:           'Payment in progress …',
+    starting:         'Paid. The charging station is starting …',
+    charging:         'Charging.',
+    stopping:         'The charge is being stopped …',
+    ended:            'The charge has ended.',
+    failures: {
+        declined:     'The payment was declined. Nothing was taken.',
+        timeout:      'The payment did not go through in time. Nothing was taken.',
+        refused:      'The charging station did not start the charge. The hold was released.',
+        offline:      'The charging station could not be reached. Nothing was taken.'
+    },
+    energy:           'Energy',
+    costSoFar:        'Cost so far',
+    since:            time => `since ${time}`,
+    stop:             'Stop charging',
+    keepThisLink:     'With this link you can stop the charge from another device as well - please keep it:',
+    noStopHere:       'Only whoever paid can stop the charge. Here it can only be watched.',
+    receipt:          'Receipt',
+    duration:         minutes => `${minutes} min`,
+    durationLabel:    'Duration',
+    cost:             'Cost',
+    held:             'Held',
+    charged:          'Charged',
+    released:         'Released',
+    fakePSP:          'Test payment',
+    fakeAmount:       amount => `${amount} is to be held. No money moves here: how should the payment go?`,
+    fakeAccept:       'Accept the payment',
+    fakeDecline:      'Decline the payment',
+    fakeNoAnswer:     'Do not answer'
 };
+
+/** The link that brings back the stop button, from another phone if need be. */
+export function returnLink(origin: string, session: string, key: string): string {
+    return `${origin}/s/${encodeURIComponent(session)}#key=${encodeURIComponent(key)}`;
+}
+
+/** Whether the page keeps asking, and how often: quickly while things happen. */
+export function refreshAfter_ms(state: State): number | null {
+    switch (state) {
+        case 'paying':
+        case 'starting':
+        case 'stopping':  return 2_000;
+        case 'charging':  return 5_000;
+        case 'checked':   return 15_000;
+        default:          return null;
+    }
+}
 
 export function vocabularyOf(language: Language): Vocabulary {
     return language === 'de' ? de : en;

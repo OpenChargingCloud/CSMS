@@ -18,6 +18,7 @@
 #region Usings
 
 using System.Net;
+using System.Net.WebSockets;
 using System.Text;
 
 using Newtonsoft.Json.Linq;
@@ -206,20 +207,20 @@ namespace cloud.charging.open.CSMS.Tests
 
 
     /// <summary>
-    /// The web payment server of a CSMS, with a charging station connected
-    /// to it: what a phone that scanned the station's QR code is told.
+    /// A CSMS with its web payment server, and a charging station connected
+    /// to it - and what the tests of the payment page do with them.
     /// </summary>
-    public class WebPaymentServerTests : AConnectedStationTests
+    public abstract class AWebPaymentTests : AConnectedStationTests
     {
 
         #region Data
 
-        private const String  PayId         = "DE*GEF*S1";
-        private const String  OfflinePayId  = "DE*GEF*S9";
-        private const String  Secret        = "a-shared-secret-of-the-station";
-        private const String  TariffId      = "ADHOC";
+        protected const String  PayId         = "DE*GEF*S1";
+        protected const String  OfflinePayId  = "DE*GEF*S9";
+        protected const String  Secret        = "a-shared-secret-of-the-station";
+        protected const String  TariffId      = "ADHOC";
 
-        private static readonly WebPaymentStation  station  = new (PayId, NetworkingNode_Id.Parse("cs001"), Secret, null, null, null);
+        protected static readonly WebPaymentStation  station  = new (PayId, NetworkingNode_Id.Parse("cs001"), Secret, null, null, null);
 
         #endregion
 
@@ -240,6 +241,7 @@ namespace cloud.charging.open.CSMS.Tests
                                                    new JProperty("enabled",   true),
                                                    new JProperty("address",   "127.0.0.1"),
                                                    new JProperty("port",      TestPorts.Free().ToUInt16()),
+                                                   new JProperty("paymentProvider", PaymentProvider),
                                                    new JProperty("stations",  new JArray(
                                                        new JObject(
                                                            new JProperty("payId",         PayId),
@@ -261,12 +263,18 @@ namespace cloud.charging.open.CSMS.Tests
             }
         }
 
+        /// <summary>
+        /// Who takes the money: nobody, unless a fixture says otherwise.
+        /// </summary>
+        protected virtual String? PaymentProvider
+            => null;
+
         #endregion
 
 
         #region (private) The station, its location and its price
 
-        private Task StatusNotification(Int32 EVSEId, String Status)
+        protected Task StatusNotification(Int32 EVSEId, String Status)
 
             => SendToTheCSMS(new JArray(2, Guid.NewGuid().ToString(), "StatusNotification", new JObject(
                                  new JProperty("timestamp",        DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")),
@@ -278,7 +286,7 @@ namespace cloud.charging.open.CSMS.Tests
         /// <summary>
         /// The station at its location, its EVSE 1 standing as said.
         /// </summary>
-        private async Task AtTheLocation(String Status = "Available")
+        protected async Task AtTheLocation(String Status = "Available")
         {
 
             Assert.That((await CSMS.AddLocationAsync(StationsAtLocations.ALocation("2.3.0", "LOC1", "cs001"))).Success, Is.True);
@@ -295,7 +303,7 @@ namespace cloud.charging.open.CSMS.Tests
         /// <summary>
         /// An ad hoc tariff of 49 cents a kWh, VAT included.
         /// </summary>
-        private async Task WithAPrice()
+        protected async Task WithAPrice()
         {
 
             var added = await StationsAtLocations.Of(CSMS).CommonAPI.AddTariff(
@@ -318,16 +326,16 @@ namespace cloud.charging.open.CSMS.Tests
 
         #region (private) The phone
 
-        private HttpClient Phone()
+        protected HttpClient Phone()
 
             => new () {
                    BaseAddress = new Uri($"http://127.0.0.1:{CSMS.WebPaymentPort!.Value.ToUInt16()}/")
                };
 
-        private static String Code(DateTimeOffset At)
+        protected static String Code(DateTimeOffset At)
             => WebPaymentCodesTests.CodeOf(station, At);
 
-        private async Task<(HttpResponseMessage Response, String Body)> Check(HttpClient  Phone,
+        protected async Task<(HttpResponseMessage Response, String Body)> Check(HttpClient  Phone,
                                                                                String      PayId,
                                                                                String      EVSEId,
                                                                                String      Code)
@@ -349,6 +357,22 @@ namespace cloud.charging.open.CSMS.Tests
         #endregion
 
 
+        /// <summary>
+        /// Now, as the CSMS reads the time.
+        /// </summary>
+        protected DateTimeOffset Now
+            => CSMS.TimeProvider.GetUtcNow();
+
+    }
+
+
+    /// <summary>
+    /// The web payment server of a CSMS, with a charging station connected
+    /// to it: what a phone that scanned the station's QR code is told.
+    /// </summary>
+    public class WebPaymentServerTests : AWebPaymentTests
+    {
+
         #region AGoodCodeShowsTheChargingPointAndItsPrice()
 
         [Test]
@@ -360,7 +384,7 @@ namespace cloud.charging.open.CSMS.Tests
 
             using var phone = Phone();
 
-            var (response, body) = await Check(phone, PayId, "1", Code(DateTimeOffset.UtcNow));
+            var (response, body) = await Check(phone, PayId, "1", Code(Now));
 
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body);
             Assert.That(response.Headers.CacheControl?.NoStore, Is.True);
@@ -402,10 +426,10 @@ namespace cloud.charging.open.CSMS.Tests
             var wrongCode     = new String('a', station.Length);
             var answers       = new[] {
                                     await Check(phone, PayId,        "1", wrongCode),
-                                    await Check(phone, "DE*GEF*XX",  "1", Code(DateTimeOffset.UtcNow)),
+                                    await Check(phone, "DE*GEF*XX",  "1", Code(Now)),
                                     await Check(phone, PayId,        "1", "short"),
-                                    await Check(phone, PayId,        "x", Code(DateTimeOffset.UtcNow)),
-                                    await Check(phone, PayId,        "2", Code(DateTimeOffset.UtcNow))
+                                    await Check(phone, PayId,        "x", Code(Now)),
+                                    await Check(phone, PayId,        "2", Code(Now))
                                 };
 
             foreach (var (response, body) in answers)
@@ -448,7 +472,7 @@ namespace cloud.charging.open.CSMS.Tests
 
             using var phone = Phone();
 
-            var (_, body) = await Check(phone, PayId, "1", Code(DateTimeOffset.UtcNow));
+            var (_, body) = await Check(phone, PayId, "1", Code(Now));
 
             Assert.That(body, Is.EqualTo("""{"ok":false,"reason":"occupied"}"""));
 
@@ -466,7 +490,7 @@ namespace cloud.charging.open.CSMS.Tests
 
             using var phone = Phone();
 
-            var (_, body) = await Check(phone, PayId, "1", Code(DateTimeOffset.UtcNow));
+            var (_, body) = await Check(phone, PayId, "1", Code(Now));
 
             Assert.That(body, Is.EqualTo("""{"ok":false,"reason":"noPrice"}"""));
 
@@ -529,6 +553,39 @@ namespace cloud.charging.open.CSMS.Tests
 
         #endregion
 
+        #region APageThatWatchesItsSessionIsNotTurnedAway()
+
+        /// <summary>
+        /// The page asks after its session every two seconds while somebody
+        /// pays: a minute of that is no guessing, and is answered - while the
+        /// questions with a code are counted as before.
+        /// </summary>
+        [Test]
+        public async Task APageThatWatchesItsSessionIsNotTurnedAway()
+        {
+
+            await AtTheLocation();
+            await WithAPrice();
+
+            using var phone = Phone();
+
+            var session = JObject.Parse((await Check(phone, PayId, "1", Code(Now))).Body).Value<String>("session")!;
+
+            for (var i = 0; i < 30; i++)
+            {
+                var response = await phone.GetAsync($"api/sessions/{session}");
+                Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), $"look {i + 1}");
+            }
+
+            for (var i = 1; i < CSMS.WebPaymentChecksPerAddress; i++)
+                await Check(phone, "DE*GEF*XX", "1", "nothing");
+
+            Assert.That((await Check(phone, "DE*GEF*XX", "1", "nothing")).Response.StatusCode, Is.EqualTo(HttpStatusCode.TooManyRequests));
+
+        }
+
+        #endregion
+
         #region ThePaymentPortHasNoAdministration()
 
         [Test]
@@ -583,6 +640,594 @@ namespace cloud.charging.open.CSMS.Tests
         }
 
         #endregion
+
+    }
+
+
+    /// <summary>
+    /// Paying on the page with the payment provider of the test bench, and the
+    /// charge that buys: start, progress, stop, receipt - and what does not go
+    /// through.
+    /// </summary>
+    public class WebPaymentChargingTests : AWebPaymentTests
+    {
+
+        #region Data
+
+        private const String TransactionId = "T-WP-1";
+
+        #endregion
+
+        #region (override) PaymentProvider
+
+        protected override String? PaymentProvider
+            => "fake";
+
+        #endregion
+
+
+        #region (private) The station answers
+
+        /// <summary>
+        /// The station takes every payment and every start and stop on;
+        /// <paramref name="Start"/> says how it answers a RequestStartTransaction.
+        /// </summary>
+        private void TheStationGoesAlong(String Start = "Accepted")
+        {
+
+            OnCall = (action, payload, n) => action switch {
+                         "NotifyWebPaymentStarted"  => [ new JArray(3, "{id}", new JObject()) ],
+                         "RequestStartTransaction"  => [ new JArray(3, "{id}", Start == "Accepted"
+                                                                                  ? new JObject(new JProperty("status", "Accepted"), new JProperty("transactionId", TransactionId))
+                                                                                  : new JObject(new JProperty("status", Start))) ],
+                         "RequestStopTransaction"   => [ new JArray(3, "{id}", new JObject(new JProperty("status", "Accepted"))) ],
+                         "DataTransfer"             => [ new JArray(3, "{id}", new JObject(new JProperty("status", "Accepted"))) ],
+                         _                          => []
+                     };
+
+        }
+
+        /// <summary>
+        /// The station says how its transaction goes, with the meter in Wh.
+        /// </summary>
+        private Task TransactionEvent(String   EventType,
+                                      Int32    SequenceNumber,
+                                      Decimal  MeterWh,
+                                      UInt64?  RemoteStartId   = null,
+                                      String   TriggerReason   = "RemoteStart")
+        {
+
+            var transactionInfo = new JObject(
+                                      new JProperty("transactionId",  TransactionId),
+                                      new JProperty("chargingState",  EventType == "Ended" ? "Idle" : "Charging")
+                                  );
+
+            if (RemoteStartId.HasValue)
+                transactionInfo.Add("remoteStartId", RemoteStartId.Value);
+
+            if (EventType == "Ended")
+                transactionInfo.Add("stoppedReason", "Remote");
+
+            return SendToTheCSMS(new JArray(2, Guid.NewGuid().ToString(), "TransactionEvent", new JObject(
+                                     new JProperty("eventType",        EventType),
+                                     new JProperty("timestamp",        DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")),
+                                     new JProperty("triggerReason",    TriggerReason),
+                                     new JProperty("seqNo",            SequenceNumber),
+                                     new JProperty("transactionInfo",  transactionInfo),
+                                     new JProperty("evse",             new JObject(new JProperty("id", 1), new JProperty("connectorId", 1))),
+                                     new JProperty("meterValue",       new JArray(new JObject(
+                                         new JProperty("timestamp",     DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")),
+                                         new JProperty("sampledValue",  new JArray(new JObject(
+                                             new JProperty("value",          MeterWh),
+                                             new JProperty("measurand",      "Energy.Active.Import.Register"),
+                                             new JProperty("unitOfMeasure",  new JObject(new JProperty("unit", "Wh")))
+                                         )))
+                                     )))
+                                 )));
+
+        }
+
+        /// <summary>
+        /// The CALLs of a kind the station got.
+        /// </summary>
+        private JObject[] CallsOf(String Action)
+
+            => Calls.Where (call => call[2]?.Value<String>() == Action).
+                     Select(call => (JObject) call[3]!).
+                     ToArray();
+
+        #endregion
+
+        #region (private) The phone
+
+        private static async Task<JObject> Post(HttpClient Phone, String Path, JObject? Body = null)
+        {
+
+            var response = await Phone.PostAsync(Path, new StringContent((Body ?? new JObject()).ToString(), Encoding.UTF8, "application/json"));
+
+            return Parse(await response.Content.ReadAsStringAsync());
+
+        }
+
+        private static async Task<JObject> Get(HttpClient Phone, String Path)
+
+            => Parse(await Phone.GetStringAsync(Path));
+
+        /// <summary>
+        /// Amounts as the CSMS wrote them, not as the nearest double.
+        /// </summary>
+        private static JObject Parse(String JSON)
+        {
+
+            using var reader = new Newtonsoft.Json.JsonTextReader(new StringReader(JSON)) {
+                                   FloatParseHandling  = Newtonsoft.Json.FloatParseHandling.Decimal,
+                                   DateParseHandling   = Newtonsoft.Json.DateParseHandling.None
+                               };
+
+            return JObject.Load(reader);
+
+        }
+
+        /// <summary>
+        /// A phone that scanned the code and opened the page: its session.
+        /// </summary>
+        private async Task<String> Opened(HttpClient Phone)
+        {
+
+            var (_, body) = await Check(Phone, PayId, "1", Code(Now));
+            var view      = JObject.Parse(body);
+
+            Assert.That(view.Value<Boolean>("ok"), Is.True, body);
+            Assert.That(view["payment"]?.Value<Boolean>("available"), Is.True, body);
+
+            return view.Value<String>("session")!;
+
+        }
+
+        /// <summary>
+        /// Wait until the session stands as said.
+        /// </summary>
+        private async Task<JObject> Until(HttpClient Phone, String Session, String State)
+        {
+
+            JObject? view = null;
+
+            await StationsAtLocations.Until(() => {
+                                                view = Get(Phone, $"api/sessions/{Session}").GetAwaiter().GetResult();
+                                                return view.Value<String>("state") == State;
+                                            },
+                                            $"the session never stood '{State}'");
+
+            return view!;
+
+        }
+
+        private FakeWebPaymentProvider Provider
+            => (FakeWebPaymentProvider) CSMS.WebPaymentProvider!;
+
+        #endregion
+
+
+        #region PaidStartedChargedStoppedAndSettled()
+
+        [Test]
+        public async Task PaidStartedChargedStoppedAndSettled()
+        {
+
+            await AtTheLocation();
+            await WithAPrice();
+            TheStationGoesAlong();
+
+            using var phone   = Phone();
+            var session       = await Opened(phone);
+
+            // Pay: the code is used up, the station told to keep the EVSE, and
+            // the phone sent to the provider.
+            var paid = await Post(phone, $"api/sessions/{session}/pay");
+
+            Assert.That(paid.Value<Boolean>("ok"),     Is.True, paid.ToString());
+            Assert.That(paid.Value<String>("state"),   Is.EqualTo("paying"));
+            Assert.That(paid.Value<String>("redirect"), Does.StartWith("/fakepsp/"));
+
+            var key       = paid.Value<String>("key")!;
+            var payment   = paid.Value<String>("redirect")!["/fakepsp/".Length..];
+
+            Assert.That(key, Has.Length.GreaterThanOrEqualTo(40));
+
+            var notified  = CallsOf("NotifyWebPaymentStarted");
+            Assert.That(notified,                              Has.Length.EqualTo(1));
+            Assert.That(notified[0].Value<Int32>("evseId"),    Is.EqualTo(1));
+
+            Assert.That(Provider.Get(payment)?.Amount,         Is.EqualTo(50m));
+
+            // The provider says yes: the station is asked to start, with a
+            // token of this session and the amount held as its limit.
+            var accepted = await Post(phone, $"api/psp/fake/{payment}", new JObject(new JProperty("decision", "accept")));
+            Assert.That(accepted.Value<Boolean>("ok"), Is.True, accepted.ToString());
+
+            var start = CallsOf("RequestStartTransaction").Single();
+
+            Assert.That(start.Value<Int32>("evseId"),                              Is.EqualTo(1));
+            Assert.That(start["idToken"]?.Value<String>("type"),                   Is.EqualTo("Central"));
+            Assert.That(start["transactionLimit"]?.Value<Decimal>("maxCost") ??
+                        start["transactionLimits"]?.Value<Decimal>("maxCost"),     Is.EqualTo(50m), start.ToString());
+
+            var remoteStartId = start.Value<UInt64>("remoteStartId");
+
+            // The token is good at that station, and only there.
+            Assert.That(CSMS.IsWebPaymentToken("cs001", start["idToken"]!.Value<String>("idToken")!), Is.True);
+            Assert.That(CSMS.IsWebPaymentToken("cs002", start["idToken"]!.Value<String>("idToken")!), Is.False);
+
+            // The station says it started, and how far it got.
+            await TransactionEvent("Started", 0, 1_000, remoteStartId);
+            await Until(phone, session, "charging");
+
+            await TransactionEvent("Updated", 1, 11_000, TriggerReason: "MeterValuePeriodic");
+            await StationsAtLocations.Until(() => Get(phone, $"api/sessions/{session}").GetAwaiter().GetResult()["charging"]?.Value<Decimal>("energyKWh") == 10m,
+                                            "the energy never got to 10 kWh");
+
+            var charging = await Get(phone, $"api/sessions/{session}");
+            Assert.That(charging["charging"]?.Value<Boolean>("canStop"),  Is.True);
+            Assert.That(charging["charging"]?.Value<Decimal>("costSoFar"),  Is.EqualTo(4.9m));
+
+            // Only whoever paid may stop it.
+            using (var stranger = Phone())
+                Assert.That((await Post(stranger, $"api/sessions/{session}/stop", new JObject(new JProperty("key", "not-the-key"))))
+                                .Value<String>("reason"), Is.EqualTo("notYours"));
+
+            Assert.That(CallsOf("RequestStopTransaction"), Is.Empty);
+
+            var stopping = await Post(phone, $"api/sessions/{session}/stop", new JObject(new JProperty("key", key)));
+            Assert.That(stopping.Value<String>("state"), Is.EqualTo("stopping"), stopping.ToString());
+            Assert.That(CallsOf("RequestStopTransaction").Single().Value<String>("transactionId"), Is.EqualTo(TransactionId));
+
+            // The station says it ended: what it cost is taken, the rest let go of.
+            await TransactionEvent("Ended", 2, 21_000, TriggerReason: "RemoteStop");
+            var ended = await Until(phone, session, "ended");
+
+            Assert.That(ended["receipt"]?.Value<Decimal>("energyKWh"),  Is.EqualTo(20m));
+            Assert.That(ended["receipt"]?.Value<Decimal>("cost"),       Is.EqualTo(9.8m));
+            Assert.That(ended["receipt"]?.Value<Decimal>("captured"),   Is.EqualTo(9.8m));
+            Assert.That(ended["receipt"]?.Value<String>("tariffId"),    Is.EqualTo(TariffId));
+
+            await StationsAtLocations.Until(() => Provider.Get(payment)?.State == "captured", "the money was never taken");
+            Assert.That(Provider.Get(payment)?.Captured, Is.EqualTo(9.8m));
+
+            var receipt = await Get(phone, $"api/sessions/{session}/receipt");
+            Assert.That(receipt["receipt"]?.Value<Decimal>("cost"), Is.EqualTo(9.8m));
+
+            // And the station's token is good for nothing now.
+            Assert.That(CSMS.IsWebPaymentToken("cs001", start["idToken"]!.Value<String>("idToken")!), Is.False);
+
+        }
+
+        #endregion
+
+        #region TheCookieMayStopItToo()
+
+        [Test]
+        public async Task TheCookieMayStopItToo()
+        {
+
+            await AtTheLocation();
+            await WithAPrice();
+            TheStationGoesAlong();
+
+            // A phone that keeps its cookies, as a browser does.
+            var cookies = new CookieContainer();
+            using var phone = new HttpClient(new HttpClientHandler { CookieContainer = cookies, UseCookies = true }) {
+                                  BaseAddress = new Uri($"http://127.0.0.1:{CSMS.WebPaymentPort!.Value.ToUInt16()}/")
+                              };
+
+            var session  = await Opened(phone);
+            var paid     = await Post(phone, $"api/sessions/{session}/pay");
+            var payment  = paid.Value<String>("redirect")!["/fakepsp/".Length..];
+
+            var cookie   = cookies.GetCookies(phone.BaseAddress!).Single(c => c.Name == $"wp_{session}");
+            Assert.That(cookie.HttpOnly,     Is.True);
+            Assert.That(cookie.Value,        Is.EqualTo(paid.Value<String>("key")));
+
+            await Post(phone, $"api/psp/fake/{payment}", new JObject(new JProperty("decision", "accept")));
+            await TransactionEvent("Started", 0, 0, CallsOf("RequestStartTransaction").Single().Value<UInt64>("remoteStartId"));
+            await Until(phone, session, "charging");
+
+            // No key in the body: the cookie says who paid.
+            var stopping = await Post(phone, $"api/sessions/{session}/stop");
+            Assert.That(stopping.Value<String>("state"), Is.EqualTo("stopping"), stopping.ToString());
+
+        }
+
+        #endregion
+
+        #region ADeclinedPaymentStartsNothing()
+
+        [Test]
+        public async Task ADeclinedPaymentStartsNothing()
+        {
+
+            await AtTheLocation();
+            await WithAPrice();
+            TheStationGoesAlong();
+
+            using var phone   = Phone();
+            var session       = await Opened(phone);
+            var paid          = await Post(phone, $"api/sessions/{session}/pay");
+            var payment       = paid.Value<String>("redirect")!["/fakepsp/".Length..];
+
+            await Post(phone, $"api/psp/fake/{payment}", new JObject(new JProperty("decision", "decline")));
+
+            var failed = await Until(phone, session, "failed");
+
+            Assert.That(failed.Value<String>("failure"),        Is.EqualTo("declined"));
+            Assert.That(CallsOf("RequestStartTransaction"),     Is.Empty);
+            Assert.That(Provider.Get(payment)?.State,           Is.EqualTo("declined").Or.EqualTo("cancelled"));
+
+            // The station was told to give the EVSE free.
+            await StationsAtLocations.Until(() => CallsOf("DataTransfer").Any(call => call.Value<String>("messageId") == "NotifyWebPaymentFailed"),
+                                            "the station was never told the payment failed");
+
+            // And somebody else may pay there now.
+            using var next = Phone();
+            Assert.That((await Check(next, PayId, "1", Code(Now))).Body, Does.Contain("\"ok\":true"));
+
+        }
+
+        #endregion
+
+        #region AStationThatWillNotStartCostsNothing()
+
+        [Test]
+        public async Task AStationThatWillNotStartCostsNothing()
+        {
+
+            await AtTheLocation();
+            await WithAPrice();
+            TheStationGoesAlong(Start: "Rejected");
+
+            using var phone   = Phone();
+            var session       = await Opened(phone);
+            var paid          = await Post(phone, $"api/sessions/{session}/pay");
+            var payment       = paid.Value<String>("redirect")!["/fakepsp/".Length..];
+
+            await Post(phone, $"api/psp/fake/{payment}", new JObject(new JProperty("decision", "accept")));
+
+            var failed = await Until(phone, session, "failed");
+
+            Assert.That(failed.Value<String>("failure"),  Is.EqualTo("refused"));
+            Assert.That(Provider.Get(payment)?.State,     Is.EqualTo("cancelled"));
+
+        }
+
+        #endregion
+
+        #region AnOfflineStationIsNotPaidFor()
+
+        [Test]
+        public async Task AnOfflineStationIsNotPaidFor()
+        {
+
+            await AtTheLocation();
+            await WithAPrice();
+            TheStationGoesAlong();
+
+            using var phone   = Phone();
+            var session       = await Opened(phone);
+
+            await DisconnectTheStation();
+            await StationsAtLocations.Until(() => !CSMS.IsConnected("cs001"), "the station never counted as gone");
+
+            var paid = await Post(phone, $"api/sessions/{session}/pay");
+
+            Assert.That(paid.Value<String>("reason"),   Is.EqualTo("offline"), paid.ToString());
+            Assert.That(Provider.Payments,              Is.Empty, "money was held for a station that cannot start");
+
+        }
+
+        #endregion
+
+        #region ACodePaysOnceAndAnEVSEOnce()
+
+        [Test]
+        public async Task ACodePaysOnceAndAnEVSEOnce()
+        {
+
+            await AtTheLocation();
+            await WithAPrice();
+            TheStationGoesAlong();
+
+            // Two phones, one photograph of the QR code.
+            using var first    = Phone();
+            using var second   = Phone();
+            var code           = Code(Now);
+
+            var firstSession   = JObject.Parse((await Check(first,  PayId, "1", code)).Body).Value<String>("session")!;
+            var secondSession  = JObject.Parse((await Check(second, PayId, "1", code)).Body).Value<String>("session")!;
+
+            var paid = await Post(first, $"api/sessions/{firstSession}/pay");
+            Assert.That(paid.Value<String>("state"), Is.EqualTo("paying"));
+
+            // While the first one pays, the EVSE is nobody else's.
+            Assert.That((await Post(second, $"api/sessions/{secondSession}/pay")).Value<String>("reason"), Is.EqualTo("busy"));
+
+            // Declined: the EVSE is free again, but the code is spent.
+            await Post(first, $"api/psp/fake/{paid.Value<String>("redirect")!["/fakepsp/".Length..]}", new JObject(new JProperty("decision", "decline")));
+            await Until(first, firstSession, "failed");
+
+            Assert.That((await Post(second, $"api/sessions/{secondSession}/pay")).Value<String>("reason"), Is.EqualTo("used"));
+
+        }
+
+        #endregion
+
+        #region AChargeOutlivesARestart()
+
+        [Test]
+        public async Task AChargeOutlivesARestart()
+        {
+
+            await AtTheLocation();
+            await WithAPrice();
+            TheStationGoesAlong();
+
+            String session, key;
+
+            using (var phone = Phone())
+            {
+
+                session      = await Opened(phone);
+                var paid     = await Post(phone, $"api/sessions/{session}/pay");
+                key          = paid.Value<String>("key")!;
+
+                await Post(phone, $"api/psp/fake/{paid.Value<String>("redirect")!["/fakepsp/".Length..]}", new JObject(new JProperty("decision", "accept")));
+                await TransactionEvent("Started", 0, 5_000, CallsOf("RequestStartTransaction").Single().Value<UInt64>("remoteStartId"));
+                await Until(phone, session, "charging");
+
+            }
+
+            var file = Path.Combine(Directory, CSMS.WebPaymentsDirectoryName, CSMS.WebPaymentSessionsFileName);
+            Assert.That(File.Exists(file), Is.True);
+            Assert.That(File.ReadAllText(file), Does.Not.Contain(key), "the key itself was written down");
+
+            await DisconnectTheStation();
+            await CSMS.Stop();
+
+            var again = await TestPorts.StartedOnFreshPorts(() => TestCSMSs.New(Directory, Configuration, Clock));
+
+            try
+            {
+
+                using var phone = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{again.WebPaymentPort!.Value.ToUInt16()}/") };
+
+                // The charge is still there, and so is the right to stop it.
+                var view = await Get(phone, $"api/sessions/{session}");
+                Assert.That(view.Value<String>("state"),                    Is.EqualTo("charging"), view.ToString());
+                Assert.That(view["charging"]?.Value<Boolean>("canStop"),    Is.True);
+
+                // The station is not back yet: stopping says so, and to whom it is not.
+                Assert.That((await Post(phone, $"api/sessions/{session}/stop", new JObject(new JProperty("key", "wrong"))))
+                                .Value<String>("reason"), Is.EqualTo("notYours"));
+                Assert.That((await Post(phone, $"api/sessions/{session}/stop", new JObject(new JProperty("key", key))))
+                                .Value<String>("reason"), Is.EqualTo("offline"));
+
+                // The station comes back, and says the transaction ended.
+                Assert.That(again.WebSocketLogins.TrySetPasswordAuthentication(User_Id.Parse("cs001"), "a-password-long-enough-for-ocpp-2", null, null, out var error), Is.True, error);
+
+                using var station = new ClientWebSocket();
+                station.Options.AddSubProtocol("ocpp2.1");
+                station.Options.SetRequestHeader("Authorization", "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes("cs001:a-password-long-enough-for-ocpp-2")));
+
+                await station.ConnectAsync(new Uri($"ws://127.0.0.1:{again.OCPPServerSettings.TCPPort}"), CancellationToken.None);
+                await StationsAtLocations.Until(() => again.IsConnected("cs001"), "the station never came back");
+
+                var ended = new JArray(2, Guid.NewGuid().ToString(), "TransactionEvent", new JObject(
+                                new JProperty("eventType",        "Ended"),
+                                new JProperty("timestamp",        DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")),
+                                new JProperty("triggerReason",    "StopAuthorized"),
+                                new JProperty("seqNo",            1),
+                                new JProperty("transactionInfo",  new JObject(
+                                                                      new JProperty("transactionId",  TransactionId),
+                                                                      new JProperty("stoppedReason",  "Local")
+                                                                  )),
+                                new JProperty("meterValue",       new JArray(new JObject(
+                                    new JProperty("timestamp",     DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")),
+                                    new JProperty("sampledValue",  new JArray(new JObject(
+                                        new JProperty("value",          15_000),
+                                        new JProperty("measurand",      "Energy.Active.Import.Register")
+                                    )))
+                                )))
+                            ));
+
+                await station.SendAsync(Encoding.UTF8.GetBytes(ended.ToString(Newtonsoft.Json.Formatting.None)), WebSocketMessageType.Text, true, CancellationToken.None);
+
+                await StationsAtLocations.Until(() => Get(phone, $"api/sessions/{session}").GetAwaiter().GetResult().Value<String>("state") == "ended",
+                                                "the charge never ended after the restart");
+
+                var receipt = (await Get(phone, $"api/sessions/{session}/receipt"))["receipt"]!;
+                Assert.That(receipt.Value<Decimal>("energyKWh"),  Is.EqualTo(10m));
+                Assert.That(receipt.Value<Decimal>("cost"),       Is.EqualTo(4.9m));
+
+                try { station.Abort(); } catch { }
+
+            }
+            finally
+            {
+                await again.DisposeAsync();
+            }
+
+        }
+
+        #endregion
+
+        #region ThePaymentPagesOfTheFakeAreOnlyThereWithIt()
+
+        [Test]
+        public async Task ThePaymentPagesOfTheFakeAreThere()
+        {
+
+            using var phone = Phone();
+
+            // A payment nobody made.
+            Assert.That((await Get(phone, "api/psp/fake/nothing")).Value<String>("reason"), Is.EqualTo("gone"));
+
+            // And the page for it is the payment page.
+            Assert.That(await phone.GetStringAsync("fakepsp/nothing"), Does.Contain("id=\"pay\""));
+
+        }
+
+        #endregion
+
+    }
+
+
+    /// <summary>
+    /// A payment provider that never answers: the CSMS gives up when the time
+    /// is up, lets go of the hold and gives the EVSE free.
+    /// </summary>
+    public class WebPaymentTimeoutTests : AWebPaymentTests
+    {
+
+        private readonly TestClock clock = new (DateTimeOffset.UtcNow);
+
+        protected override TimeProvider? Clock
+            => clock;
+
+        protected override String? PaymentProvider
+            => "fake";
+
+        [Test]
+        public async Task APaymentNobodyAnswersRunsOut()
+        {
+
+            await AtTheLocation();
+            await WithAPrice();
+
+            OnCall = (action, payload, n) => action switch {
+                         "NotifyWebPaymentStarted"  => [ new JArray(3, "{id}", new JObject()) ],
+                         "DataTransfer"             => [ new JArray(3, "{id}", new JObject(new JProperty("status", "Accepted"))) ],
+                         _                          => []
+                     };
+
+            using var phone = Phone();
+
+            var session  = JObject.Parse((await Check(phone, PayId, "1", Code(Now))).Body).Value<String>("session")!;
+            var paid     = JObject.Parse(await (await phone.PostAsync($"api/sessions/{session}/pay", new StringContent("{}", Encoding.UTF8, "application/json"))).Content.ReadAsStringAsync());
+
+            Assert.That(paid.Value<String>("state"), Is.EqualTo("paying"), paid.ToString());
+
+            // Nobody answers, for longer than the provider is given.
+            clock.Advance(CSMS.WebPayments.Timeout + TimeSpan.FromSeconds(1));
+
+            await StationsAtLocations.Until(() => JObject.Parse(phone.GetStringAsync($"api/sessions/{session}").GetAwaiter().GetResult()).Value<String>("failure") == "timeout",
+                                            "the payment never ran out");
+
+            var payment = paid.Value<String>("redirect")!["/fakepsp/".Length..];
+            Assert.That(((FakeWebPaymentProvider) CSMS.WebPaymentProvider!).Get(payment)?.State, Is.EqualTo("cancelled"));
+
+            await StationsAtLocations.Until(() => Calls.Any(call => call[2]?.Value<String>() == "DataTransfer" &&
+                                                                    call[3]?.Value<String>("messageId") == "NotifyWebPaymentFailed"),
+                                            "the station was never told the payment failed");
+
+        }
 
     }
 

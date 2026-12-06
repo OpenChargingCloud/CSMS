@@ -29,6 +29,8 @@ using org.GraphDefined.Vanaheimr.Hermod.HTTP;
 
 using cloud.charging.open.protocols.WWCP.Node.Logging;
 
+using cloud.charging.open.CSMS.WebPayments;
+
 #endregion
 
 namespace cloud.charging.open.CSMS
@@ -129,8 +131,19 @@ namespace cloud.charging.open.CSMS
             this.CSMS  = CSMS;
             this.Log   = Log;
 
-            AddHandler(HTTPPath.Root + "check",          PostCheck,    HTTPMethod.POST);
-            AddHandler(HTTPPath.Root + "sessions/{id}",  GetSession,   HTTPMethod.GET);
+            AddHandler(HTTPPath.Root + "check",                  PostCheck,    HTTPMethod.POST);
+            AddHandler(HTTPPath.Root + "sessions/{id}",          GetSession,   HTTPMethod.GET);
+            AddHandler(HTTPPath.Root + "sessions/{id}/pay",      PostPay,      HTTPMethod.POST);
+            AddHandler(HTTPPath.Root + "sessions/{id}/stop",     PostStop,     HTTPMethod.POST);
+            AddHandler(HTTPPath.Root + "sessions/{id}/receipt",  GetReceipt,   HTTPMethod.GET);
+
+            // The page of the payment provider of the test bench, and what it
+            // is told - only where the file names that provider.
+            if (CSMS.WebPaymentProvider is FakeWebPaymentProvider)
+            {
+                AddHandler(HTTPPath.Root + "psp/fake/{payment}",  GetFakePayment,   HTTPMethod.GET);
+                AddHandler(HTTPPath.Root + "psp/fake/{payment}",  PostFakePayment,  HTTPMethod.POST);
+            }
 
             if (CSMS.Frontend.TryGet(IndexFile, out _))
                 HTTPServer.AddHTTPAPI(
@@ -212,13 +225,180 @@ namespace cloud.charging.open.CSMS
         private Task<HTTPResponse> GetSession(HTTPRequest Request)
         {
 
-            var id = Request.ParsedURLParameters.Length > 0
-                         ? Uri.UnescapeDataString(Request.ParsedURLParameters[0])
-                         : null;
+            return Task.FromResult(
+                       Answer(Request, CSMS.WebPaymentSessionOf(Parameter(Request, 0), CallerOf(Request)))
+                   );
+
+        }
+
+        #endregion
+
+
+        #region (private) PostPay(Request)
+
+        /// <summary>
+        /// POST /api/sessions/{id}/pay: pay for a charge at the EVSE the
+        /// session was opened at. The answer carries where to pay, and the key
+        /// that may stop the charge - also as a cookie of this server.
+        /// </summary>
+        private async Task<HTTPResponse> PostPay(HTTPRequest Request)
+        {
+
+            var id             = Parameter(Request, 0);
+            var (answer, key)  = await CSMS.PayForWebPayment(id, CallerOf(Request));
+
+            if (!answer.Ok || key is null || id is null)
+                return Answer(Request, answer);
+
+            answer.JSON["key"] = key;
+
+            // Only this server's pages may send it, and no script may read it:
+            // the page keeps its own copy, for the link it offers.
+            var secure = CSMS.WebPayments.PublicBaseURL?.ToString().StartsWith("https://", StringComparison.OrdinalIgnoreCase) == true;
+
+            return new HTTPResponse.Builder(Request) {
+                       HTTPStatusCode  = HTTPStatusCode.OK,
+                       ContentType     = HTTPContentType.Application.JSON_UTF8,
+                       Content         = Encoding.UTF8.GetBytes(answer.JSON.ToString(Newtonsoft.Json.Formatting.None)),
+                       CacheControl    = "no-store",
+                       Connection      = ConnectionType.KeepAlive
+                   }.Set("Set-Cookie",              $"{CookieOf(id)}={key}; Path=/; Max-Age={(Int32) CSMS.KeepRunningWebPaymentsFor.TotalSeconds}; HttpOnly; SameSite=Strict" + (secure ? "; Secure" : "")).
+                     Set("X-Content-Type-Options",  "nosniff").
+                     Set("Referrer-Policy",         "no-referrer").
+                     AsImmutable;
+
+        }
+
+        #endregion
+
+        #region (private) PostStop(Request)
+
+        /// <summary>
+        /// POST /api/sessions/{id}/stop with {"key": "..."} - or the cookie
+        /// paying set: stop the charge.
+        /// </summary>
+        private async Task<HTTPResponse> PostStop(HTTPRequest Request)
+        {
+
+            var id   = Parameter(Request, 0);
+            var key  = null as String;
+
+            if (Request.HTTPBody is { Length: > 0 } &&
+                TryParseJSONObject(Request, out var json, out _))
+            {
+                key = Text(json["key"]);
+            }
+
+            if (String.IsNullOrEmpty(key) && id is not null)
+                key = CookieValue(Request, CookieOf(id));
+
+            return Answer(Request, await CSMS.StopWebPayment(id, key, CallerOf(Request)));
+
+        }
+
+        #endregion
+
+        #region (private) GetReceipt(Request)
+
+        /// <summary>
+        /// GET /api/sessions/{id}/receipt: what a charge that ended cost.
+        /// </summary>
+        private Task<HTTPResponse> GetReceipt(HTTPRequest Request)
+
+            => Task.FromResult(Answer(Request, CSMS.WebPaymentReceipt(Parameter(Request, 0), CallerOf(Request))));
+
+        #endregion
+
+        #region (private) GetFakePayment(Request) / PostFakePayment(Request)
+
+        /// <summary>
+        /// GET /api/psp/fake/{payment}: what the page of the fake provider
+        /// asks to be paid.
+        /// </summary>
+        private Task<HTTPResponse> GetFakePayment(HTTPRequest Request)
+        {
+
+            var payment = (CSMS.WebPaymentProvider as FakeWebPaymentProvider)?.Get(Parameter(Request, 0));
 
             return Task.FromResult(
-                       Answer(Request, CSMS.WebPaymentSessionOf(id, CallerOf(Request)))
+                       payment is null
+                           ? Answer(Request, WebPaymentAnswer.Refused(WebPaymentReasons.Gone))
+                           : JSONResponse(Request, HTTPStatusCode.OK, new JObject(
+                                 new JProperty("ok",        true),
+                                 new JProperty("payment",   payment.Id),
+                                 new JProperty("session",   payment.Session),
+                                 new JProperty("amount",    payment.Amount),
+                                 new JProperty("currency",  payment.Currency),
+                                 new JProperty("state",     payment.State)
+                             ))
                    );
+
+        }
+
+        /// <summary>
+        /// POST /api/psp/fake/{payment} with {"decision": "accept" | "decline"}:
+        /// what a real provider would say in its webhook.
+        /// </summary>
+        private async Task<HTTPResponse> PostFakePayment(HTTPRequest Request)
+        {
+
+            if (!TryParseJSONObject(Request, out var json, out var errorResponse))
+                return errorResponse;
+
+            var provider  = CSMS.WebPaymentProvider as FakeWebPaymentProvider;
+            var decision  = Text(json["decision"]);
+
+            if (provider is null || decision is not ("accept" or "decline"))
+                return ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"decision\" must be \"accept\" or \"decline\".");
+
+            var payment = provider.Decide(Parameter(Request, 0), decision == "accept");
+
+            if (payment is null)
+                return Answer(Request, WebPaymentAnswer.Refused(WebPaymentReasons.Gone));
+
+            var session = decision == "accept"
+                              ? await CSMS.WebPaymentAuthorized(payment.Id)
+                              : await CSMS.WebPaymentDeclined  (payment.Id);
+
+            return JSONResponse(Request, HTTPStatusCode.OK, new JObject(
+                       new JProperty("ok",       session is not null),
+                       new JProperty("session",  payment.Session),
+                       new JProperty("state",    session is null ? null : WebPaymentSession.StateName(session.State))
+                   ));
+
+        }
+
+        #endregion
+
+
+        #region (private static) Parameter(Request, Index) / CookieOf(Session) / CookieValue(Request, Name)
+
+        private static String? Parameter(HTTPRequest Request, Int32 Index)
+
+            => Request.ParsedURLParameters.Length > Index
+                   ? Uri.UnescapeDataString(Request.ParsedURLParameters[Index])
+                   : null;
+
+        /// <summary>
+        /// The name of the cookie that holds the key of a session.
+        /// </summary>
+        public static String CookieOf(String Session)
+            => "wp_" + Session;
+
+        private static String? CookieValue(HTTPRequest Request, String Name)
+        {
+
+            foreach (var crumb in (Request.GetHeaderField("Cookie") ?? "").Split(';'))
+            {
+
+                var equals = crumb.IndexOf('=');
+
+                if (equals > 0 && crumb[..equals].Trim() == Name)
+                    return crumb[(equals + 1)..].Trim();
+
+            }
+
+            return null;
 
         }
 
