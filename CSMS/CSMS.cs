@@ -492,6 +492,16 @@ namespace cloud.charging.open.CSMS
 
             #endregion
 
+            #region The page somebody without a card or a contract pays at
+
+            // On a server and a port of its own, where the file switches it
+            // on - see CSMS.WebPayments.cs. Last, because a server ticks from
+            // when it is built, and nothing after this can throw and leave it
+            // to nobody.
+            BuildWebPayments(configuration.WebPayments);
+
+            #endregion
+
         }
 
         #endregion
@@ -521,6 +531,10 @@ namespace cloud.charging.open.CSMS
             // A tool speaking OCPP to this CSMS over its SSH server, where the
             // file says so - see OCPPServingNode.Commissioning.cs.
             StartCommissioning();
+
+            // The payment page, after the stations' port: a page that sells
+            // charges at stations that cannot connect yet is no use to anybody.
+            await StartWebPayments();
 
         }
 
@@ -584,9 +598,18 @@ namespace cloud.charging.open.CSMS
             }
             finally
             {
-                await HangUpOnTheNodesBelow();
-                StopCommissioning("the CSMS is stopping");
-                await StopOCPPServer();
+                try
+                {
+                    // First, so that nobody is shown a price for a station
+                    // this CSMS is about to hang up on.
+                    await StopWebPayments();
+                }
+                finally
+                {
+                    await HangUpOnTheNodesBelow();
+                    StopCommissioning("the CSMS is stopping");
+                    await StopOCPPServer();
+                }
             }
 
         }
@@ -783,7 +806,14 @@ namespace cloud.charging.open.CSMS
                 }
                 finally
                 {
-                    await DisposeOCPI();
+                    try
+                    {
+                        await DisposeOCPI();
+                    }
+                    finally
+                    {
+                        await LetGoOfWebPayments();
+                    }
                 }
 
             }

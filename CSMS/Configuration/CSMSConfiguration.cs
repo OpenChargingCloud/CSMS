@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Copyright (c) 2014-2026 GraphDefined GmbH <achim.friedland@graphdefined.com>
  * This file is part of CSMS <https://github.com/OpenChargingCloud/CSMS>
  *
@@ -53,10 +53,12 @@ namespace cloud.charging.open.CSMS.Configuration
     /// <param name="OCPPServer">The server the charging stations below it connect to.</param>
     /// <param name="OCPI">Who this CSMS is when it speaks OCPI to its roaming partners.</param>
     /// <param name="CertificateSigning">Where the CSR of a charging station's SignCertificate request goes.</param>
+    /// <param name="WebPayments">The page somebody without a card or a contract pays at.</param>
     public sealed record CSMSConfiguration(OCPPConfiguration?                OCPP                 = null,
                                            WebSocketServerConfiguration?          OCPPServer           = null,
                                            OCPIConfiguration?                OCPI                 = null,
-                                           CertificateSigningConfiguration?  CertificateSigning   = null)
+                                           CertificateSigningConfiguration?  CertificateSigning   = null,
+                                           WebPaymentsConfiguration?         WebPayments          = null)
     {
 
         #region Properties
@@ -65,7 +67,7 @@ namespace cloud.charging.open.CSMS.Configuration
         /// Whether this document says anything at all.
         /// </summary>
         public Boolean IsEmpty
-            => OCPP is null && OCPPServer is null && OCPI is null && CertificateSigning is null;
+            => OCPP is null && OCPPServer is null && OCPI is null && CertificateSigning is null && WebPayments is null;
 
         #endregion
 
@@ -174,7 +176,27 @@ namespace cloud.charging.open.CSMS.Configuration
 
             #endregion
 
-            Configuration = new CSMSConfiguration(ocpp, ocppServer, ocpi, certificateSigning);
+            #region Web payments
+
+            WebPaymentsConfiguration? webPayments = null;
+
+            if (JSON[WebPaymentsConfiguration.SectionName] is JToken webPaymentsToken && webPaymentsToken.Type != JTokenType.Null)
+            {
+
+                if (webPaymentsToken is not JObject webPaymentsJSON)
+                {
+                    Error = $"'{WebPaymentsConfiguration.SectionName}' must be a JSON object.";
+                    return false;
+                }
+
+                if (!WebPaymentsConfiguration.TryParse(webPaymentsJSON, out webPayments, out Error))
+                    return false;
+
+            }
+
+            #endregion
+
+            Configuration = new CSMSConfiguration(ocpp, ocppServer, ocpi, certificateSigning, webPayments);
             return true;
 
         }
@@ -203,6 +225,9 @@ namespace cloud.charging.open.CSMS.Configuration
             if (CertificateSigning is not null)
                 json.Add(CertificateSigningConfiguration.SectionName, CertificateSigning.ToJSON());
 
+            if (WebPayments is not null)
+                json.Add(WebPaymentsConfiguration.SectionName, WebPayments.ToJSON());
+
             return json;
 
         }
@@ -220,7 +245,8 @@ namespace cloud.charging.open.CSMS.Configuration
                              OCPP       is not null ? OCPP.ToString()        : null,
                              OCPPServer is not null ? OCPPServer.ToString()  : null,
                              OCPI       is not null ? OCPI.ToString()        : null,
-                             CertificateSigning is not null ? CertificateSigning.ToString() : null
+                             CertificateSigning is not null ? CertificateSigning.ToString() : null,
+                             WebPayments is not null ? WebPayments.ToString() : null
                          }.Where(section => section is not null));
 
         #endregion

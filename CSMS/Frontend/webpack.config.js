@@ -14,12 +14,18 @@ const appVersion            = require('./package.json').version;
 //   dist/favicon.svg
 //   dist/assets/main.<contenthash>.js   the web interface
 //   dist/assets/main.<contenthash>.css  its stylesheet
+//   dist/pay.html                       the web payment page
+//   dist/assets/pay.<contenthash>.js    the web payment page's bundle
+//   dist/assets/pay.<contenthash>.css   its stylesheet
 //   dist/assets/*                       fonts, images, source maps
 //
-// One entry point, because a CSMS has one door: everything it can
-// be told is administration, behind the same sign-in, on the same port. A
-// charging station has a second bundle for the screen on its front; a box in a
-// cabinet has nobody standing in front of it.
+// Two entry points, because a CSMS has two doors. Everything it can be told is
+// administration, behind the same sign-in, on the same port: main. The web
+// payment page is for whoever scans the QR code at a charging point, on a
+// server and a port of its own (see WebPaymentHTTPAPI.cs): pay. Neither bundle
+// has anything of the other in it - one bundle for both would put the sign-in
+// form and every configuration page into what a phone in a car park
+// downloads, which is exactly what the two ports are there to avoid.
 //
 // Directory names below dist/ must not contain dots: the server maps the URL
 // path "assets/app.1234.js" onto the manifest resource name
@@ -32,7 +38,8 @@ module.exports = (env, argv) => {
     return {
 
         entry: {
-            main: './src/main.ts'
+            main: './src/main.ts',
+            pay:  './src/pay.ts'
         },
         target:  ['web', 'es2022'],
 
@@ -106,6 +113,16 @@ module.exports = (env, argv) => {
                 favicon:      './src/favicon.svg',
                 title:        'CSMS',
                 description:  'The web interface of an OpenChargingCloud CSMS, served by the Hermod HTTP/1.1 server',
+                version:      appVersion
+            }),
+            // The web payment page: its own template, which needs none of the
+            // {{...}} of the web interface's - its server is its own, at the
+            // root, with its API at /api.
+            new HtmlWebpackPlugin({
+                template:     './src/pay.html',
+                filename:     'pay.html',
+                chunks:       ['pay'],
+                title:        'Charge and pay',
                 version:      appVersion
             })
         ],

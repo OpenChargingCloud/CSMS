@@ -1,0 +1,219 @@
+// The web payment page.
+//
+// Its own stylesheet, not the web interface's: this is read on a phone, in a
+// car park, often in daylight, by somebody who has never seen this CSMS
+// before and wants two things from it - is this charging point mine to use,
+// and what does it cost. So: one column, large type, the price first among
+// equals, and nothing that needs the web interface's frame.
+
+$pay-bg:        #f3f5f8;
+$pay-surface:   #ffffff;
+$pay-border:    #d9e0e8;
+$pay-text:      #15202b;
+$pay-muted:     #5b6b7c;
+$pay-accent:    #1b5f7f;
+$pay-ok:        #1f8a4c;
+$pay-warn:      #b26b00;
+$pay-bad:       #b3261e;
+
+$pay-font:      system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+
+*,
+*::before,
+*::after {
+    box-sizing: border-box;
+}
+
+html,
+body.pay-body {
+    margin:       0;
+    background:   $pay-bg;
+    color:        $pay-text;
+    font-family:  $pay-font;
+    font-size:    17px;
+    line-height:  1.45;
+}
+
+.pay {
+    max-width:  32rem;
+    margin:     0 auto;
+    padding:    1rem;
+}
+
+.card {
+    background:     $pay-surface;
+    border:         1px solid $pay-border;
+    border-radius:  0.75rem;
+    padding:        1rem 1.1rem;
+    margin-bottom:  1rem;
+
+    h1, h2 {
+        margin:       0 0 0.5rem;
+        line-height:  1.2;
+    }
+
+    h1 { font-size: 1.5rem; }
+    h2 { font-size: 1.1rem; }
+
+    p {
+        margin: 0.4rem 0;
+    }
+}
+
+.muted {
+    color:      $pay-muted;
+    font-size:  0.9rem;
+}
+
+.label {
+    color:           $pay-muted;
+    font-size:       0.85rem;
+    text-transform:  uppercase;
+    letter-spacing:  0.04em;
+    margin:          0;
+}
+
+.evse-id {
+    font-variant-numeric:  tabular-nums;
+    word-break:            break-all;
+}
+
+address {
+    font-style:  normal;
+    margin:      0.5rem 0;
+}
+
+.status {
+    display:        inline-block;
+    padding:        0.1rem 0.6rem;
+    border-radius:  999px;
+    font-weight:    600;
+    background:     $pay-border;
+
+    &.status-available {
+        background:  #e3f4ea;
+        color:       $pay-ok;
+    }
+}
+
+.asking {
+    text-align:  center;
+    color:       $pay-muted;
+}
+
+.refused .refusal {
+    border-left:  0.35rem solid $pay-bad;
+}
+
+.refusal.reason-expired,
+.refusal.reason-gone,
+.refusal.reason-tooMany,
+.refusal.reason-offline,
+.refusal.reason-unreachable {
+    border-left-color:  $pay-warn;
+}
+
+.prices {
+    list-style:  none;
+    margin:      0;
+    padding:     0;
+
+    li {
+        display:                grid;
+        grid-template-columns:  1fr auto;
+        column-gap:             0.75rem;
+        padding:                0.45rem 0;
+        border-bottom:          1px solid $pay-border;
+
+        &:last-child {
+            border-bottom:  none;
+        }
+    }
+
+    .dimension {
+        grid-column:  1;
+        color:        $pay-muted;
+    }
+
+    .amount {
+        grid-column:           2;
+        grid-row:              1 / span 2;
+        align-self:            center;
+        font-size:             1.35rem;
+        font-weight:           700;
+        font-variant-numeric:  tabular-nums;
+        color:                 $pay-accent;
+    }
+
+    .unit {
+        grid-column:  1;
+        font-size:    0.9rem;
+    }
+
+    .note {
+        grid-column:  1 / span 2;
+        color:        $pay-muted;
+        font-size:    0.85rem;
+    }
+}
+
+.next-change {
+    font-weight:  600;
+    color:        $pay-warn;
+}
+
+.elements {
+    margin-top:  0.75rem;
+
+    summary {
+        cursor:  pointer;
+        color:   $pay-accent;
+    }
+
+    ol {
+        list-style:  none;
+        padding:     0;
+        margin:      0.5rem 0 0;
+    }
+
+    ol > li {
+        padding:        0.4rem 0.6rem;
+        margin-bottom:  0.4rem;
+        border:         1px solid $pay-border;
+        border-radius:  0.5rem;
+
+        &.now {
+            border-color:  $pay-accent;
+        }
+    }
+
+    .conditions {
+        font-size:  0.9rem;
+        margin:     0;
+    }
+
+    .prices .amount {
+        font-size:  1.05rem;
+    }
+}
+
+.badge {
+    display:        inline-block;
+    margin-left:    0.4rem;
+    padding:        0 0.45rem;
+    border-radius:  999px;
+    background:     $pay-accent;
+    color:          #fff;
+    font-size:      0.75rem;
+}
+
+a {
+    color:  $pay-accent;
+}
+
+.pay-footer {
+    text-align:  center;
+    color:       $pay-muted;
+    font-size:   0.75rem;
+    padding:     0.5rem 0 1.5rem;
+}

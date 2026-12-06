@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+
+    <!-- The page is opened at /p/{payId}/{evseId} and /s/{session}, two and
+         three segments deep; its bundle is at the root of its own server. -->
+    <base href="/" />
+
+    <title><%= htmlWebpackPlugin.options.title %></title>
+
+    <meta name="description"       content="The web payment page of an OpenChargingCloud CSMS" />
+    <meta name="author"            content="Achim Friedland // GraphDefined GmbH" />
+
+    <!-- Its address may carry a one-time password: no page it links to is
+         told where somebody came from. The server says so too. -->
+    <meta name="referrer"          content="no-referrer" />
+
+    <!-- This page is served by a different server on a different port from the
+         web interface, and its API is that server's. Nothing here reaches the
+         administration of the CSMS - see WebPaymentHTTPAPI.cs. -->
+    <meta name="api-base"          content="/api" />
+    <meta name="frontend-version"  content="<%= htmlWebpackPlugin.options.version %>" />
+    <meta name="server-version"    content="{{ServerVersion}}" />
+
+</head>
+
+<body class="pay-body">
+
+    <div id="pay">
+        <noscript>This page needs JavaScript.</noscript>
+    </div>
+
+</body>
+
+</html>

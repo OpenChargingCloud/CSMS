@@ -158,6 +158,9 @@ namespace cloud.charging.open.CSMS
                                            StatusType         Status)
         {
 
+            // For the payment page, at once and whatever OCPI makes of it.
+            RememberEVSEStatus(Station, EVSEId, Status);
+
             lock (evseStatusQueueLock)
             {
 
