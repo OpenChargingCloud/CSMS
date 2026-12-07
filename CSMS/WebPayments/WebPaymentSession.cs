@@ -205,6 +205,18 @@ namespace cloud.charging.open.CSMS.WebPayments
         public String?          StoppedReason       { get; set; }
 
         /// <summary>
+        /// The document the meter signed the charge with, as the station sent
+        /// it: OCMF - for the receipt, and whoever wants to check it.
+        /// </summary>
+        public String?          SignedMeterData     { get; set; }
+
+        /// <summary>
+        /// The public key of the meter the station sent with it, where it sent
+        /// one: OCPP 1.6 has no place for it.
+        /// </summary>
+        public String?          MeterPublicKey      { get; set; }
+
+        /// <summary>
         /// What the meter said while the charge ran, since its start - the
         /// settlement is worked out from it.
         /// </summary>
@@ -455,6 +467,8 @@ namespace cloud.charging.open.CSMS.WebPayments
             if (Ended           is not null) json.Add("ended",           Ended.Value.ToString("o"));
             if (MeterStartWh    is not null) json.Add("meterStartWh",    MeterStartWh.Value);
             if (StoppedReason   is not null) json.Add("stoppedReason",   StoppedReason);
+            if (SignedMeterData is not null) json.Add("signedMeterData", SignedMeterData);
+            if (MeterPublicKey  is not null) json.Add("meterPublicKey",  MeterPublicKey);
             if (Cost            is not null) json.Add("cost",            Cost.Value);
             if (Captured        is not null) json.Add("captured",        Captured.Value);
             if (Settlement      is not null) json.Add("settlement",      Settlement.DeepClone());
@@ -524,6 +538,8 @@ namespace cloud.charging.open.CSMS.WebPayments
                           EnergyWh         = JSON.Value<Decimal?>("energyWh") ?? 0,
                           MeterStartWh     = JSON.Value<Decimal?>("meterStartWh"),
                           StoppedReason    = JSON.Value<String>("stoppedReason"),
+                          SignedMeterData  = JSON.Value<String>("signedMeterData"),
+                          MeterPublicKey   = JSON.Value<String>("meterPublicKey"),
                           Cost             = JSON.Value<Decimal?>("cost"),
                           Captured         = JSON.Value<Decimal?>("captured"),
                           Settlement       = JSON["settlement"] as JObject,

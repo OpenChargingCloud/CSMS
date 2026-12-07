@@ -270,6 +270,8 @@ namespace cloud.charging.open.CSMS
                            Charging: null,
                            Ending:   true);
 
+                KeepSigned(session, Request.TransactionData);
+
                 EndedAt(session, Request.StopTimestamp, Request.Reason?.ToString());
 
                 ended = session;

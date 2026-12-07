@@ -297,3 +297,30 @@ button {
 .keep-link a {
     word-break:  break-all;
 }
+
+// Phase 4: what the meter signed.
+
+.transparency {
+
+    .verdict {
+        font-weight:  600;
+
+        &.valid     { color: $pay-ok;   }
+        &.noKey     { color: $pay-warn; }
+        &.unchecked { color: $pay-warn; }
+        &.invalid   { color: $pay-bad;  }
+    }
+
+    .meter-key {
+        word-break:  break-all;
+        font-size:   0.75rem;
+    }
+
+    .files {
+        list-style:  none;
+        padding:     0;
+        margin:      0.5rem 0;
+
+        li { margin: 0.35rem 0; }
+    }
+}

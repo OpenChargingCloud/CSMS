@@ -129,6 +129,51 @@ export interface Receipt {
     stoppedReason:    string | null;
     tariffId:         string | null;
     tariffHash:       string | null;
+    /** Null where the station sent no signed document. */
+    transparency?:    Transparency | null;
+}
+
+/** A file of a receipt: GET api/sessions/{id}/receipt/{file}. */
+export type ReceiptFile = 'ocmf' | 'chargy';
+
+/**
+ * What the CSMS found of the document the meter signed - see
+ * CSMS.WebPaymentTransparency.cs: the verdict of ChargyCore, in its words.
+ */
+export interface Transparency {
+    format:        'OCMF' | string;
+    verification:  string;
+    publicKey:     string | null;
+    files:         ReceiptFile[];
+}
+
+/**
+ * What the receipt says of a signed document: valid; signed, but checked
+ * without the key of the meter - OCPP 1.6 sends none -; not valid; or not to
+ * be checked here.
+ */
+export type Verdict = 'valid' | 'noKey' | 'invalid' | 'unchecked';
+
+const invalid: ReadonlySet<string> = new Set([
+    'InvalidSignature', 'InvalidPublicKey', 'InvalidMeasurement', 'InplausibleMeasurement',
+    'InvalidStartValue', 'InvalidIntermediateValue', 'InvalidStopValue',
+    'InconsistentTimestamps', 'InvalidSessionFormat', 'ValidationError'
+]);
+
+/** The verdict of ChargyCore as the receipt says it. */
+export function verdictOf(verification: string): Verdict {
+    if (verification === 'ValidSignature')
+        return 'valid';
+    if (verification === 'PublicKeyNotFound')
+        return 'noKey';
+    return invalid.has(verification)
+               ? 'invalid'
+               : 'unchecked';
+}
+
+/** Where a file of a receipt is to be had. */
+export function receiptFileURL(apiBase: string, session: string, file: ReceiptFile): string {
+    return `${apiBase}/sessions/${encodeURIComponent(session)}/receipt/${file}`;
 }
 
 /** The EVSE a good code was scanned at, and what a charge there costs. */
@@ -341,6 +386,12 @@ export interface Vocabulary {
     captureStates:    Record<CaptureState, string>;
     limitReached:     string;
     notAnInvoice:     string;
+    transparency:     string;
+    verdicts:         Record<Verdict, (status: string) => string>;
+    notSigned:        string;
+    meterKey:         string;
+    files:            Record<ReceiptFile, string>;
+    checkYourself:    string;
     fakePSP:          string;
     fakeAmount:       (amount: string) => string;
     fakeAccept:       string;
@@ -441,6 +492,17 @@ const de: Vocabulary = {
     },
     limitReached:     'Die Ladung wurde beendet, weil sie den vorgemerkten Betrag erreicht hat.',
     notAnInvoice:     'Dieser Beleg ist keine Rechnung.',
+    transparency:     'Messwerte prüfen',
+    verdicts: {
+        valid:        () => 'Der Zähler hat die Messwerte signiert; die Signatur ist gültig.',
+        noKey:        () => 'Der Zähler hat die Messwerte signiert. Seinen öffentlichen Schlüssel hat die Ladesäule nicht mitgeschickt: Er steht auf dem Zähler, damit lässt sich die Signatur prüfen.',
+        invalid:      status => `Die Signatur der Messwerte ist nicht gültig (${status}).`,
+        unchecked:    status => `Der Zähler hat die Messwerte signiert; hier ließ sich die Signatur nicht prüfen (${status}).`
+    },
+    notSigned:        'Für diese Ladung hat die Ladesäule keine signierten Messwerte geschickt.',
+    meterKey:         'Öffentlicher Schlüssel des Zählers',
+    files:            { ocmf: 'Signierte Messwerte (OCMF)', chargy: 'Transparenzdatensatz (Chargy)' },
+    checkYourself:    'Beide Dateien lassen sich mit einer Transparenzsoftware wie Chargy selbst prüfen.',
     fakePSP:          'Test-Zahlung',
     fakeAmount:       amount => `Es sollen ${amount} vorgemerkt werden. Hier wird kein Geld bewegt: Wie soll die Zahlung ausgehen?`,
     fakeAccept:       'Zahlung annehmen',
@@ -541,6 +603,17 @@ const en: Vocabulary = {
     },
     limitReached:     'The charge was stopped because it reached the amount held.',
     notAnInvoice:     'This receipt is not an invoice.',
+    transparency:     'Check the readings',
+    verdicts: {
+        valid:        () => 'The meter signed the readings; the signature is valid.',
+        noKey:        () => 'The meter signed the readings. The charging station did not send its public key: it is printed on the meter, and the signature can be checked with it.',
+        invalid:      status => `The signature of the readings is not valid (${status}).`,
+        unchecked:    status => `The meter signed the readings; the signature could not be checked here (${status}).`
+    },
+    notSigned:        'The charging station sent no signed readings for this charge.',
+    meterKey:         'Public key of the meter',
+    files:            { ocmf: 'Signed readings (OCMF)', chargy: 'Transparency record (Chargy)' },
+    checkYourself:    'Both files can be checked with transparency software such as Chargy.',
     fakePSP:          'Test payment',
     fakeAmount:       amount => `${amount} is to be held. No money moves here: how should the payment go?`,
     fakeAccept:       'Accept the payment',

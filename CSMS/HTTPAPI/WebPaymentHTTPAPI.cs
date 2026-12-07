@@ -141,6 +141,7 @@ namespace cloud.charging.open.CSMS
             AddHandler(HTTPPath.Root + "sessions/{id}/pay",      PostPay,      HTTPMethod.POST);
             AddHandler(HTTPPath.Root + "sessions/{id}/stop",     PostStop,     HTTPMethod.POST);
             AddHandler(HTTPPath.Root + "sessions/{id}/receipt",  GetReceipt,   HTTPMethod.GET);
+            AddHandler(HTTPPath.Root + "sessions/{id}/receipt/{format}",  GetReceiptFile,  HTTPMethod.GET);
 
             // What the payment provider says, signed.
             AddHandler(HTTPPath.Root + "webhooks/{provider}",    PostWebhook,  HTTPMethod.POST);
@@ -314,6 +315,42 @@ namespace cloud.charging.open.CSMS
         private Task<HTTPResponse> GetReceipt(HTTPRequest Request)
 
             => Task.FromResult(Answer(Request, CSMS.WebPaymentReceipt(Parameter(Request, 0), CallerOf(Request))));
+
+        #endregion
+
+        #region (private) GetReceiptFile(Request)
+
+        /// <summary>
+        /// GET /api/sessions/{id}/receipt/ocmf and .../chargy: the document the
+        /// meter signed, and the transparency record of Chargy, to be saved and
+        /// checked with transparency software. 404 where there is none - for
+        /// whatever reason: a file is no page, and says nothing more.
+        /// </summary>
+        private Task<HTTPResponse> GetReceiptFile(HTTPRequest Request)
+        {
+
+            var (refusal, file) = CSMS.WebPaymentReceiptFile(Parameter(Request, 0), Parameter(Request, 1), CallerOf(Request));
+
+            if (refusal?.Reason == WebPaymentReasons.TooMany)
+                return Task.FromResult(Answer(Request, refusal));
+
+            if (file is null)
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.NotFound, "There is no such file."));
+
+            return Task.FromResult(
+                       new HTTPResponse.Builder(Request) {
+                           HTTPStatusCode  = HTTPStatusCode.OK,
+                           ContentType     = file.IsJSON ? HTTPContentType.Application.JSON_UTF8 : HTTPContentType.Text.PLAIN,
+                           Content         = Encoding.UTF8.GetBytes(file.Content),
+                           CacheControl    = "no-store",
+                           Connection      = ConnectionType.KeepAlive
+                       }.Set("Content-Disposition",     $"attachment; filename=\"{file.FileName}\"").
+                         Set("X-Content-Type-Options",  "nosniff").
+                         Set("Referrer-Policy",         "no-referrer").
+                         AsImmutable
+                   );
+
+        }
 
         #endregion
 

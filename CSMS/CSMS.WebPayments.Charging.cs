@@ -571,7 +571,32 @@ namespace cloud.charging.open.CSMS
         /// </summary>
         public WebPaymentAnswer WebPaymentReceipt(String?  Id,
                                                   String   Caller)
+
+            => ReceiptRefused(Id, Caller, out var session) ??
+               new WebPaymentAnswer(
+                   true,
+                   null,
+                   new JObject(
+                       new JProperty("ok",       true),
+                       new JProperty("receipt",  ReceiptJSON(session!))
+                   )
+               );
+
+        #endregion
+
+        #region (private) ReceiptRefused(Id, Caller, out Session)
+
+        /// <summary>
+        /// Why the receipt of a session - or a file of it - is not to be had:
+        /// asked too often, no such session, or not ended. Null, and the
+        /// session, where it is.
+        /// </summary>
+        private WebPaymentAnswer? ReceiptRefused(String?                 Id,
+                                                 String                  Caller,
+                                                 out WebPaymentSession?  Session)
         {
+
+            Session = null;
 
             var now = TimeProvider.GetUtcNow();
 
@@ -588,14 +613,8 @@ namespace cloud.charging.open.CSMS
             if (session.State != WebPaymentState.Ended)
                 return WebPaymentAnswer.Refused(WebPaymentReasons.NotNow);
 
-            return new WebPaymentAnswer(
-                       true,
-                       null,
-                       new JObject(
-                           new JProperty("ok",       true),
-                           new JProperty("receipt",  ReceiptJSON(session))
-                       )
-                   );
+            Session = session;
+            return null;
 
         }
 
@@ -634,6 +653,8 @@ namespace cloud.charging.open.CSMS
 
                 var ending        = Request.EventType == OCPPv2_1.TransactionEvents.Ended;
                 var tooExpensive  = Progressed(session, Request.Timestamp, EnergyReadingsOf(Request), ChargingOf(Request), ending);
+
+                KeepSigned(session, Request.MeterValues);
 
                 if (ending)
                 {
@@ -1417,6 +1438,7 @@ namespace cloud.charging.open.CSMS
                    new JProperty("limitReached",   Session.LimitReached),
                    new JProperty("settlement",     Session.Settlement?.DeepClone()),
                    new JProperty("stoppedReason",  Session.StoppedReason),
+                   new JProperty("transparency",   TransparencyJSON(Session)),
                    new JProperty("tariffId",       Session.Tariff?.Value<String>("id")),
                    new JProperty("tariffHash",     Session.TariffHash),
                    new JProperty("prices",         Session.Tariff?["now"]?.DeepClone())

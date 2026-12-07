@@ -19,10 +19,12 @@ import { addressAfter,
          perMinute,
          priceLine,
          rateOf,
+         receiptFileURL,
          receiptLine,
          refreshAfter_ms,
          returnLink,
          routeOf,
+         verdictOf,
          vocabularyOf,
          type Price,
          type SettlementLine,
@@ -251,6 +253,36 @@ describe('time is priced per minute', () => {
         const line  = priceLine(price, tariff, vocabularyOf('de'), 'de');
         assert.match(line.amount, /^0,10\s€$/);
         assert.equal(line.unit,   'pro Minute');
+    });
+
+});
+
+
+describe('what the meter signed', () => {
+
+    it('says valid only where every value verified', () => {
+        assert.equal(verdictOf('ValidSignature'),    'valid');
+        assert.equal(verdictOf('InvalidSignature'),  'invalid');
+        assert.equal(verdictOf('InvalidStopValue'),  'invalid');
+    });
+
+    it('says signed, but to be checked with the key on the meter, where the station sent none', () => {
+        assert.equal(verdictOf('PublicKeyNotFound'), 'noKey');
+        assert.match(vocabularyOf('de').verdicts.noKey(''), /Zähler/);
+    });
+
+    it('never says valid of what it could not read', () => {
+        for (const status of [ 'Unvalidated', 'UnknownSessionFormat', 'Unreadable: boom', '' ])
+            assert.equal(verdictOf(status), 'unchecked');
+    });
+
+    it('names the status of ChargyCore where the signature is not valid', () => {
+        assert.match(vocabularyOf('en').verdicts.invalid('InvalidSignature'), /InvalidSignature/);
+    });
+
+    it('links both files below the payment API', () => {
+        assert.equal(receiptFileURL('/api', 'a b', 'ocmf'),   '/api/sessions/a%20b/receipt/ocmf');
+        assert.equal(receiptFileURL('/api', 'S1',  'chargy'), '/api/sessions/S1/receipt/chargy');
     });
 
 });

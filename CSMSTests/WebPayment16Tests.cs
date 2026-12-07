@@ -132,14 +132,39 @@ namespace cloud.charging.open.CSMS.Tests
                        )))
                    ));
 
-        private Task<JObject> StopTransaction(Int64 TransactionId, Int64 MeterStopWh, String Reason = "Remote")
+        /// <summary>
+        /// The station says the transaction ended - with, where given, the
+        /// document its meter signed, as a sampled value of the format
+        /// SignedData in the transaction data.
+        /// </summary>
+        private Task<JObject> StopTransaction(Int64    TransactionId,
+                                              Int64    MeterStopWh,
+                                              String   Reason       = "Remote",
+                                              String?  SignedData   = null)
+        {
 
-            => Ask("StopTransaction", new JObject(
-                       new JProperty("transactionId",  TransactionId),
-                       new JProperty("meterStop",      MeterStopWh),
-                       new JProperty("timestamp",      Timestamp()),
-                       new JProperty("reason",         Reason)
-                   ));
+            var request = new JObject(
+                              new JProperty("transactionId",  TransactionId),
+                              new JProperty("meterStop",      MeterStopWh),
+                              new JProperty("timestamp",      Timestamp()),
+                              new JProperty("reason",         Reason)
+                          );
+
+            if (SignedData is not null)
+                request.Add("transactionData", new JArray(new JObject(
+                                new JProperty("timestamp",     Timestamp()),
+                                new JProperty("sampledValue",  new JArray(new JObject(
+                                    new JProperty("value",      SignedData),
+                                    new JProperty("context",    "Transaction.End"),
+                                    new JProperty("format",     "SignedData"),
+                                    new JProperty("measurand",  "Energy.Active.Import.Register"),
+                                    new JProperty("unit",       "Wh")
+                                )))
+                            )));
+
+            return Ask("StopTransaction", request);
+
+        }
 
         /// <summary>
         /// A charge paid for, started at the station with the meter as said:
@@ -259,6 +284,44 @@ namespace cloud.charging.open.CSMS.Tests
             Assert.That(Provider.Get(payment)?.Captured, Is.EqualTo(9.8m));
 
             Assert.That(CSMS.IsWebPaymentToken("cs001", idTag), Is.False);
+
+        }
+
+        #endregion
+
+        #region ASignedChargeIsCheckedWithoutAKey()
+
+        /// <summary>
+        /// OCPP 1.6 sends the document the meter signed with StopTransaction,
+        /// but has no place for its public key: the receipt says it is signed,
+        /// to be checked with the key on the meter, and offers both files.
+        /// </summary>
+        [Test]
+        public async Task ASignedChargeIsCheckedWithoutAKey()
+        {
+
+            using var phone = Phone();
+
+            var (session, key, _, _, transactionId) = await Charging16(phone);
+
+            await Post(phone, $"api/sessions/{session}/stop", new JObject(new JProperty("key", key)));
+
+            var (document, _) = SignedOCMF.Of(1, 21);
+
+            await StopTransaction(transactionId, 21_000, SignedData: document);
+            await Until(phone, session, "ended");
+
+            var transparency = (await Receipt(phone, session))["transparency"] as JObject;
+
+            Assert.That(transparency,                                       Is.Not.Null);
+            Assert.That(transparency!.Value<String>("verification"),        Is.EqualTo("PublicKeyNotFound"));
+            Assert.That(transparency["publicKey"]?.Type,                    Is.EqualTo(JTokenType.Null));
+            Assert.That(transparency["files"]!.Values<String>().ToArray(),  Does.Contain("ocmf"));
+
+            using var ocmf = await phone.GetAsync($"api/sessions/{session}/receipt/ocmf");
+
+            Assert.That(ocmf.StatusCode,                         Is.EqualTo(System.Net.HttpStatusCode.OK));
+            Assert.That(await ocmf.Content.ReadAsStringAsync(),  Is.EqualTo(document));
 
         }
 

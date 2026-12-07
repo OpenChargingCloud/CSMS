@@ -785,14 +785,26 @@ namespace cloud.charging.open.CSMS.Tests
         }
 
         /// <summary>
-        /// The station says how its transaction goes, with the meter in Wh.
+        /// The station says how its transaction goes, with the meter in Wh -
+        /// and, where given, the signed value of its meter: the JSON of a
+        /// SignedMeterValue of OCPP 2.1.
         /// </summary>
-        protected Task TransactionEvent(String   EventType,
-                                      Int32    SequenceNumber,
-                                      Decimal  MeterWh,
-                                      UInt64?  RemoteStartId   = null,
-                                      String   TriggerReason   = "RemoteStart")
+        protected Task TransactionEvent(String    EventType,
+                                      Int32     SequenceNumber,
+                                      Decimal   MeterWh,
+                                      UInt64?   RemoteStartId      = null,
+                                      String    TriggerReason      = "RemoteStart",
+                                      JObject?  SignedMeterValue   = null)
         {
+
+            var sampledValue = new JObject(
+                                   new JProperty("value",          MeterWh),
+                                   new JProperty("measurand",      "Energy.Active.Import.Register"),
+                                   new JProperty("unitOfMeasure",  new JObject(new JProperty("unit", "Wh")))
+                               );
+
+            if (SignedMeterValue is not null)
+                sampledValue.Add("signedMeterValue", SignedMeterValue);
 
             var transactionInfo = new JObject(
                                       new JProperty("transactionId",  TransactionId),
@@ -814,11 +826,7 @@ namespace cloud.charging.open.CSMS.Tests
                                      new JProperty("evse",             new JObject(new JProperty("id", 1), new JProperty("connectorId", 1))),
                                      new JProperty("meterValue",       new JArray(new JObject(
                                          new JProperty("timestamp",     DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")),
-                                         new JProperty("sampledValue",  new JArray(new JObject(
-                                             new JProperty("value",          MeterWh),
-                                             new JProperty("measurand",      "Energy.Active.Import.Register"),
-                                             new JProperty("unitOfMeasure",  new JObject(new JProperty("unit", "Wh")))
-                                         )))
+                                         new JProperty("sampledValue",  new JArray(sampledValue))
                                      )))
                                  )));
 

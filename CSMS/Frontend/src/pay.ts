@@ -7,11 +7,13 @@ import { addressAfter,
          languageOf,
          priceLine,
          rateOf,
+         receiptFileURL,
          receiptLine,
          refreshAfter_ms,
          returnLink,
          routeOf,
          money,
+         verdictOf,
          vocabularyOf,
          type Answer,
          type ChargingView,
@@ -457,6 +459,41 @@ function receipt(view: ChargingView): TemplateResult {
             ${r.captureState ? html`<p class="muted">${words.captureStates[r.captureState]}</p>` : nothing}
             ${r.started ? html`<p class="muted">${clockTime(r.started, view.tariff.timeZone, language)} – ${r.ended ? clockTime(r.ended, view.tariff.timeZone, language) : ''}</p>` : nothing}
             ${!issuer ? html`<p class="muted">${words.notAnInvoice}</p>` : nothing}
+        </section>
+        ${transparencyOf(view)}`;
+
+}
+
+/**
+ * What the meter signed, and the files to check it with: OCMF, which most
+ * transparency software reads, and the transparency record of Chargy, which
+ * says who sold the charge, where, and at which tariff as well.
+ */
+function transparencyOf(view: ChargingView): TemplateResult {
+
+    const t = view.receipt?.transparency ?? null;
+
+    if (!t)
+        return html`
+            <section class="card transparency">
+                <h2>${words.transparency}</h2>
+                <p class="muted">${words.notSigned}</p>
+            </section>`;
+
+    const verdict = verdictOf(t.verification);
+
+    return html`
+        <section class="card transparency">
+            <h2>${words.transparency}</h2>
+            <p class="verdict ${verdict}">${words.verdicts[verdict](t.verification)}</p>
+            ${t.publicKey
+                  ? html`<p class="muted">${words.meterKey}:<br /><code class="meter-key">${t.publicKey}</code></p>`
+                  : nothing}
+            <ul class="files">
+                ${t.files.map(file => html`
+                      <li><a href=${receiptFileURL(config.apiBase, view.session, file)} download rel="noreferrer">${words.files[file]}</a></li>`)}
+            </ul>
+            <p class="muted">${words.checkYourself}</p>
         </section>`;
 
 }

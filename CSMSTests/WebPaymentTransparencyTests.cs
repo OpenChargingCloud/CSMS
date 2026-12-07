@@ -1,0 +1,275 @@
+/*
+ * Copyright (c) 2014-2026 GraphDefined GmbH <achim.friedland@graphdefined.com>
+ * This file is part of CSMS <https://github.com/OpenChargingCloud/CSMS>
+ *
+ * Licensed under the Affero GPL license, Version 3.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.gnu.org/licenses/agpl.html
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#region Usings
+
+using System.Net;
+using System.Text;
+
+using Newtonsoft.Json.Linq;
+using NUnit.Framework;
+
+using cloud.charging.open.chargy;
+using cloud.charging.open.chargy.Crypto;
+
+#endregion
+
+namespace cloud.charging.open.CSMS.Tests
+{
+
+    /// <summary>
+    /// A document of OCMF as a meter signs it: a charge from one reading to
+    /// another, signed with a key of Ed25519 made for the test.
+    /// </summary>
+    internal static class SignedOCMF
+    {
+
+        /// <summary>
+        /// The document of a charge from StartKWh to StopKWh, and the public
+        /// key of the meter that signed it.
+        /// </summary>
+        public static (String Document, Byte[] PublicKey) Of(Decimal StartKWh,
+                                                             Decimal StopKWh)
+        {
+
+            var suite    = SignatureSuites.Get("Ed25519");
+            var keyPair  = suite.GenerateKeyPair();
+
+            static String ReadingOf(String Time, String Type, Decimal KWh)
+                => $"{{\"TM\":\"{Time},000+0000 S\",\"TX\":\"{Type}\",\"RV\":{KWh.ToString(System.Globalization.CultureInfo.InvariantCulture)},\"RI\":\"1-b:1.8.0\",\"RU\":\"kWh\",\"ST\":\"G\"}}";
+
+            var payload  = "{\"FV\":\"1.0\",\"GI\":\"CSMS-TEST\",\"GS\":\"GW1\",\"GV\":\"1.0\",\"PG\":\"T1\",\"MV\":\"ACME\",\"MM\":\"M1\",\"MS\":\"MS-4711\",\"MF\":\"1.0\"," +
+                           "\"IS\":false,\"IT\":\"NONE\",\"ID\":\"\",\"RD\":[" +
+                           ReadingOf("2026-12-07T10:00:00", "B", StartKWh) + "," +
+                           ReadingOf("2026-12-07T11:00:00", "E", StopKWh) +
+                           "]}";
+
+            var signature = Convert.ToHexStringLower(suite.Sign(Encoding.UTF8.GetBytes(payload), keyPair.PrivateKey));
+
+            return ($"OCMF|{payload}|{{\"SA\":\"EdDSA-Ed25519\",\"SD\":\"{signature}\"}}",
+                    keyPair.PublicKey);
+
+        }
+
+        /// <summary>
+        /// The same document, with its last reading changed after it was
+        /// signed.
+        /// </summary>
+        public static String Tampered(String Document)
+
+            => Document.Replace("\"TX\":\"E\",\"RV\":21", "\"TX\":\"E\",\"RV\":22");
+
+    }
+
+
+    /// <summary>
+    /// What the meter signed, on the receipt of a charge paid for on the page
+    /// (phase 4 of docs/WebPayment-Concept.md in CSMSCLI): the verdict of
+    /// ChargyCore, the document of OCMF, and the transparency record of
+    /// Chargy, which says what OCMF does not - who sold the charge, where, at
+    /// which tariff and for how much.
+    /// </summary>
+    public class WebPaymentTransparencyTests : AWebPaymentChargingTests
+    {
+
+        #region (private) EndedSigned(Phone, Document, PublicKey)
+
+        /// <summary>
+        /// A charge of 20 kWh, paid for, stopped on the phone and ended by the
+        /// station with the given document of its meter, base64 encoded as
+        /// OCPP 2.1 has it, and the key - where given.
+        /// </summary>
+        private async Task<String> EndedSigned(HttpClient  Phone,
+                                               String?     Document,
+                                               Byte[]?     PublicKey)
+        {
+
+            var (session, key, _) = await Charging(Phone);
+
+            await Post(Phone, $"api/sessions/{session}/stop", new JObject(new JProperty("key", key)));
+
+            JObject? signed = null;
+
+            if (Document is not null)
+            {
+
+                signed = new JObject(
+                             new JProperty("signedMeterData",  Convert.ToBase64String(Encoding.UTF8.GetBytes(Document))),
+                             new JProperty("encodingMethod",   "OCMF")
+                         );
+
+                if (PublicKey is not null)
+                    signed.Add("publicKey", Convert.ToBase64String(PublicKey));
+
+            }
+
+            await TransactionEvent("Ended", 1, 21_000, TriggerReason: "RemoteStop", SignedMeterValue: signed);
+            await Until(Phone, session, "ended");
+
+            return session;
+
+        }
+
+        #endregion
+
+
+        #region ASignedChargeIsCheckedAndOffersBothFiles()
+
+        [Test]
+        public async Task ASignedChargeIsCheckedAndOffersBothFiles()
+        {
+
+            using var phone = Phone();
+
+            var (document, publicKey) = SignedOCMF.Of(1, 21);
+            var session               = await EndedSigned(phone, document, publicKey);
+
+            var transparency          = (await Receipt(phone, session))["transparency"] as JObject;
+
+            Assert.That(transparency,                                         Is.Not.Null);
+            Assert.That(transparency!.Value<String>("format"),                Is.EqualTo("OCMF"));
+            Assert.That(transparency. Value<String>("verification"),          Is.EqualTo("ValidSignature"));
+            Assert.That(transparency. Value<String>("publicKey"),             Is.EqualTo(Convert.ToBase64String(publicKey)));
+            Assert.That(transparency["files"]!.Values<String>().ToArray(),    Is.EqualTo(new[] { "ocmf", "chargy" }));
+
+            // The document, as the meter signed it.
+            using (var ocmf = await phone.GetAsync($"api/sessions/{session}/receipt/ocmf"))
+            {
+
+                Assert.That(ocmf.StatusCode,                                         Is.EqualTo(HttpStatusCode.OK));
+                Assert.That(ocmf.Content.Headers.ContentType?.MediaType,             Is.EqualTo("text/plain"));
+                Assert.That(ocmf.Content.Headers.ContentDisposition?.DispositionType, Is.EqualTo("attachment"));
+                Assert.That(ocmf.Content.Headers.ContentDisposition?.FileName?.Trim('"'), Does.EndWith(".ocmf.txt"));
+                Assert.That(ocmf.Headers.CacheControl?.NoStore,                      Is.True);
+                Assert.That(await ocmf.Content.ReadAsStringAsync(),                  Is.EqualTo(document));
+
+            }
+
+            // The transparency record of Chargy: the same document, read, and
+            // who sold the charge, where, at which tariff and for how much.
+            using (var chargy = await phone.GetAsync($"api/sessions/{session}/receipt/chargy"))
+            {
+
+                Assert.That(chargy.StatusCode,                                       Is.EqualTo(HttpStatusCode.OK));
+                Assert.That(chargy.Content.Headers.ContentType?.MediaType,           Is.EqualTo("application/json"));
+                Assert.That(chargy.Content.Headers.ContentDisposition?.FileName?.Trim('"'), Does.EndWith(".chargy"));
+
+                var json = JObject.Parse(await chargy.Content.ReadAsStringAsync());
+
+                Assert.That(ChargeTransparencyRecord.TryParse(json, out var record), Is.True, json.ToString());
+
+                var charge = record!.ChargingSessions.Single();
+
+                Assert.Multiple(() => {
+
+                    Assert.That(charge.ChargingStationOperatorId,  Is.EqualTo($"{CSMS.PartyId.CountryCode}*{CSMS.PartyId.PartyId}"));
+                    Assert.That(charge.ChargingPoolId,             Is.EqualTo("LOC1"));
+                    Assert.That(charge.ChargingStationId,          Is.EqualTo("cs001"));
+                    Assert.That(charge.EVSEId,                     Is.Not.Null.And.Not.Empty);
+                    Assert.That(charge.TariffId,                   Is.EqualTo(TariffId));
+                    Assert.That(charge.TotalCosts?.Total,          Is.EqualTo(9.8m));
+                    Assert.That(charge.TotalCosts?.Currency,       Is.EqualTo("EUR"));
+                    Assert.That(charge.TotalCosts?.Energy?.Value,  Is.EqualTo(9.8m));
+
+                    Assert.That(json["chargingStationOperators"]?[0]?["chargingPools"]?[0]?["address"]?.Value<String>("city"), Is.Not.Null.And.Not.Empty);
+                    Assert.That(json["chargingTariffs"]?[0]?.Value<String>("@id"),                                              Is.EqualTo(TariffId));
+                    Assert.That(json["chargingTariffs"]?[0]?["elements"],                                                       Is.Not.Null);
+
+                });
+
+            }
+
+        }
+
+        #endregion
+
+        #region AChangedReadingIsSaidToBeInvalid()
+
+        [Test]
+        public async Task AChangedReadingIsSaidToBeInvalid()
+        {
+
+            using var phone = Phone();
+
+            var (document, publicKey) = SignedOCMF.Of(1, 21);
+            var tampered              = SignedOCMF.Tampered(document);
+
+            Assert.That(tampered, Is.Not.EqualTo(document));
+
+            var session               = await EndedSigned(phone, tampered, publicKey);
+            var verification          = (await Receipt(phone, session))["transparency"]?.Value<String>("verification");
+
+            Assert.That(verification, Is.Not.EqualTo("ValidSignature").And.Not.Null);
+
+            // The files are still to be had: to be checked by whoever doubts.
+            using var ocmf = await phone.GetAsync($"api/sessions/{session}/receipt/ocmf");
+            Assert.That(await ocmf.Content.ReadAsStringAsync(), Is.EqualTo(tampered));
+
+        }
+
+        #endregion
+
+        #region AChargeWithoutASignatureSaysSo()
+
+        [Test]
+        public async Task AChargeWithoutASignatureSaysSo()
+        {
+
+            using var phone = Phone();
+
+            var session  = await EndedSigned(phone, null, null);
+            var receipt  = await Receipt(phone, session);
+
+            Assert.That(receipt.ContainsKey("transparency"),             Is.True);
+            Assert.That(receipt["transparency"]!.Type,                   Is.EqualTo(JTokenType.Null));
+
+            foreach (var file in new[] { "ocmf", "chargy" })
+            {
+                using var response = await phone.GetAsync($"api/sessions/{session}/receipt/{file}");
+                Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.NotFound), file);
+            }
+
+        }
+
+        #endregion
+
+        #region TheFilesAreOnlyForAChargeThatEnded()
+
+        [Test]
+        public async Task TheFilesAreOnlyForAChargeThatEnded()
+        {
+
+            using var phone = Phone();
+
+            var (session, _, _) = await Charging(phone);
+
+            foreach (var path in new[] { $"api/sessions/{session}/receipt/ocmf",
+                                         $"api/sessions/{session}/receipt/chargy",
+                                         $"api/sessions/{session}/receipt/other",
+                                         "api/sessions/nosuchsession/receipt/ocmf" })
+            {
+                using var response = await phone.GetAsync(path);
+                Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.NotFound), path);
+            }
+
+        }
+
+        #endregion
+
+    }
+
+}
