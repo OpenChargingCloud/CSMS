@@ -383,7 +383,7 @@ const de: Vocabulary = {
         UNKNOWN:      'unbekannt'
     },
     priceNow:         'Preis bei Ladebeginn jetzt',
-    perUnit:          { kWh: 'pro kWh', h: 'pro Stunde', session: 'pro Ladevorgang' },
+    perUnit:          { kWh: 'pro kWh', min: 'pro Minute', session: 'pro Ladevorgang' },
     dimension:        { ENERGY: 'Energie', TIME: 'Ladezeit', FLAT: 'Grundpreis', PARKING_TIME: 'Standzeit' },
     plusVat:          'zzgl. MwSt.',
     vatIncluded:      vat => `inkl. ${vat} % MwSt.`,
@@ -483,7 +483,7 @@ const en: Vocabulary = {
         UNKNOWN:      'unknown'
     },
     priceNow:         'Price for a charge started now',
-    perUnit:          { kWh: 'per kWh', h: 'per hour', session: 'per charge' },
+    perUnit:          { kWh: 'per kWh', min: 'per minute', session: 'per charge' },
     dimension:        { ENERGY: 'Energy', TIME: 'Charging time', FLAT: 'Flat fee', PARKING_TIME: 'Parking time' },
     plusVat:          'plus VAT',
     vatIncluded:      vat => `incl. ${vat} % VAT`,
@@ -593,11 +593,16 @@ export function money(amount: number, currency: string, language: Language): str
     }
 }
 
-/** One price as a line: the amount somebody pays, its unit, and how VAT stands. */
+/**
+ * One price as a line: the amount somebody pays, its unit, and how VAT stands.
+ * Time is priced per minute, as AFIR Art. 5(4) has it shown, though OCPI
+ * names it per hour.
+ */
 export function priceLine(price: Price, tariff: Tariff, words: Vocabulary, language: Language): { amount: string; unit: string; note: string } {
 
-    const amount  = money(price.gross ?? price.price, tariff.currency, language);
-    const unit    = words.perUnit[price.unit] ?? price.unit;
+    const perHour = price.unit === 'h';
+    const amount  = money(perMinute(price.gross ?? price.price, perHour), tariff.currency, language);
+    const unit    = words.perUnit[perHour ? 'min' : price.unit] ?? price.unit;
 
     const notes: string[] = [];
 
@@ -629,10 +634,18 @@ export function receiptLine(line: SettlementLine, currency: string, words: Vocab
         quantity = `${line.quantity.toLocaleString(locale, { maximumFractionDigits: 3 })} kWh × ${money(line.unitPrice, currency, language)}`;
 
     else if (line.unit === 'h')
-        quantity = `${(line.quantity * 60).toLocaleString(locale, { maximumFractionDigits: 1 })} min × ${money(line.unitPrice, currency, language)}/h`;
+        quantity = `${(line.quantity * 60).toLocaleString(locale, { maximumFractionDigits: 1 })} min × ${money(perMinute(line.unitPrice, true), currency, language)}/min`;
 
     return { label, quantity, amount: money(line.gross, currency, language) };
 
+}
+
+/**
+ * A price per hour as one per minute, to four decimals at most - which is
+ * what money() writes; anything else as it is.
+ */
+export function perMinute(price: number, perHour: boolean): number {
+    return perHour ? Math.round(price / 60 * 10_000) / 10_000 : price;
 }
 
 /** A VAT rate as a receipt writes it: 19, 7, 5.5. */

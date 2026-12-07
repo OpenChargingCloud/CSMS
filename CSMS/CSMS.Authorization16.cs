@@ -69,6 +69,21 @@ namespace cloud.charging.open.CSMS
                                                   CancellationToken  CancellationToken)
         {
 
+            // The token a charge paid for on the payment page is started with:
+            // good at this station, for that charge alone, and no partner's
+            // to judge - nor to be kept long in the station's cache.
+            if (IsWebPaymentToken(Station, UID))
+            {
+
+                Log.Info($"The token of a charge paid for on the payment page was accepted at '{Station}'{What}.", "ocpp", "authorization", "station", "webpayment");
+
+                return new IdTagInfo(
+                           Status:      AuthorizationStatus.Accepted,
+                           ExpiryDate:  TimeProvider.GetUtcNow().Add(WebPaymentStartTimeout)
+                       );
+
+            }
+
             var (status, partner, why) = await AuthorizationOf(UID, CancellationToken);
 
             if (status == Status21.Accepted)

@@ -114,6 +114,12 @@ namespace cloud.charging.open.CSMS.Configuration
         public const           Double    MaximumHoldAmount      = 1000;
 
         /// <summary>
+        /// The most that may be held where the receipts name an issuer, and so
+        /// are invoices of a small amount (§ 33 UStDV).
+        /// </summary>
+        public const           Decimal   MaximumInvoicedHold    = 250m;
+
+        /// <summary>
         /// How long the payment provider is given, where the file says
         /// nothing.
         /// </summary>
@@ -306,6 +312,15 @@ namespace cloud.charging.open.CSMS.Configuration
             }
 
             #endregion
+
+            // A receipt is an invoice of a small amount up to 250 EUR gross
+            // only (§ 33 UStDV); more than that needs the buyer's name, which
+            // a page without a sign-in does not have.
+            if (issuer is not null && holdAmount > (Double) MaximumInvoicedHold)
+            {
+                Error = $"'{SectionName}.holdAmount' may be at most {MaximumInvoicedHold} where '{SectionName}.issuer' is set: a receipt of more is no invoice of a small amount (§ 33 UStDV).";
+                return false;
+            }
 
             Configuration = new WebPaymentsConfiguration(enabled, address, port, publicBaseURL, stations,
                                                          provider,

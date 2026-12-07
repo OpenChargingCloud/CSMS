@@ -153,6 +153,27 @@ namespace cloud.charging.open.CSMS.Tests
         }
 
         [Test]
+        public void AnInvoiceHoldsNoMoreThan250()
+        {
+
+            JObject Section(Double Hold, Boolean WithIssuer)
+            {
+                var json = new JObject(new JProperty("holdAmount", Hold));
+                if (WithIssuer)
+                    json["issuer"] = new JObject(new JProperty("name", "GraphDefined GmbH"), new JProperty("address", "Jena"));
+                return json;
+            }
+
+            Assert.That(WebPaymentsConfiguration.TryParse(Section(250, true),  out _, out var error), Is.True, error);
+            Assert.That(WebPaymentsConfiguration.TryParse(Section(251, true),  out _, out error),     Is.False);
+            Assert.That(error, Does.Contain("250"));
+
+            // Without an issuer the receipt is no invoice, and says so.
+            Assert.That(WebPaymentsConfiguration.TryParse(Section(500, false), out _, out error),     Is.True, error);
+
+        }
+
+        [Test]
         public void AnIssuerWithoutAnAddressIsRefused()
         {
 
@@ -313,7 +334,7 @@ namespace cloud.charging.open.CSMS.Tests
 
         #region (private) The station, its location and its price
 
-        protected Task StatusNotification(Int32 EVSEId, String Status)
+        protected virtual Task StatusNotification(Int32 EVSEId, String Status)
 
             => SendToTheCSMS(new JArray(2, Guid.NewGuid().ToString(), "StatusNotification", new JObject(
                                  new JProperty("timestamp",        DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")),
@@ -526,6 +547,42 @@ namespace cloud.charging.open.CSMS.Tests
         {
 
             await AtTheLocation();
+
+            using var phone = Phone();
+
+            var (_, body) = await Check(phone, PayId, "1", Code(Now));
+
+            Assert.That(body, Is.EqualTo("""{"ok":false,"reason":"noPrice"}"""));
+
+        }
+
+        #endregion
+
+        #region NothingIsSoldWithoutAPricePerKWh()
+
+        /// <summary>
+        /// A tariff of time alone has no Arbeitspreis (PAngV § 14), and AFIR
+        /// wants one per kWh at 50 kW and more: it sells nothing.
+        /// </summary>
+        [Test]
+        public async Task NothingIsSoldWithoutAPricePerKWh()
+        {
+
+            await AtTheLocation();
+
+            var added = await StationsAtLocations.Of(CSMS).CommonAPI.AddTariff(
+                                  new V.Tariff(
+                                      CSMS.PartyId.CountryCode,
+                                      CSMS.PartyId.PartyId,
+                                      Tariff_Id.Parse(TariffId),
+                                      Currency.EUR,
+                                      [ new V.TariffElement(new V.PriceComponent(TariffDimension.TIME, 6m, 19m)) ],
+                                      V.TaxIncluded.Yes,
+                                      TariffType.AD_HOC_PAYMENT
+                                  )
+                              );
+
+            Assert.That(added.IsSuccess, Is.True, added.ErrorResponse);
 
             using var phone = Phone();
 

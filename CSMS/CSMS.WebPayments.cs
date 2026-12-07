@@ -573,6 +573,15 @@ namespace cloud.charging.open.CSMS
                 return WebPaymentReasons.NoPrice;
             }
 
+            // Without a price per kWh there is no Arbeitspreis to show (PAngV
+            // § 14), and at 50 kW and more no price AFIR Art. 5(4) allows:
+            // see section 12 of docs/WebPayment-Concept.md in CSMSCLI.
+            if (!tariff.TariffElements.Any(element => element.PriceComponents.Any(price => price.Type == TariffDimension.ENERGY)))
+            {
+                Log.Warning($"The payment page sells nothing at the EVSE {EVSEId} of {Station}: its ad hoc tariff '{tariff.Id}' has no price per kWh.", "webpayment", "tariffs");
+                return WebPaymentReasons.NoPrice;
+            }
+
             var timeZone = TimeZoneOf(location);
 
             View = new JObject(

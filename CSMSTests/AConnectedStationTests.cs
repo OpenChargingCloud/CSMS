@@ -73,6 +73,12 @@ namespace cloud.charging.open.CSMS.Tests
         /// </summary>
         protected Func<String, JObject, Int32, JArray[]>  OnCall  = (action, payload, n) => [];
 
+        /// <summary>
+        /// What the CSMS answered the station's own CALLs, by their id - for
+        /// <see cref="AskTheCSMS"/>.
+        /// </summary>
+        private readonly ConcurrentDictionary<String, JArray>  answersOfTheCSMS  = new();
+
         #endregion
 
         #region (protected virtual) Subprotocol
@@ -125,6 +131,7 @@ namespace cloud.charging.open.CSMS.Tests
             stop    = new CancellationTokenSource();
             OnCall  = (action, payload, n) => [];
             Calls.Clear();
+            answersOfTheCSMS.Clear();
 
             Assert.That(CSMS.WebSocketLogins.TrySetPasswordAuthentication(User_Id.Parse("cs001"), ThePassword, null, null, out var error), Is.True, error);
 
@@ -194,7 +201,10 @@ namespace cloud.charging.open.CSMS.Tests
 
                 // A response to one of the station's own CALLs.
                 if (frame[0]!.Value<Int32>() != 2)
+                {
+                    answersOfTheCSMS[frame[1]!.Value<String>()!] = frame;
                     continue;
+                }
 
                 Calls.Enqueue(frame);
 
@@ -224,6 +234,39 @@ namespace cloud.charging.open.CSMS.Tests
         protected Task SendToTheCSMS(JArray Frame)
 
             => Send(Frame.ToString(Newtonsoft.Json.Formatting.None));
+
+        #endregion
+
+        #region (protected) AskTheCSMS(Frame)
+
+        /// <summary>
+        /// A CALL of the station's own, and what the CSMS answered it: the
+        /// CALLRESULT or CALLERROR, as a frame.
+        /// </summary>
+        /// <param name="Frame">The frame, as OCPP-J writes it.</param>
+        protected async Task<JArray> AskTheCSMS(JArray Frame)
+        {
+
+            var id     = Frame[1]!.Value<String>()!;
+            var until  = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(30);
+
+            await SendToTheCSMS(Frame);
+
+            JArray? answer;
+
+            while (!answersOfTheCSMS.TryRemove(id, out answer))
+            {
+
+                if (DateTimeOffset.UtcNow > until)
+                    throw new TimeoutException($"The CSMS never answered the {Frame[2]} {id}.");
+
+                await Task.Delay(20);
+
+            }
+
+            return answer;
+
+        }
 
         #endregion
 

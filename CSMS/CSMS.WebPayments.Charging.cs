@@ -67,8 +67,8 @@ namespace cloud.charging.open.CSMS
     /// There is no sign-in, and the session id alone only shows how it goes.
     /// </para>
     /// <para>
-    /// <b>OCPP 2.1 only, for now.</b> A station of OCPP 1.6 shows its price,
-    /// and the page says paying is not possible there (phase 4).
+    /// <b>OCPP 1.6 too.</b> The same session, in the messages of OCPP 1.6 -
+    /// see CSMS.WebPayments16.cs (phase 4).
     /// </para>
     /// </remarks>
     public partial class CSMS
@@ -134,6 +134,8 @@ namespace cloud.charging.open.CSMS
 
             };
 
+            BuildWebPaymentTransactions16();
+
         }
 
         #endregion
@@ -174,7 +176,7 @@ namespace cloud.charging.open.CSMS
                                     String             Currency)
         {
 
-            var available = payProvider is not null && !SpeaksOCPP16(Station.Station);
+            var available = payProvider is not null;
 
             var json = new JObject(new JProperty("available", available));
 
@@ -248,7 +250,7 @@ namespace cloud.charging.open.CSMS
             if (station is null)
                 return (WebPaymentAnswer.Refused(WebPaymentReasons.Gone), null);
 
-            if (payProvider is null || SpeaksOCPP16(station.Station))
+            if (payProvider is null)
                 return (WebPaymentAnswer.Refused(WebPaymentReasons.NoPayment), null);
 
             // Everything the view was sold on, once more: a minute may have
@@ -355,56 +357,37 @@ namespace cloud.charging.open.CSMS
                 session.State           = WebPaymentState.Starting;
                 session.StartRequested  = TimeProvider.GetUtcNow();
                 session.RemoteStartId   = (UInt64) RandomNumberGenerator.GetInt32(1, Int32.MaxValue);
-                session.IdToken         = "WP" + Convert.ToHexString(RandomNumberGenerator.GetBytes(10));
+                // 20 characters: as long as an idTag of OCPP 1.6 may be.
+                session.IdToken         = "WP" + Convert.ToHexString(RandomNumberGenerator.GetBytes(9));
 
                 SaveWebPayments();
 
             }
 
-            try
+            var (accepted, transactionId, why) = SpeaksOCPP16(NetworkingNode_Id.Parse(session.Station))
+                                                     ? await RemoteStart16(session)
+                                                     : await RemoteStart21(session);
+
+            if (accepted)
             {
 
-                var response = await csms01.OCPP.OUT.RequestStartTransaction(
-                                         new OCPPv2_1_CSMS.RequestStartTransactionRequest(
-                                             SourceRouting.To(NetworkingNode_Id.Parse(session.Station)),
-                                             OCPPv2_1.RemoteStart_Id.Parse(session.RemoteStartId!.Value),
-                                             new OCPPv2_1.IdToken(session.IdToken!, OCPPv2_1.IdTokenType.Central),
-                                             OCPPv2_1.EVSE_Id.Parse(session.EVSEId),
-                                             TransactionLimits:  new OCPPv2_1.TransactionLimits(MaxCost: session.HoldAmount),
-                                             RequestTimeout:     WebPaymentRequestTimeout,
-                                             NetworkPath:        FromThisCSMS
-                                         )
-                                     );
-
-                if (response.Result.ResultCode == OCPPResultCode.OK &&
-                    response.Status == OCPPv2_1.RequestStartStopStatus.Accepted)
+                lock (payLock)
                 {
 
-                    lock (payLock)
-                    {
+                    if (transactionId is not null && session.TransactionId is null)
+                        session.TransactionId = transactionId;
 
-                        if (response.TransactionId.HasValue && session.TransactionId is null)
-                            session.TransactionId = response.TransactionId.Value.ToString();
-
-                        SaveWebPayments();
-
-                    }
-
-                    Log.Info($"The station {session.Station} accepted to start the charge paid for at its EVSE {session.EVSEId}.", "webpayment", "ocpp");
-
-                    return session;
+                    SaveWebPayments();
 
                 }
 
-                Log.Notice($"The station {session.Station} did not start the charge paid for at its EVSE {session.EVSEId}: " +
-                           (response.Result.ResultCode == OCPPResultCode.OK ? response.Status.ToString() : WhyNot(response.Result)) + ".",
-                           "webpayment", "ocpp");
+                Log.Info($"The station {session.Station} accepted to start the charge paid for at its EVSE {session.EVSEId}.", "webpayment", "ocpp");
+
+                return session;
 
             }
-            catch (Exception e)
-            {
-                Log.Notice($"The station {session.Station} could not be asked to start the charge paid for at its EVSE {session.EVSEId}: {e.Message}", "webpayment", "ocpp");
-            }
+
+            Log.Notice($"The station {session.Station} did not start the charge paid for at its EVSE {session.EVSEId}: {why}", "webpayment", "ocpp");
 
             await FailWebPayment(session, WebPaymentFailures.Refused, TellTheStation: true);
 
@@ -551,48 +534,29 @@ namespace cloud.charging.open.CSMS
             if (!IsConnected(session.Station))
                 return WebPaymentAnswer.Refused(WebPaymentReasons.Offline);
 
-            try
+            var (accepted, why) = await RemoteStop(session);
+
+            if (accepted)
             {
 
-                var response = await csms01.OCPP.OUT.RequestStopTransaction(
-                                         new OCPPv2_1_CSMS.RequestStopTransactionRequest(
-                                             SourceRouting.To(NetworkingNode_Id.Parse(session.Station)),
-                                             OCPPv2_1.Transaction_Id.Parse(session.TransactionId),
-                                             RequestTimeout:  WebPaymentRequestTimeout,
-                                             NetworkPath:     FromThisCSMS
-                                         )
-                                     );
-
-                if (response.Result.ResultCode == OCPPResultCode.OK &&
-                    response.Status == OCPPv2_1.RequestStartStopStatus.Accepted)
+                lock (payLock)
                 {
 
-                    lock (payLock)
+                    if (session.State is WebPaymentState.Charging or WebPaymentState.Starting)
                     {
-
-                        if (session.State is WebPaymentState.Charging or WebPaymentState.Starting)
-                        {
-                            session.State = WebPaymentState.Stopping;
-                            SaveWebPayments();
-                        }
-
+                        session.State = WebPaymentState.Stopping;
+                        SaveWebPayments();
                     }
-
-                    Log.Info($"The charge paid for at the EVSE {session.EVSEId} of {session.Station} is being stopped from the payment page.", "webpayment", "ocpp");
-
-                    return KeptView(session, now);
 
                 }
 
-                Log.Notice($"The station {session.Station} did not stop the charge paid for at its EVSE {session.EVSEId}: " +
-                           (response.Result.ResultCode == OCPPResultCode.OK ? response.Status.ToString() : WhyNot(response.Result)) + ".",
-                           "webpayment", "ocpp");
+                Log.Info($"The charge paid for at the EVSE {session.EVSEId} of {session.Station} is being stopped from the payment page.", "webpayment", "ocpp");
+
+                return KeptView(session, now);
 
             }
-            catch (Exception e)
-            {
-                Log.Notice($"The station {session.Station} could not be asked to stop the charge paid for at its EVSE {session.EVSEId}: {e.Message}", "webpayment", "ocpp");
-            }
+
+            Log.Notice($"The station {session.Station} did not stop the charge paid for at its EVSE {session.EVSEId}: {why}", "webpayment", "ocpp");
 
             return WebPaymentAnswer.Refused(WebPaymentReasons.NotNow);
 
@@ -644,7 +608,7 @@ namespace cloud.charging.open.CSMS
         /// A TransactionEvent: where it is of a charge paid for on the page,
         /// how the charge goes.
         /// </summary>
-        private async Task TransactionEventOfAWebPayment(OCPPv2_1.CS.TransactionEventRequest Request)
+        private Task TransactionEventOfAWebPayment(OCPPv2_1.CS.TransactionEventRequest Request)
         {
 
             var station        = Request.NetworkPath.Source.ToString();
@@ -664,88 +628,144 @@ namespace cloud.charging.open.CSMS
                                    (remoteStartId.HasValue && candidate.RemoteStartId == remoteStartId.Value.Value)));
 
                 if (session is null)
-                    return;
+                    return Task.CompletedTask;
 
                 session.TransactionId ??= transactionId;
-                session.Started       ??= Request.Timestamp;
 
-                foreach (var (at, reading) in EnergyReadingsOf(Request))
+                var ending        = Request.EventType == OCPPv2_1.TransactionEvents.Ended;
+                var tooExpensive  = Progressed(session, Request.Timestamp, EnergyReadingsOf(Request), ChargingOf(Request), ending);
+
+                if (ending)
                 {
-
-                    session.MeterStartWh ??= reading;
-
-                    if (reading - session.MeterStartWh.Value > session.EnergyWh)
-                        session.EnergyWh = reading - session.MeterStartWh.Value;
-
-                    session.AddSample(new ChargeSample(at, Math.Max(0, reading - session.MeterStartWh.Value), null));
-
-                }
-
-                // Whether the car takes energy, from now on: what tells
-                // charging from parking.
-                if (ChargingOf(Request) is Boolean charging)
-                    session.AddSample(new ChargeSample(Request.Timestamp, session.EnergyWh, charging));
-
-                if (Request.EventType == OCPPv2_1.TransactionEvents.Ended)
-                {
-
-                    session.State          = WebPaymentState.Ended;
-                    session.Started      ??= Request.Timestamp;
-                    session.Ended          = Request.Timestamp;
-                    session.StoppedReason  = Request.TransactionInfo.StoppedReason?.ToString();
-
-                    var settlement         = session.Settle(Request.Timestamp);
-
-                    session.Settlement     = settlement?.ToJSON();
-                    session.Cost           = settlement?.Gross ?? CostOf(session, Request.Timestamp);
-                    session.Captured       = Math.Min(session.Cost.Value, session.HoldAmount ?? session.Cost.Value);
-                    session.CaptureState   = WebPaymentCaptures.Pending;
-                    session.NextCaptureAt  = TimeProvider.GetUtcNow();
-                    session.Capturing      = true;
-                    session.ValidUntil     = TimeProvider.GetUtcNow() + KeepEndedWebPaymentsFor;
-
+                    EndedAt(session, Request.Timestamp, Request.TransactionInfo.StoppedReason?.ToString());
                     ended = session;
-
                 }
 
-                else
-                {
-
-                    if (session.State == WebPaymentState.Starting)
-                        session.State = WebPaymentState.Charging;
-
-                    // What was held is spent: stopped once, by the CSMS - the
-                    // station was given the same limit, should it not listen.
-                    if (!session.LimitReached                                   &&
-                        session.HoldAmount is Decimal held                      &&
-                        session.State is WebPaymentState.Charging               &&
-                        CostSoFar(session, Request.Timestamp) >= held)
-                    {
-                        session.LimitReached = true;
-                        tooMuch = session;
-                    }
-
-                }
+                else if (tooExpensive)
+                    tooMuch = session;
 
                 SaveWebPayments();
 
             }
 
-            if (tooMuch is not null)
+            return AfterwardsOf(tooMuch, ended);
+
+        }
+
+        #endregion
+
+        #region (private) Progressed(Session, At, Readings, Charging, Ending)
+
+        /// <summary>
+        /// What a station said of a charge paid for on the page - in whichever
+        /// version of OCPP it said it: the readings of its meter, in Wh, and
+        /// whether the car takes energy from then on. True where it now cost
+        /// what was held, for the first time - never of the message that says
+        /// it ended. Called under the lock.
+        /// </summary>
+        private Boolean Progressed(WebPaymentSession                                Session,
+                                   DateTimeOffset                                   At,
+                                   IEnumerable<(DateTimeOffset At, Decimal Wh)>     Readings,
+                                   Boolean?                                         Charging,
+                                   Boolean                                          Ending = false)
+        {
+
+            Session.Started ??= At;
+
+            foreach (var (at, reading) in Readings)
             {
-                Log.Notice($"The charge paid for at the EVSE {tooMuch.EVSEId} of {tooMuch.Station} cost what was held, {tooMuch.HoldAmount} {tooMuch.Currency}, and is stopped.", "webpayment");
+
+                Session.MeterStartWh ??= reading;
+
+                if (reading - Session.MeterStartWh.Value > Session.EnergyWh)
+                    Session.EnergyWh = reading - Session.MeterStartWh.Value;
+
+                Session.AddSample(new ChargeSample(at, Math.Max(0, reading - Session.MeterStartWh.Value), null));
+
+            }
+
+            // Whether the car takes energy, from now on: what tells charging
+            // from parking.
+            if (Charging is Boolean charging)
+                Session.AddSample(new ChargeSample(At, Session.EnergyWh, charging));
+
+            if (Session.State == WebPaymentState.Starting)
+                Session.State = WebPaymentState.Charging;
+
+            // What was held is spent: stopped once, by the CSMS - a station of
+            // OCPP 2.1 was given the same limit, should it not listen; one of
+            // OCPP 1.6 has no such thing.
+            if (!Ending                                    &&
+                !Session.LimitReached                      &&
+                Session.HoldAmount is Decimal held         &&
+                Session.State is WebPaymentState.Charging  &&
+                CostSoFar(Session, At) >= held)
+            {
+                Session.LimitReached = true;
+                return true;
+            }
+
+            return false;
+
+        }
+
+        #endregion
+
+        #region (private) EndedAt(Session, At, StoppedReason)
+
+        /// <summary>
+        /// The station says the charge ended: what it cost, by its settlement,
+        /// and what is to be taken. Called under the lock.
+        /// </summary>
+        private void EndedAt(WebPaymentSession  Session,
+                             DateTimeOffset     At,
+                             String?            StoppedReason)
+        {
+
+            Session.State          = WebPaymentState.Ended;
+            Session.Started      ??= At;
+            Session.Ended          = At;
+            Session.StoppedReason  = StoppedReason;
+
+            var settlement         = Session.Settle(At);
+
+            Session.Settlement     = settlement?.ToJSON();
+            Session.Cost           = settlement?.Gross ?? CostOf(Session, At);
+            Session.Captured       = Math.Min(Session.Cost.Value, Session.HoldAmount ?? Session.Cost.Value);
+            Session.CaptureState   = WebPaymentCaptures.Pending;
+            Session.NextCaptureAt  = TimeProvider.GetUtcNow();
+            Session.Capturing      = true;
+            Session.ValidUntil     = TimeProvider.GetUtcNow() + KeepEndedWebPaymentsFor;
+
+        }
+
+        #endregion
+
+        #region (private) AfterwardsOf(TooMuch, Ended)
+
+        /// <summary>
+        /// What follows what a station said, once the lock is let go of: a
+        /// charge that cost what was held is stopped, one that ended is paid.
+        /// </summary>
+        private async Task AfterwardsOf(WebPaymentSession?  TooMuch,
+                                        WebPaymentSession?  Ended)
+        {
+
+            if (TooMuch is not null)
+            {
+                Log.Notice($"The charge paid for at the EVSE {TooMuch.EVSEId} of {TooMuch.Station} cost what was held, {TooMuch.HoldAmount} {TooMuch.Currency}, and is stopped.", "webpayment");
 
                 // Not awaited: the station's answer comes over the connection
                 // whose message is being handled here.
-                _ = Task.Run(() => StopForTheLimit(tooMuch));
+                _ = Task.Run(() => StopForTheLimit(TooMuch));
             }
 
-            if (ended is null)
+            if (Ended is null)
                 return;
 
-            Log.Info($"The charge paid for at the EVSE {ended.EVSEId} of {ended.Station} ended: {ended.EnergyWh / 1000m:0.###} kWh, {ended.Cost:0.00} {ended.Currency}.", "webpayment");
+            Log.Info($"The charge paid for at the EVSE {Ended.EVSEId} of {Ended.Station} ended: {Ended.EnergyWh / 1000m:0.###} kWh, {Ended.Cost:0.00} {Ended.Currency}.", "webpayment");
 
-            await CaptureWebPayment(ended);
+            await CaptureWebPayment(Ended);
 
         }
 
@@ -895,6 +915,9 @@ namespace cloud.charging.open.CSMS
             if (!IsConnected(Session.Station))
                 return false;
 
+            if (SpeaksOCPP16(NetworkingNode_Id.Parse(Session.Station)))
+                return await NotifyWebPaymentStarted16(Session);
+
             try
             {
 
@@ -972,15 +995,19 @@ namespace cloud.charging.open.CSMS
             {
                 try
                 {
-                    await csms01.OCPP.OUT.DataTransfer(
-                              new OCPPv2_1_CSMS.NotifyWebPaymentFailedRequest(
-                                  SourceRouting.To(NetworkingNode_Id.Parse(Session.Station)),
-                                  OCPPv2_1.EVSE_Id.Parse(Session.EVSEId),
-                                  I18NString.Create(Failure),
-                                  RequestTimeout:  WebPaymentRequestTimeout,
-                                  NetworkPath:     FromThisCSMS
-                              )
-                          );
+                    if (SpeaksOCPP16(NetworkingNode_Id.Parse(Session.Station)))
+                        await NotifyWebPaymentFailed16(Session, Failure);
+
+                    else
+                        await csms01.OCPP.OUT.DataTransfer(
+                                  new OCPPv2_1_CSMS.NotifyWebPaymentFailedRequest(
+                                      SourceRouting.To(NetworkingNode_Id.Parse(Session.Station)),
+                                      OCPPv2_1.EVSE_Id.Parse(Session.EVSEId),
+                                      I18NString.Create(Failure),
+                                      RequestTimeout:  WebPaymentRequestTimeout,
+                                      NetworkPath:     FromThisCSMS
+                                  )
+                              );
                 }
                 catch (Exception e)
                 {
@@ -1003,43 +1030,106 @@ namespace cloud.charging.open.CSMS
             if (Session.TransactionId is null || !IsConnected(Session.Station))
                 return;
 
+            var (accepted, why) = await RemoteStop(Session);
+
+            if (accepted)
+            {
+
+                lock (payLock)
+                {
+                    if (Session.State == WebPaymentState.Charging)
+                    {
+                        Session.State = WebPaymentState.Stopping;
+                        SaveWebPayments();
+                    }
+                }
+
+                return;
+
+            }
+
+            Log.Notice($"The station {Session.Station} did not stop the charge at its EVSE {Session.EVSEId} that cost what was held: {why}", "webpayment", "ocpp");
+
+        }
+
+        #endregion
+
+        #region (private) RemoteStart21(Session) / RemoteStop(Session) / RemoteStop21(Session)
+
+        /// <summary>
+        /// Ask a station of OCPP 2.1 to start the charge paid for, with the
+        /// limit of what was held - and whether it said yes, under which
+        /// transaction, or why not.
+        /// </summary>
+        private async Task<(Boolean Accepted, String? TransactionId, String Why)> RemoteStart21(WebPaymentSession Session)
+        {
+
+            try
+            {
+
+                var response = await csms01.OCPP.OUT.RequestStartTransaction(
+                                         new OCPPv2_1_CSMS.RequestStartTransactionRequest(
+                                             SourceRouting.To(NetworkingNode_Id.Parse(Session.Station)),
+                                             OCPPv2_1.RemoteStart_Id.Parse(Session.RemoteStartId!.Value),
+                                             new OCPPv2_1.IdToken(Session.IdToken!, OCPPv2_1.IdTokenType.Central),
+                                             OCPPv2_1.EVSE_Id.Parse(Session.EVSEId),
+                                             TransactionLimits:  new OCPPv2_1.TransactionLimits(MaxCost: Session.HoldAmount),
+                                             RequestTimeout:     WebPaymentRequestTimeout,
+                                             NetworkPath:        FromThisCSMS
+                                         )
+                                     );
+
+                if (response.Result.ResultCode != OCPPResultCode.OK)
+                    return (false, null, WhyNot(response.Result) + ".");
+
+                return response.Status == OCPPv2_1.RequestStartStopStatus.Accepted
+                           ? (true,  response.TransactionId?.ToString(), "")
+                           : (false, null,                               response.Status + ".");
+
+            }
+            catch (Exception e)
+            {
+                return (false, null, "it could not be asked: " + e.Message);
+            }
+
+        }
+
+        /// <summary>
+        /// Ask the station to end a charge paid for, in its version of OCPP -
+        /// and whether it said yes, or why not.
+        /// </summary>
+        private Task<(Boolean Accepted, String Why)> RemoteStop(WebPaymentSession Session)
+
+            => SpeaksOCPP16(NetworkingNode_Id.Parse(Session.Station))
+                   ? RemoteStop16(Session)
+                   : RemoteStop21(Session);
+
+        private async Task<(Boolean Accepted, String Why)> RemoteStop21(WebPaymentSession Session)
+        {
+
             try
             {
 
                 var response = await csms01.OCPP.OUT.RequestStopTransaction(
                                          new OCPPv2_1_CSMS.RequestStopTransactionRequest(
                                              SourceRouting.To(NetworkingNode_Id.Parse(Session.Station)),
-                                             OCPPv2_1.Transaction_Id.Parse(Session.TransactionId),
+                                             OCPPv2_1.Transaction_Id.Parse(Session.TransactionId!),
                                              RequestTimeout:  WebPaymentRequestTimeout,
                                              NetworkPath:     FromThisCSMS
                                          )
                                      );
 
-                if (response.Result.ResultCode == OCPPResultCode.OK &&
-                    response.Status == OCPPv2_1.RequestStartStopStatus.Accepted)
-                {
+                if (response.Result.ResultCode != OCPPResultCode.OK)
+                    return (false, WhyNot(response.Result) + ".");
 
-                    lock (payLock)
-                    {
-                        if (Session.State == WebPaymentState.Charging)
-                        {
-                            Session.State = WebPaymentState.Stopping;
-                            SaveWebPayments();
-                        }
-                    }
-
-                    return;
-
-                }
-
-                Log.Notice($"The station {Session.Station} did not stop the charge at its EVSE {Session.EVSEId} that cost what was held: " +
-                           (response.Result.ResultCode == OCPPResultCode.OK ? response.Status.ToString() : WhyNot(response.Result)) + ".",
-                           "webpayment", "ocpp");
+                return response.Status == OCPPv2_1.RequestStartStopStatus.Accepted
+                           ? (true,  "")
+                           : (false, response.Status + ".");
 
             }
             catch (Exception e)
             {
-                Log.Notice($"The station {Session.Station} could not be asked to stop the charge at its EVSE {Session.EVSEId} that cost what was held: {e.Message}", "webpayment", "ocpp");
+                return (false, "it could not be asked: " + e.Message);
             }
 
         }

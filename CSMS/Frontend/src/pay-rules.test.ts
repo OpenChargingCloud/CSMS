@@ -16,6 +16,7 @@ import { addressAfter,
          conditionsOf,
          languageOf,
          money,
+         perMinute,
          priceLine,
          rateOf,
          receiptLine,
@@ -211,7 +212,7 @@ describe('the receipt', () => {
     it('counts time in minutes, step sizes included', () => {
         const line = receiptLine({ ...energy, dimension: 'PARKING_TIME', unit: 'h', quantity: 0.75, used: 0.7, unitPrice: 6, gross: 4.5 }, 'EUR', vocabularyOf('en'), 'en');
         assert.equal(line.label, 'Parking time');
-        assert.match(line.quantity, /^45 min × €6\.00\/h$/);
+        assert.match(line.quantity, /^45 min × €0\.10\/min$/);
     });
 
     it('names a fee once a charge, and the least and most a tariff costs, without a quantity', () => {
@@ -232,6 +233,24 @@ describe('the receipt', () => {
         for (const language of [ 'de', 'en' ] as const)
             for (const state of [ 'pending', 'captured', 'released', 'failed' ] as const)
                 assert.ok(vocabularyOf(language).captureStates[state]);
+    });
+
+});
+
+
+describe('time is priced per minute', () => {
+
+    it('turns the hourly price of OCPI into one per minute', () => {
+        assert.equal(perMinute(6,    true),  0.1);
+        assert.equal(perMinute(2.5,  true),  0.0417);
+        assert.equal(perMinute(0.49, false), 0.49);
+    });
+
+    it('says so on the price line', () => {
+        const price: Price = { dimension: 'TIME', unit: 'h', price: 5.04, vat: 19, gross: 6, stepSize: 60, conditional: false };
+        const line  = priceLine(price, tariff, vocabularyOf('de'), 'de');
+        assert.match(line.amount, /^0,10\s€$/);
+        assert.equal(line.unit,   'pro Minute');
     });
 
 });
