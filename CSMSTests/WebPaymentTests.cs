@@ -778,6 +778,7 @@ namespace cloud.charging.open.CSMS.Tests
                                                                                   : new JObject(new JProperty("status", Start))) ],
                          "RequestStopTransaction"   => [ new JArray(3, "{id}", new JObject(new JProperty("status", "Accepted"))) ],
                          "DataTransfer"             => [ new JArray(3, "{id}", new JObject(new JProperty("status", "Accepted"))) ],
+                         "SetDefaultTariff"         => [ new JArray(3, "{id}", new JObject(new JProperty("status", "Accepted"))) ],
                          _                          => []
                      };
 

@@ -320,6 +320,7 @@ namespace cloud.charging.open.CSMS
                 paySessions[kept.Id] = kept;
 
             BuildWebPaymentTransactions();
+            BuildDefaultTariffs();
 
             var server = new HTTPServer(
                              IPAddress:       address,
@@ -426,6 +427,7 @@ namespace cloud.charging.open.CSMS
                                         StatusType         Status)
         {
             evseStatuses[(Station.ToString(), EVSEId)] = Status;
+            GiveDefaultTariffLater(Station, EVSEId);
         }
 
         #endregion
