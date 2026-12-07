@@ -575,9 +575,23 @@ is online again: in OCPP 2.1 from the `TransactionEvent`, its idToken of the
 type `ChargingTicket` - the ticket's id, 32 hexadecimal characters, lower case -,
 the EMSP in its `additionalInfo` (`{"additionalIdToken": "DE*GDF", "type":
 "EMSP"}`), the ticket and the start request in its `customData`; in OCPP 1.6
-from the `StartTransaction`, whose idTag is the first 20 characters of the id.
-Every such transaction is kept in `charging-tickets/ticket-uses.json` beside
-the configuration file, with its evidence, for 90 days after it ended.
+from the `StartTransaction`, whose idTag names the EMSP and the ticket in full,
+`DE*GDF*` and the 32 characters of its id, or is the first 20 characters of
+the id. Every such transaction is kept in `charging-tickets/ticket-uses.json`
+beside the configuration file, with its evidence, for 90 days after it ended.
+
+- **The idTag of OCPP 1.6 that names the ticket in full** is 39 characters
+  long, longer than the `CiString20` of OCPP 1.6 - on purpose: with the first
+  20 characters alone, the first start of a ticket in OCPP 1.6 is no ticket's
+  to the CSMS, and has no EMSP. Case does not matter. A station asks of it as
+  of any card, and is told `Accepted` where no roaming partner took it as its
+  card - the station checked the ticket, the CSMS has nothing to check it
+  with -, but `Blocked` where it asks with `Authorize` and the ticket was
+  started on already, elsewhere or here and ended; the transaction the ticket
+  started at this station, while it runs, is not counted, as the ticket is
+  shown again to stop it. A `StartTransaction` with it is `Accepted` whatever,
+  as the station started already. Either answer expires at once, so that the
+  station does not keep the ticket in its cache.
 
 - **Section 10.9, a ticket started on twice.** One ticket in two transactions -
   at two stations, both offline - means its key was copied. The CSMS says so

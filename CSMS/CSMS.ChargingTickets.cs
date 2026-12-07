@@ -18,6 +18,7 @@
 #region Usings
 
 using System.Text;
+using System.Collections.Concurrent;
 
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -77,8 +78,20 @@ namespace cloud.charging.open.CSMS
     /// CSMS hears of it once the station is online again, from the
     /// TransactionEvent of OCPP 2.1 - the idToken of the type ChargingTicket,
     /// the EMSP in its additionalInfo, the ticket and the start request in its
-    /// customData - or from the StartTransaction of OCPP 1.6, whose idTag is
-    /// the first 20 characters of the ticket's id.
+    /// customData - or from the StartTransaction of OCPP 1.6, whose idTag
+    /// names the EMSP and the ticket in full, "DE*GDF*" and the 32 characters
+    /// of its id - longer than OCPP 1.6 allows, on purpose -, or is the first
+    /// 20 characters of the ticket's id.
+    /// </para>
+    /// <para>
+    /// A station of OCPP 1.6 asks this CSMS of the idTag that names a ticket in
+    /// full as of any card: it is accepted where no roaming partner took it as
+    /// its card - the station checked the ticket, and this CSMS has nothing to
+    /// check it with -, but turned away ("Blocked") where the station asks
+    /// before it starts and the ticket was started on already; and never for
+    /// longer than the answer, so that the station asks again. A
+    /// StartTransaction with it is accepted whatever: the station started on
+    /// it already.
     /// </para>
     /// <para>
     /// One ticket, one charge: a station does not start on a ticket twice. Two
@@ -151,7 +164,15 @@ namespace cloud.charging.open.CSMS
             TimeSpan.FromHours(6)
         ];
 
+        /// <summary>
+        /// How long a StartTransaction of OCPP 1.6 accepted as a charging
+        /// ticket's is remembered as such until it is answered: for longer than
+        /// a station takes to read the answer.
+        /// </summary>
+        private static readonly TimeSpan  TicketStartsKeptFor16  = TimeSpan.FromMinutes(10);
+
         private readonly Dictionary<String, TicketUse>  ticketUses     = [];
+        private readonly ConcurrentDictionary<String, DateTimeOffset>  ticketStarts16  = new();
         private readonly Object                         ticketLock     = new();
         private          TicketUseStore?                ticketStore;
         private          ITimer?                        ticketSweep;
@@ -501,35 +522,127 @@ namespace cloud.charging.open.CSMS
 
         #endregion
 
+        #region (private) TicketIdTagInfo16(Station, EMSP, TicketId, What, ForAStart)
+
+        /// <summary>
+        /// What a station of OCPP 1.6 is told of an idTag that names a charging
+        /// ticket in full, which no roaming partner took as its card: accepted
+        /// - the station checked the ticket, and started on it, or will -, but
+        /// turned away where it asks before it starts and the ticket was
+        /// started on already: elsewhere, or here and ended. A transaction of
+        /// this station with it that did not end is the one the ticket is shown
+        /// again to stop. Never kept in the station's cache.
+        /// </summary>
+        private OCPPv1_6.IdTagInfo TicketIdTagInfo16(String   Station,
+                                                     String   EMSP,
+                                                     String   TicketId,
+                                                     String   What,
+                                                     Boolean  ForAStart)
+        {
+
+            var shortId  = TicketIds.ShortOf(TicketId);
+            var now      = TimeProvider.GetUtcNow();
+
+            String[] startedIn;
+
+            lock (ticketLock)
+                startedIn = [.. ticketUses.Values.
+                                    Where  (use => use.ShortId == shortId &&
+                                                   !(use.Station == Station && use.Ended is null)).
+                                    OrderBy(use => use.Seen).
+                                    Select (use => use.Key)];
+
+            if (!ForAStart && startedIn.Length > 0)
+            {
+
+                Log.Warning($"The charging ticket {TicketIds.Masked(TicketId)} of {EMSP} at '{Station}' was turned away: it was started on already, in {String.Join(", ", startedIn)}.",
+                            "tickets", "authorization", "station");
+
+                return new OCPPv1_6.IdTagInfo(
+                           Status:      OCPPv1_6.AuthorizationStatus.Blocked,
+                           ExpiryDate:  now
+                       );
+
+            }
+
+            Log.Info($"The charging ticket {TicketIds.Masked(TicketId)} of {EMSP} at '{Station}' was accepted{What}" +
+                     (startedIn.Length > 0 ? $", started on already in {String.Join(", ", startedIn)}" : "") + ".",
+                     "tickets", "authorization", "station");
+
+            return new OCPPv1_6.IdTagInfo(
+                       Status:      OCPPv1_6.AuthorizationStatus.Accepted,
+                       ExpiryDate:  now
+                   );
+
+        }
+
+        #endregion
+
+        #region (private) StartedWithATicket16(Station, TransactionId)
+
+        /// <summary>
+        /// A StartTransaction of OCPP 1.6 accepted as a charging ticket's - not
+        /// as a partner's card -, remembered until it is answered.
+        /// </summary>
+        private void StartedWithATicket16(String  Station,
+                                          String  TransactionId)
+        {
+
+            var now = TimeProvider.GetUtcNow();
+
+            // Those whose answer was never sent - the station went - are let go.
+            foreach (var old in ticketStarts16.Where(start => now - start.Value > TicketStartsKeptFor16).ToArray())
+                ticketStarts16.TryRemove(old.Key, out _);
+
+            ticketStarts16[TicketUse.KeyOf(Station, TransactionId)] = now;
+
+        }
+
+        #endregion
+
         #region (private) TicketStartTransaction16(Request, Response)
 
         /// <summary>
-        /// A StartTransaction of OCPP 1.6 whose idTag may be the first 20
-        /// characters of a ticket's id: kept, and a ticket's where a full id
-        /// this CSMS knows begins with it.
+        /// A StartTransaction of OCPP 1.6 that may be of a charging ticket: with
+        /// an idTag that names it in full, where it was accepted as a ticket's,
+        /// or with the first 20 characters of its id - kept, and a ticket's
+        /// where a full id this CSMS knows begins with it.
         /// </summary>
         private async Task TicketStartTransaction16(OCPPv1_6.CP.StartTransactionRequest   Request,
                                                     OCPPv1_6.CS.StartTransactionResponse  Response)
         {
 
-            var idTag = Request.IdTag.ToString();
+            var idTag          = Request.IdTag.ToString();
+            var station        = Request.NetworkPath.Source.ToString();
+            var transactionId  = Response.TransactionId.ToString();
+            var key            = TicketUse.KeyOf(station, transactionId);
+
+            var     ticketId   = idTag;
+            String? emsp       = null;
+
+            if (TicketIds.TryParseIdTag16(idTag, out var namedEMSP, out var fullId))
+            {
+
+                // Only where it was accepted as a ticket's, not as a partner's card.
+                if (!ticketStarts16.TryRemove(key, out _))
+                    return;
+
+                ticketId  = fullId;
+                emsp      = namedEMSP;
+
+            }
 
             // A card of a roaming partner is no ticket, whatever it looks like.
-            if (!TicketIds.IsShort(idTag) ||
-                Response.IdTagInfo.Status == OCPPv1_6.AuthorizationStatus.Accepted)
+            else if (!TicketIds.IsShort(idTag) ||
+                     Response.IdTagInfo.Status == OCPPv1_6.AuthorizationStatus.Accepted)
             {
                 return;
             }
-
-            var station        = Request.NetworkPath.Source.ToString();
-            var transactionId  = Response.TransactionId.ToString();
 
             TicketUsedTwice? twice = null;
 
             lock (ticketLock)
             {
-
-                var key = TicketUse.KeyOf(station, transactionId);
 
                 if (ticketUses.ContainsKey(key))
                     return;
@@ -538,10 +651,11 @@ namespace cloud.charging.open.CSMS
                               station,
                               transactionId,
                               "ocpp1.6",
-                              idTag,
+                              ticketId,
                               TimeProvider.GetUtcNow(),
                               Request.StartTimestamp
                           ) {
+                              EMSP          = emsp,
                               MeterStartWh  = Request.MeterStart.Value,
                               MeterStopWh   = Request.MeterStart.Value
                           };
@@ -558,8 +672,8 @@ namespace cloud.charging.open.CSMS
 
                 if (IsATicket(use))
                 {
-                    use.EMSP = EMSPOf(use.ShortId);
-                    Log.Notice($"The transaction '{transactionId}' of '{station}' (OCPP 1.6) was started with the charging ticket {TicketIds.Masked(idTag)} of {use.EMSP ?? "an EMSP no station named"}.", "tickets", "station");
+                    use.EMSP ??= EMSPOf(use.ShortId);
+                    Log.Notice($"The transaction '{transactionId}' of '{station}' (OCPP 1.6) was started with the charging ticket {TicketIds.Masked(ticketId)} of {use.EMSP ?? "an EMSP no station named"}.", "tickets", "station");
                 }
 
                 twice = NewUseOf(use);

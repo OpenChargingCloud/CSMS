@@ -18,6 +18,7 @@
 #region Usings
 
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.WebSockets;
 using System.Text;
 
@@ -62,6 +63,12 @@ namespace cloud.charging.open.CSMS.Tests
         /// characters.
         /// </summary>
         public const String  ShortId   = "3f2a91c04b7d4e18a6c2";
+
+        /// <summary>
+        /// The idTag of OCPP 1.6 that names the ticket in full: its EMSP and
+        /// its id - in upper case, as a station may send it.
+        /// </summary>
+        public const String  IdTag16   = "DE*GDF*3F2A91C04B7D4E18A6C2D0F9B1E87A55";
 
         /// <summary>
         /// The EMSP that issued it.
@@ -173,7 +180,7 @@ namespace cloud.charging.open.CSMS.Tests
                                    Role.EMSP,
                                    "Stub EMSP",
                                    null,
-                                   AccessToken.Parse("csms-token-for-the-stub-emsp"),
+                                   AccessToken.Parse(StubEMSP.TokenOfTheCSMS),
                                    AccessToken.Parse(StubEMSP.Token),
                                    URL.Parse(EMSP.VersionsURL)
                                ));
@@ -198,6 +205,9 @@ namespace cloud.charging.open.CSMS.Tests
 
         /// <summary>The token the EMSP handed out for the CSMS to call it with.</summary>
         public const String Token = "stub-emsp-token-for-cdrs";
+
+        /// <summary>The token the CSMS handed out for the EMSP to call it with.</summary>
+        public const String TokenOfTheCSMS = "csms-token-for-the-stub-emsp";
 
         private readonly HTTPServer  server;
         private readonly ClosedPort  port;
@@ -1036,6 +1046,319 @@ namespace cloud.charging.open.CSMS.Tests
             Assert.Multiple(() => {
                 Assert.That(CSMS.TicketUses,        Is.Empty);
                 Assert.That(CSMS.TicketsUsedTwice,  Is.Empty);
+            });
+
+        }
+
+        #endregion
+
+
+        #region (private) Ask16(Action, Payload) / Authorize16(IdTag) / Started16(IdTag) / ExpiryOf(Answer) / AtLOC1()
+
+        /// <summary>
+        /// The station sends a CALL of OCPP 1.6, and gets the CSMS's answer.
+        /// </summary>
+        private async Task<JObject> Ask16(String Action, JObject Payload)
+        {
+
+            var answer = await AskTheCSMS(new JArray(2, Guid.NewGuid().ToString(), Action, Payload));
+
+            Assert.That(answer[0]!.Value<Int32>(), Is.EqualTo(3), answer.ToString());
+
+            return (JObject) answer[2]!;
+
+        }
+
+        private Task<JObject> Authorize16(String IdTag)
+
+            => Ask16("Authorize", new JObject(
+                         new JProperty("idTag",  IdTag)
+                     ));
+
+        private Task<JObject> Started16(String IdTag)
+
+            => Ask16("StartTransaction", new JObject(
+                         new JProperty("connectorId",  1),
+                         new JProperty("idTag",        IdTag),
+                         new JProperty("meterStart",   2_000),
+                         new JProperty("timestamp",    DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"))
+                     ));
+
+        private static String? StatusOf(JObject Answer)
+            => Answer["idTagInfo"]?.Value<String>("status");
+
+        /// <summary>
+        /// Until when the station may keep the answer in its cache.
+        /// </summary>
+        private static DateTimeOffset ExpiryOf(JObject Answer)
+        {
+
+            var expiry = Answer["idTagInfo"]?["expiryDate"];
+
+            Assert.That(expiry, Is.Not.Null, Answer.ToString());
+
+            return expiry!.Type == JTokenType.Date
+                       ? new DateTimeOffset(expiry.Value<DateTime>().ToUniversalTime())
+                       : DateTimeOffset.Parse(expiry.Value<String>()!, System.Globalization.CultureInfo.InvariantCulture);
+
+        }
+
+        /// <summary>
+        /// The station stands at LOC1, with its EVSE cs001-1.
+        /// </summary>
+        private async Task AtLOC1()
+        {
+
+            Assert.That((await CSMS.AddLocationAsync(StationsAtLocations.ALocation("2.3.0", "LOC1", "cs001"))).Success, Is.True);
+
+            await SendToTheCSMS(new JArray(2, Guid.NewGuid().ToString(), "StatusNotification", new JObject(
+                                    new JProperty("connectorId",  1),
+                                    new JProperty("errorCode",    "NoError"),
+                                    new JProperty("status",       "Available"),
+                                    new JProperty("timestamp",    DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"))
+                                )));
+
+            await StationsAtLocations.Until(() => StationsAtLocations.EVSE(CSMS, "LOC1", "cs001-1") is not null,
+                                            "The EVSE of the station was not made.");
+
+        }
+
+        #endregion
+
+
+        #region AnIdTagThatNamesTheTicketInFullIsAUseOfIt()
+
+        /// <summary>
+        /// An idTag of the EMSP and the full id of the ticket - longer than
+        /// OCPP 1.6 allows, on purpose -: accepted, though no partner knows it,
+        /// and only for the moment; kept as a use of the ticket with its EMSP,
+        /// though no use of OCPP 2.1 named either; and a charge detail record
+        /// of the ticket.
+        /// </summary>
+        [Test]
+        public async Task AnIdTagThatNamesTheTicketInFullIsAUseOfIt()
+        {
+
+            await using var emsp = await StubEMSP.Start();
+
+            await ChargingTickets.AddTheEMSP(CSMS, emsp);
+            await AtLOC1();
+
+            var asked          = await Authorize16(ChargingTickets.IdTag16);
+            var started        = await Started16  (ChargingTickets.IdTag16);
+            var transactionId  = started.Value<Int64>("transactionId").ToString();
+
+            await StationsAtLocations.Until(() => CSMS.TicketUseOf("cs001", transactionId) is not null,
+                                            "The transaction was not kept as one of the ticket.");
+
+            var use16 = CSMS.TicketUseOf("cs001", transactionId)!;
+
+            Assert.Multiple(() => {
+
+                Assert.That(StatusOf(asked),    Is.EqualTo("Accepted"), asked.  ToString());
+                Assert.That(StatusOf(started),  Is.EqualTo("Accepted"), started.ToString());
+                Assert.That(ExpiryOf(asked),    Is.LessThan(DateTimeOffset.UtcNow.AddMinutes(1)), "The station may keep the ticket in its cache.");
+                Assert.That(ExpiryOf(started),  Is.LessThan(DateTimeOffset.UtcNow.AddMinutes(1)), "The station may keep the ticket in its cache.");
+
+                Assert.That(use16.Protocol,     Is.EqualTo("ocpp1.6"));
+                Assert.That(use16.IdToken,      Is.EqualTo(ChargingTickets.TicketId));
+                Assert.That(use16.HasFullId,    Is.True);
+                Assert.That(use16.EMSP,         Is.EqualTo(ChargingTickets.EMSP));
+
+                Assert.That(CSMS.TicketsUsedTwice,  Is.Empty);
+
+            });
+
+            await StopTransaction16(transactionId, 9_000);
+
+            await StationsAtLocations.Until(() => use16.CDRState == TicketCDRStates.Sent,
+                                            $"The charge detail record was not taken by the EMSP: {use16.CDRState} {use16.CDRProblem}");
+
+            JObject cdr;
+
+            lock (emsp.CDRs)
+                cdr = emsp.CDRs.Single();
+
+            Assert.Multiple(() => {
+                Assert.That(cdr["cdr_token"]?.Value<String>("uid"),          Is.EqualTo(ChargingTickets.TicketId));
+                Assert.That(cdr["cdr_token"]?.Value<String>("contract_id"),  Is.EqualTo(ChargingTickets.TicketId));
+                Assert.That(cdr.Value<Decimal>("total_energy"),              Is.EqualTo(7m));
+            });
+
+        }
+
+        #endregion
+
+        #region AnAuthorizeOfATicketStartedOnAlreadyIsBlocked()
+
+        /// <summary>
+        /// The ticket was started on at cs002 in OCPP 2.1: cs001, asking before
+        /// it starts, is told "Blocked" - and where it started on it anyway,
+        /// offline, the start is accepted, the ticket is one started on twice,
+        /// and its EMSP is told.
+        /// </summary>
+        [Test]
+        public async Task AnAuthorizeOfATicketStartedOnAlreadyIsBlocked()
+        {
+
+            await using var emsp = await StubEMSP.Start();
+
+            await ChargingTickets.AddTheEMSP(CSMS, emsp);
+
+            await using var cs002 = await AnotherStation.Connect(CSMS, "cs002");
+
+            await cs002.Send(ChargingTickets.TransactionEvent("Started", "T7", 0, 50_000));
+
+            await StationsAtLocations.Until(() => CSMS.TicketUseOf("cs002", "T7") is not null,
+                                            "The transaction of the ticket at cs002 was not kept.");
+
+            var asked    = await Authorize16(ChargingTickets.IdTag16);
+            var started  = await Started16  (ChargingTickets.IdTag16);
+
+            await StationsAtLocations.Until(() => { lock (emsp.DoubleUses) return emsp.DoubleUses.Count == 1; },
+                                            "The EMSP was not told of the ticket started on twice.");
+
+            var report = emsp.DoubleUses[0].Report;
+
+            Assert.Multiple(() => {
+
+                Assert.That(StatusOf(asked),    Is.EqualTo("Blocked"),  asked.  ToString());
+                Assert.That(ExpiryOf(asked),    Is.LessThan(DateTimeOffset.UtcNow.AddMinutes(1)), "The station may keep the ticket in its cache.");
+                Assert.That(StatusOf(started),  Is.EqualTo("Accepted"), started.ToString());
+
+                Assert.That(CSMS.Log.Recent(500).Select(entry => entry.Message),
+                            Has.Some.EqualTo("The charging ticket 3f2a91c0... of DE*GDF at 'cs001' was turned away: it was started on already, in cs002/T7."));
+
+                Assert.That(CSMS.TicketsUsedTwice.Single().TicketId,  Is.EqualTo(ChargingTickets.TicketId));
+                Assert.That(report.Value<String>("ticketId"),         Is.EqualTo(ChargingTickets.TicketId));
+                Assert.That(report.Value<String>("emsp"),             Is.EqualTo(ChargingTickets.EMSP));
+                Assert.That(report["uses"]?.Select(use => use.Value<String>("stationId")),
+                                                                      Is.EqualTo(new[] { "cs002", "cs001" }));
+                Assert.That(report["uses"]?[1]?["idTagShort"],        Is.Null, "The idTag named the full id.");
+
+            });
+
+        }
+
+        #endregion
+
+        #region TheTicketIsShownAgainToStopItsTransaction()
+
+        /// <summary>
+        /// The ticket shown again at the station whose transaction it started,
+        /// while it runs, is accepted - to stop it -, and once it ended, is
+        /// turned away.
+        /// </summary>
+        [Test]
+        public async Task TheTicketIsShownAgainToStopItsTransaction()
+        {
+
+            var started        = await Started16(ChargingTickets.IdTag16);
+            var transactionId  = started.Value<Int64>("transactionId").ToString();
+
+            await StationsAtLocations.Until(() => CSMS.TicketUseOf("cs001", transactionId) is not null,
+                                            "The transaction was not kept as one of the ticket.");
+
+            var whileItRuns    = await Authorize16(ChargingTickets.IdTag16);
+
+            await StopTransaction16(transactionId, 3_000);
+
+            await StationsAtLocations.Until(() => CSMS.TicketUseOf("cs001", transactionId)?.Ended is not null,
+                                            "The transaction did not end.");
+
+            var afterwards     = await Authorize16(ChargingTickets.IdTag16);
+
+            Assert.Multiple(() => {
+                Assert.That(StatusOf(started),      Is.EqualTo("Accepted"), started.    ToString());
+                Assert.That(StatusOf(whileItRuns),  Is.EqualTo("Accepted"), whileItRuns.ToString());
+                Assert.That(StatusOf(afterwards),   Is.EqualTo("Blocked"),  afterwards. ToString());
+            });
+
+        }
+
+        #endregion
+
+        #region AnIdTagThatDoesNotNameATicketInFullIsACard(IdTag)
+
+        /// <summary>
+        /// An idTag almost like one that names a ticket in full is a card, and
+        /// no partner's: turned away, and no use of a ticket.
+        /// </summary>
+        [TestCase("DE*GDF*3f2a91c04b7d4e18a6c2d0f9b1e87a5",    Description = "31 characters")]
+        [TestCase("DE*GDF*3f2a91c04b7d4e18a6c2d0f9b1e87a55a",  Description = "33 characters")]
+        [TestCase("DE*GDF*3f2a91c04b7d4e18a6c2d0f9b1e87a5g",   Description = "not hexadecimal")]
+        [TestCase("DEU*GDF*3f2a91c04b7d4e18a6c2d0f9b1e87a55",  Description = "a country of three letters")]
+        [TestCase("DE-GDF-3f2a91c04b7d4e18a6c2d0f9b1e87a55",   Description = "not the stars")]
+        [TestCase("3f2a91c04b7d4e18a6c2d0f9b1e87a55",          Description = "no EMSP")]
+        public async Task AnIdTagThatDoesNotNameATicketInFullIsACard(String IdTag)
+        {
+
+            var asked    = await Authorize16(IdTag);
+            var started  = await Started16  (IdTag);
+
+            // Nothing to wait for: what is not kept never shows.
+            await Task.Delay(1000);
+
+            Assert.Multiple(() => {
+                Assert.That(StatusOf(asked),    Is.EqualTo("Invalid"), asked.  ToString());
+                Assert.That(StatusOf(started),  Is.EqualTo("Invalid"), started.ToString());
+                Assert.That(CSMS.TicketUses,    Is.Empty);
+            });
+
+        }
+
+        #endregion
+
+        #region APartnersCardThatLooksLikeATicketIsACard()
+
+        /// <summary>
+        /// A token a roaming partner pushed, that looks like an idTag naming a
+        /// ticket in full, is the partner's card: accepted as such, for as long
+        /// as a card is, and no use of a ticket.
+        /// </summary>
+        [Test]
+        public async Task APartnersCardThatLooksLikeATicketIsACard()
+        {
+
+            await using var emsp = await StubEMSP.Start();
+
+            await ChargingTickets.AddTheEMSP(CSMS, emsp);
+
+            using var partner = new HttpClient { BaseAddress = new Uri(BaseURL) };
+
+            partner.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+                                                              "Token",
+                                                              Convert.ToBase64String(Encoding.UTF8.GetBytes(StubEMSP.TokenOfTheCSMS))
+                                                          );
+
+            partner.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+
+            var put   = await partner.PutAsync(
+                                  $"/ext/v2.3.0/cpo/tokens/DE/GDF/{Uri.EscapeDataString(ChargingTickets.IdTag16)}",
+                                  new StringContent(new JObject(
+                                      new JProperty("country_code",  "DE"),
+                                      new JProperty("party_id",      "GDF"),
+                                      new JProperty("uid",           ChargingTickets.IdTag16),
+                                      new JProperty("type",          "RFID"),
+                                      new JProperty("contract_id",   "DE-GDF-C12345678-X"),
+                                      new JProperty("issuer",        "Stub EMSP"),
+                                      new JProperty("valid",         true),
+                                      new JProperty("whitelist",     "ALLOWED"),
+                                      new JProperty("last_updated",  "2026-11-01T10:00:00Z")
+                                  ).ToString(), Encoding.UTF8, "application/json")
+                              );
+
+            Assert.That(put.IsSuccessStatusCode, Is.True, $"PUT of the card answered {(Int32) put.StatusCode}: {await put.Content.ReadAsStringAsync()}");
+
+            var started  = await Started16(ChargingTickets.IdTag16);
+
+            // Nothing to wait for: what is not kept never shows.
+            await Task.Delay(1000);
+
+            Assert.Multiple(() => {
+                Assert.That(StatusOf(started),  Is.EqualTo("Accepted"), started.ToString());
+                Assert.That(ExpiryOf(started),  Is.GreaterThan(DateTimeOffset.UtcNow.AddMinutes(5)), "A card is kept in the station's cache.");
+                Assert.That(CSMS.TicketUses,    Is.Empty);
             });
 
         }

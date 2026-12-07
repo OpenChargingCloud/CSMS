@@ -34,12 +34,21 @@ namespace cloud.charging.open.CSMS.ChargingTickets
     /// white paper "Charging Tickets" 0.4, sections 10.8 and 10.11.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// A station of OCPP 2.1 starts the transaction with the ticket's id as
     /// its idToken: 32 hexadecimal characters, lower case, of the type
     /// ChargingTicket. A station of OCPP 1.6 has room for 20 characters in its
     /// idTag, and starts with the first 20 of them - 80 bits, which name the
     /// transaction and nothing else. So the first 20 characters are what two
     /// uses of one ticket have in common, whichever OCPP they came in.
+    /// </para>
+    /// <para>
+    /// Or a station of OCPP 1.6 starts with an idTag that names the ticket in
+    /// full: the EMSP that issued it and its id, "DE*GDF*" and the 32
+    /// characters - longer than the CiString20 of OCPP 1.6, and so on purpose:
+    /// with the first 20 characters alone, the first start of a ticket in
+    /// OCPP 1.6 is no ticket's to this CSMS, and has no EMSP.
+    /// </para>
     /// </remarks>
     public static class TicketIds
     {
@@ -59,6 +68,7 @@ namespace cloud.charging.open.CSMS.ChargingTickets
 
         private static readonly Regex  fullId   = new ("^[0-9a-f]{32}$", RegexOptions.CultureInvariant);
         private static readonly Regex  shortId  = new ("^[0-9a-f]{20}$", RegexOptions.CultureInvariant);
+        private static readonly Regex  idTag16  = new (@"^([A-Za-z]{2}\*[A-Za-z0-9]{3})\*([0-9A-Fa-f]{32})$", RegexOptions.CultureInvariant);
 
         #endregion
 
@@ -78,6 +88,29 @@ namespace cloud.charging.open.CSMS.ChargingTickets
         /// </summary>
         public static Boolean IsShort(String? Text)
             => Text is not null && shortId.IsMatch(Text);
+
+        /// <summary>
+        /// Whether the text is an idTag of OCPP 1.6 that names a ticket in
+        /// full: the EMSP that issued it, and its id - "DE*GDF*" and 32
+        /// hexadecimal characters, in either case.
+        /// </summary>
+        /// <param name="IdTag">The idTag.</param>
+        /// <param name="EMSP">The EMSP, upper case: "DE*GDF"; empty where it is none.</param>
+        /// <param name="TicketId">The full id of the ticket, lower case; empty where it is none.</param>
+        public static Boolean TryParseIdTag16(String?     IdTag,
+                                              out String  EMSP,
+                                              out String  TicketId)
+        {
+
+            var match  = IdTag is not null ? idTag16.Match(IdTag) : null;
+            var named  = match?.Success == true;
+
+            EMSP       = named ? match!.Groups[1].Value.ToUpperInvariant() : "";
+            TicketId   = named ? match!.Groups[2].Value.ToLowerInvariant() : "";
+
+            return named;
+
+        }
 
         /// <summary>
         /// The part of an id that every use of the ticket names: its first 20
@@ -140,7 +173,7 @@ namespace cloud.charging.open.CSMS.ChargingTickets
         /// <summary>The OCPP the station spoke: "ocpp2.1" or "ocpp1.6".</summary>
         public String              Protocol         { get; }
 
-        /// <summary>What the station started it with: the full id of the ticket, or in OCPP 1.6 its first 20 characters.</summary>
+        /// <summary>What the station started it with: the full id of the ticket - also where an idTag of OCPP 1.6 named it with its EMSP -, or in OCPP 1.6 its first 20 characters.</summary>
         public String              IdToken          { get; }
 
         /// <summary>When this CSMS first heard of it.</summary>

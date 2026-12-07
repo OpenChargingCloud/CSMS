@@ -24,6 +24,8 @@ using cloud.charging.open.protocols.OCPPv1_6;
 using cloud.charging.open.protocols.OCPPv1_6.CP;
 using cloud.charging.open.protocols.OCPPv1_6.CS;
 
+using cloud.charging.open.CSMS.ChargingTickets;
+
 using Status21 = cloud.charging.open.protocols.OCPPv2_1.AuthorizationStatus;
 
 #endregion
@@ -37,7 +39,11 @@ namespace cloud.charging.open.CSMS
     /// said of them. An OCPP 1.6 station is told of a card twice - when it
     /// asks with an Authorize, and when it starts a transaction with it, which
     /// it may do without asking first, by what it remembers of the card - and
-    /// both times by the same answer.
+    /// both times by the same answer. Save for an idTag that names a charging
+    /// ticket in full, which no partner took as its card (see
+    /// CSMS.ChargingTickets.cs): accepted, as the station checked the ticket,
+    /// but turned away where the station asks before it starts and the ticket
+    /// was started on already.
     /// </summary>
     public partial class CSMS
     {
@@ -58,15 +64,22 @@ namespace cloud.charging.open.CSMS
 
         #endregion
 
-        #region (private) IdTagInfoOf(Station, UID, What, CancellationToken)
+        #region (private) IdTagInfoOf(Station, UID, What, ForAStart, CancellationToken)
 
         /// <summary>
-        /// What a station of OCPP 1.6 is told of a card, said in the log.
+        /// What a station of OCPP 1.6 is told of a card, said in the log - and
+        /// whether it was accepted as a charging ticket.
         /// </summary>
-        private async Task<IdTagInfo> IdTagInfoOf(String             Station,
-                                                  String             UID,
-                                                  String             What,
-                                                  CancellationToken  CancellationToken)
+        /// <param name="Station">The station, by the name it connects under.</param>
+        /// <param name="UID">The idTag.</param>
+        /// <param name="What">What the station asks for, for the log: "" or " for a transaction".</param>
+        /// <param name="ForAStart">Whether the station started a transaction with it already - a StartTransaction -, or asks before - an Authorize.</param>
+        /// <param name="CancellationToken">A token to cancel the asking of the partners.</param>
+        private async Task<(IdTagInfo Info, Boolean AsTicket)> IdTagInfoOf(String             Station,
+                                                                          String             UID,
+                                                                          String             What,
+                                                                          Boolean            ForAStart,
+                                                                          CancellationToken  CancellationToken)
         {
 
             // The token a charge paid for on the payment page is started with:
@@ -77,14 +90,25 @@ namespace cloud.charging.open.CSMS
 
                 Log.Info($"The token of a charge paid for on the payment page was accepted at '{Station}'{What}.", "ocpp", "authorization", "station", "webpayment");
 
-                return new IdTagInfo(
-                           Status:      AuthorizationStatus.Accepted,
-                           ExpiryDate:  TimeProvider.GetUtcNow().Add(WebPaymentStartTimeout)
-                       );
+                return (new IdTagInfo(
+                            Status:      AuthorizationStatus.Accepted,
+                            ExpiryDate:  TimeProvider.GetUtcNow().Add(WebPaymentStartTimeout)
+                        ),
+                        false);
 
             }
 
             var (status, partner, why) = await AuthorizationOf(UID, CancellationToken);
+
+            // An idTag that names a charging ticket in full - "DE*GDF*" and its
+            // 32 characters, longer than OCPP 1.6 allows, on purpose - that no
+            // partner took as its card. A token of OCPI has 36 characters at
+            // most, so none should look like it; one that does stays a card.
+            if (status != Status21.Accepted &&
+                TicketIds.TryParseIdTag16(UID, out var emsp, out var ticketId))
+            {
+                return (TicketIdTagInfo16(Station, emsp, ticketId, What, ForAStart), true);
+            }
 
             if (status == Status21.Accepted)
                 Log.Info  ($"The card {Masked(UID)} at '{Station}' was accepted{What}: a token of {partner}.", "ocpp", "authorization", "station");
@@ -94,10 +118,11 @@ namespace cloud.charging.open.CSMS
                            (partner is null ? why : $"{partner} - {why}") + ".",
                            "ocpp", "authorization", "station");
 
-            return new IdTagInfo(
-                       Status:      As16(status),
-                       ExpiryDate:  TimeProvider.GetUtcNow().Add(AuthorizationCacheTime)
-                   );
+            return (new IdTagInfo(
+                        Status:      As16(status),
+                        ExpiryDate:  TimeProvider.GetUtcNow().Add(AuthorizationCacheTime)
+                    ),
+                    false);
 
         }
 
@@ -133,7 +158,7 @@ namespace cloud.charging.open.CSMS
 
             => new (
                    Request:    Request,
-                   IdTagInfo:  await IdTagInfoOf(Request.NetworkPath.Source.ToString(), Request.IdTag.ToString(), "", CancellationToken)
+                   IdTagInfo:  (await IdTagInfoOf(Request.NetworkPath.Source.ToString(), Request.IdTag.ToString(), "", ForAStart: false, CancellationToken)).Info
                );
 
         #endregion
@@ -145,19 +170,30 @@ namespace cloud.charging.open.CSMS
         /// transaction is given its number whatever is said of the card - it
         /// has begun at the station already -, and the station is told of the
         /// card as an Authorize would have told it, so that it stops where the
-        /// card is turned away.
+        /// card is turned away - save for a charging ticket started on already,
+        /// as the station started on it already again, and the EMSP pays both.
         /// </summary>
         private async Task<StartTransactionResponse> StartTransaction16(DateTimeOffset           Timestamp,
                                                                         IEventSender             Sender,
                                                                         IMessageConnection       Connection,
                                                                         StartTransactionRequest  Request,
                                                                         CancellationToken        CancellationToken)
+        {
 
-            => new (
-                   Request:        Request,
-                   TransactionId:  Transaction_Id.NewRandom,
-                   IdTagInfo:      await IdTagInfoOf(Request.NetworkPath.Source.ToString(), Request.IdTag.ToString(), " for a transaction", CancellationToken)
-               );
+            var station           = Request.NetworkPath.Source.ToString();
+            var transactionId     = Transaction_Id.NewRandom;
+            var (info, asTicket)  = await IdTagInfoOf(station, Request.IdTag.ToString(), " for a transaction", ForAStart: true, CancellationToken);
+
+            if (asTicket)
+                StartedWithATicket16(station, transactionId.ToString());
+
+            return new (
+                       Request:        Request,
+                       TransactionId:  transactionId,
+                       IdTagInfo:      info
+                   );
+
+        }
 
         #endregion
 
