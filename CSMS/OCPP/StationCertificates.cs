@@ -43,6 +43,7 @@ namespace cloud.charging.open.CSMS.OCPP
     /// <param name="RenewalAnswer">What the station answered: "Accepted", "Rejected", "NotImplemented" - or why it could not be asked.</param>
     /// <param name="NotBefore">From when it holds; not known of the certificates noted before it was kept.</param>
     /// <param name="SerialNumber">Its serial number in hexadecimal, as X.509 writes it; not known of the certificates noted before it was kept.</param>
+    /// <param name="CommonName">The common name of its subject, where it matters: the station id a charging ticket certificate names, which no other station may be signed one for.</param>
     public sealed record StationCertificate(String           Station,
                                             String           CertificateType,
                                             String           Fingerprint,
@@ -52,7 +53,8 @@ namespace cloud.charging.open.CSMS.OCPP
                                             DateTimeOffset?  RenewalAsked    = null,
                                             String?          RenewalAnswer   = null,
                                             DateTimeOffset?  NotBefore       = null,
-                                            String?          SerialNumber    = null)
+                                            String?          SerialNumber    = null,
+                                            String?          CommonName      = null)
     {
 
         /// <summary>
@@ -66,8 +68,9 @@ namespace cloud.charging.open.CSMS.OCPP
 
 
         public JObject ToJSON()
+        {
 
-            => new (
+            var json = new JObject(
                    new JProperty("station",          Station),
                    new JProperty("certificateType",  CertificateType),
                    new JProperty("fingerprint",      Fingerprint),
@@ -79,6 +82,13 @@ namespace cloud.charging.open.CSMS.OCPP
                    new JProperty("renewalAsked",     RenewalAsked?.ToUniversalTime().ToString("o")),
                    new JProperty("renewalAnswer",    RenewalAnswer)
                );
+
+            if (CommonName is not null)
+                json.Add("commonName", CommonName);
+
+            return json;
+
+        }
 
         public static StationCertificate? TryParse(JToken JSON)
         {
@@ -109,7 +119,8 @@ namespace cloud.charging.open.CSMS.OCPP
                                               JSON["notBefore"] is JToken notBefore && notBefore.Type != JTokenType.Null
                                                   ? DateTimeOffset.Parse(notBefore.Value<String>()!, null, System.Globalization.DateTimeStyles.RoundtripKind)
                                                   : null,
-                                              JSON["serialNumber"]?.Type == JTokenType.String ? JSON["serialNumber"]!.Value<String>() : null);
+                                              JSON["serialNumber"]?.Type == JTokenType.String ? JSON["serialNumber"]!.Value<String>() : null,
+                                              JSON["commonName"]?.  Type == JTokenType.String ? JSON["commonName"]!.  Value<String>() : null);
 
             }
             catch (Exception e) when (e is FormatException or InvalidCastException or ArgumentException)
@@ -280,7 +291,7 @@ namespace cloud.charging.open.CSMS.OCPP
 
         #endregion
 
-        #region Note(Station, CertificateType, Fingerprint, NotAfter, Source, At, NotBefore = null, SerialNumber = null)
+        #region Note(Station, CertificateType, Fingerprint, NotAfter, Source, At, NotBefore = null, SerialNumber = null, CommonName = null)
 
         /// <summary>
         /// A certificate of a station: kept where it is the first of its kind,
@@ -294,7 +305,8 @@ namespace cloud.charging.open.CSMS.OCPP
                             String           Source,
                             DateTimeOffset   At,
                             DateTimeOffset?  NotBefore     = null,
-                            String?          SerialNumber  = null)
+                            String?          SerialNumber  = null,
+                            String?          CommonName    = null)
         {
 
             lock (updateLock)
@@ -307,10 +319,11 @@ namespace cloud.charging.open.CSMS.OCPP
                     // Known from before its first day and its serial number
                     // were kept: learned now.
                     if (known.Fingerprint == Fingerprint &&
-                        ((known.NotBefore is null && NotBefore is not null) || (known.SerialNumber is null && SerialNumber is not null)))
+                        ((known.NotBefore is null && NotBefore is not null) || (known.SerialNumber is null && SerialNumber is not null) || (known.CommonName is null && CommonName is not null)))
                     {
                         certificates[(Station, CertificateType)] = known with { NotBefore     = known.NotBefore    ?? NotBefore,
-                                                                                SerialNumber  = known.SerialNumber ?? SerialNumber };
+                                                                                SerialNumber  = known.SerialNumber ?? SerialNumber,
+                                                                                CommonName    = known.CommonName   ?? CommonName };
                         Save();
                     }
 
@@ -318,7 +331,7 @@ namespace cloud.charging.open.CSMS.OCPP
 
                 }
 
-                certificates[(Station, CertificateType)] = new StationCertificate(Station, CertificateType, Fingerprint, NotAfter, Source, At, NotBefore: NotBefore, SerialNumber: SerialNumber);
+                certificates[(Station, CertificateType)] = new StationCertificate(Station, CertificateType, Fingerprint, NotAfter, Source, At, NotBefore: NotBefore, SerialNumber: SerialNumber, CommonName: CommonName);
 
                 Save();
                 return true;

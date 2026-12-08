@@ -301,6 +301,7 @@ namespace cloud.charging.open.CSMS
             var trigger = CertificateType switch {
                               "ChargingStationCertificate"  => MessageTrigger.SignChargingStationCertificate,
                               "V2GCertificate"              => MessageTrigger.SignV2GCertificate,
+                              "ChargingTicketCertificate"   => MessageTrigger.SignChargingTicketCertificate,
                               _                             => (MessageTrigger?) null
                           };
 

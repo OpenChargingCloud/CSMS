@@ -90,6 +90,7 @@ namespace cloud.charging.open.CSMS.Tests
                     )),
                     new JProperty("certificateSigning", new JObject(
                         new JProperty("chargingStationCertificate",  $"http://127.0.0.1:{estPort}/.well-known/est/stations"),
+                        new JProperty("chargingTicketCertificate",   $"http://127.0.0.1:{estPort}/.well-known/est/tickets"),
                         new JProperty("apiKey",                      TheAPIKey)
                     ))
                 );
@@ -375,6 +376,232 @@ namespace cloud.charging.open.CSMS.Tests
                 });
 
             }
+
+        }
+
+        #endregion
+
+        #region AStationKeyIsSignedItsChargingTicketCertificate()
+
+        /// <summary>
+        /// A station asks for the certificate of its station key, the type
+        /// ChargingTicketCertificate of WWCP_OCPP: its CSR names the station id
+        /// it signs its challenge as - not the identity it connects under -,
+        /// goes to the EST label of its own, and comes back with that type.
+        /// </summary>
+        [Test]
+        public async Task AStationKeyIsSignedItsChargingTicketCertificate()
+        {
+
+            using var station = await Connect(User_Id.Parse("cs001"));
+            var (key, csr)    = KeyAndCSR("DE*GEF*S1");
+
+            using (key)
+            {
+
+                await Send(station, SignCertificate("m1", csr, "ChargingTicketCertificate"));
+
+                var answer = await Receive(station);
+
+                Assert.That(answer[2]!["status"]!.Value<String>(), Is.EqualTo("Accepted"), answer.ToString());
+
+                var signed = await Receive(station);
+
+                Assert.That(signed[2]!.Value<String>(), Is.EqualTo("CertificateSigned"), signed.ToString());
+
+                var chain = new X509Certificate2Collection();
+                chain.ImportFromPem(signed[3]!["certificateChain"]!.Value<String>()!);
+
+                await Send(station, new JArray(3, signed[1]!.Value<String>()!, new JObject(new JProperty("status", "Accepted"))));
+
+                using var leaf      = chain[0];
+                using var publicKey = leaf.GetECDsaPublicKey()!;
+
+                await WaitFor(() => CSMS.StationCertificates.Get("cs001", "ChargingTicketCertificate") is not null,
+                              "the charging ticket certificate the station took is not known");
+
+                var known = CSMS.StationCertificates.Get("cs001", "ChargingTicketCertificate")!;
+
+                Assert.Multiple(() => {
+                    Assert.That(signed[3]!["certificateType"]!.Value<String>(),      Is.EqualTo("ChargingTicketCertificate"));
+                    Assert.That(leaf.GetNameInfo(X509NameType.SimpleName, false),    Is.EqualTo("DE*GEF*S1"));
+                    Assert.That(publicKey.ExportSubjectPublicKeyInfo(),              Is.EqualTo(key.ExportSubjectPublicKeyInfo()), "for the station key");
+                    Assert.That(chain[1].Thumbprint,                                 Is.EqualTo(est!.CA.Intermediate!.Thumbprint), "up to the CPO's root");
+                    Assert.That(est.Requests,                                        Has.Some.EqualTo("POST /.well-known/est/tickets/simpleenroll"), "at the label of its own");
+                    Assert.That(known.CommonName,                                    Is.EqualTo("DE*GEF*S1"));
+                    Assert.That(known.Fingerprint,                                   Is.EqualTo(leaf.GetCertHashString(HashAlgorithmName.SHA256).ToLowerInvariant()));
+                    Assert.That(CSMS.StationCertificates.Get("cs001", "ChargingStationCertificate"), Is.Null, "not the station's own certificate");
+                });
+
+                foreach (var one in chain)
+                    one.Dispose();
+
+            }
+
+        }
+
+        #endregion
+
+        #region AChargingTicketCertificateIsOnlyForAStationIdOfThisCPO()
+
+        /// <summary>
+        /// The certificate of a station key is refused for the id of another
+        /// CPO, for an id that is no id, for an id another station holds a
+        /// certificate for, and for a key ES256 cannot sign with - and none of
+        /// them goes to the PKI.
+        /// </summary>
+        [Test]
+        public async Task AChargingTicketCertificateIsOnlyForAStationIdOfThisCPO()
+        {
+
+            using var first   = await Connect(User_Id.Parse("cs001"));
+            using var second  = await Connect(User_Id.Parse("cs002"));
+
+            await SignedATicketCertificate(first, "cs001", "DE*GEF*S1");
+
+            var before        = est!.Requests.Count;
+
+            async Task<JObject> Asked(String CSR, String MessageId)
+            {
+                await Send(second, SignCertificate(MessageId, CSR, "ChargingTicketCertificate"));
+                return (JObject) (await Receive(second))[2]!;
+            }
+
+            var (otherCPOKey, otherCPO)  = KeyAndCSR("DE*ABC*S1");
+            var (noIdKey,     noId)      = KeyAndCSR("DE*GEF*");
+            var (spaceKey,    space)     = KeyAndCSR("DE*GEF*S 2");
+            var (heldKey,     held)      = KeyAndCSR("de*gef*s1");
+            var (ownKey,      own)       = KeyAndCSR("DE*GEF*S2");
+            using var rsa                = RSA.Create(2048);
+            var rsaCSR                   = new CertificateRequest("CN=DE*GEF*S2", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1).CreateSigningRequestPem();
+
+            using (otherCPOKey) using (noIdKey) using (spaceKey) using (heldKey) using (ownKey)
+            {
+
+                var otherCPOAnswer  = await Asked(otherCPO, "m1");
+                var noIdAnswer      = await Asked(noId,     "m2");
+                var spaceAnswer     = await Asked(space,    "m3");
+                var heldAnswer      = await Asked(held,     "m4");
+                var rsaAnswer       = await Asked(rsaCSR,   "m5");
+
+                Assert.Multiple(() => {
+
+                    foreach (var refused in new[] { otherCPOAnswer, noIdAnswer, spaceAnswer, heldAnswer, rsaAnswer })
+                    {
+                        Assert.That(refused["status"]!.Value<String>(),                        Is.EqualTo("Rejected"),   refused.ToString());
+                        Assert.That(refused["statusInfo"]!["reasonCode"]!.Value<String>(),     Is.EqualTo("InvalidCSR"), refused.ToString());
+                    }
+
+                    Assert.That(otherCPOAnswer["statusInfo"]!["additionalInfo"]!.Value<String>(), Does.Contain("'DE*GEF*'"));
+                    Assert.That(heldAnswer    ["statusInfo"]!["additionalInfo"]!.Value<String>(), Does.Contain("'cs001'"), "the station that holds it named");
+                    Assert.That(rsaAnswer     ["statusInfo"]!["additionalInfo"]!.Value<String>(), Does.Contain("P-256"));
+                    Assert.That(est.Requests.Count,                                               Is.EqualTo(before), "nothing went to the PKI");
+
+                });
+
+                // An id of its own: signed.
+                await Send(second, SignCertificate("m6", own, "ChargingTicketCertificate"));
+
+                Assert.That((await Receive(second))[2]!["status"]!.Value<String>(), Is.EqualTo("Accepted"));
+
+            }
+
+        }
+
+        #endregion
+
+        #region AStationOfOCPP16AsksForItsChargingTicketCertificateWithItsType()
+
+        /// <summary>
+        /// A station of OCPP 1.6 asks for the certificate of its station key
+        /// with the certificateType of the security extension - without one it
+        /// would be the charge point's own certificate - and is sent it with
+        /// that type, so that it goes to that key.
+        /// </summary>
+        [Test]
+        public async Task AStationOfOCPP16AsksForItsChargingTicketCertificateWithItsType()
+        {
+
+            using var station = await Connect(User_Id.Parse("cs016"), Subprotocol: "ocpp1.6");
+            var (key, csr)    = KeyAndCSR("DE*GEF*S16");
+
+            using (key)
+            {
+
+                await Send(station, SignCertificate("m1", csr, "ChargingTicketCertificate"));
+
+                var answer = await Receive(station);
+
+                Assert.That(answer[2]!["status"]!.Value<String>(), Is.EqualTo("Accepted"), answer.ToString());
+
+                var signed = await Receive(station);
+
+                Assert.That(signed[2]!.Value<String>(), Is.EqualTo("CertificateSigned"), signed.ToString());
+
+                var chain = new X509Certificate2Collection();
+                chain.ImportFromPem(signed[3]!["certificateChain"]!.Value<String>()!);
+
+                await Send(station, new JArray(3, signed[1]!.Value<String>()!, new JObject(new JProperty("status", "Accepted"))));
+
+                using var leaf = chain[0];
+
+                Assert.Multiple(() => {
+                    Assert.That(signed[3]!["certificateType"]!.Value<String>(),      Is.EqualTo("ChargingTicketCertificate"));
+                    Assert.That(leaf.GetNameInfo(X509NameType.SimpleName, false),    Is.EqualTo("DE*GEF*S16"));
+                });
+
+                await WaitFor(() => CSMS.StationCertificates.Get("cs016", "ChargingTicketCertificate")?.CommonName == "DE*GEF*S16",
+                              "the charging ticket certificate the station of OCPP 1.6 took is not known");
+
+                foreach (var one in chain)
+                    one.Dispose();
+
+            }
+
+        }
+
+        #endregion
+
+        #region AStationIsAskedAgainForItsChargingTicketCertificate()
+
+        /// <summary>
+        /// A station is asked for a new certificate of its station key with a
+        /// TriggerMessage of SignChargingTicketCertificate, a trigger of
+        /// WWCP_OCPP - and one of OCPP 1.6 with an ExtendedTriggerMessage of
+        /// SignChargePointCertificate, as 1.6 has no other.
+        /// </summary>
+        [Test]
+        public async Task AStationIsAskedAgainForItsChargingTicketCertificate()
+        {
+
+            using var station   = await Connect(User_Id.Parse("cs001"));
+            using var station16 = await Connect(User_Id.Parse("cs016"), Subprotocol: "ocpp1.6");
+
+            await SignedATicketCertificate(station, "cs001", "DE*GEF*S1");
+
+            var asking   = CSMS.AskToRenew("cs001", "ChargingTicketCertificate");
+            var trigger  = await Receive(station);
+
+            Assert.Multiple(() => {
+                Assert.That(trigger[2]!.Value<String>(),                        Is.EqualTo("TriggerMessage"), trigger.ToString());
+                Assert.That(trigger[3]!["requestedMessage"]!.Value<String>(),   Is.EqualTo("SignChargingTicketCertificate"));
+            });
+
+            await Send(station, new JArray(3, trigger[1]!.Value<String>()!, new JObject(new JProperty("status", "Accepted"))));
+
+            Assert.That((await asking).Answer, Is.EqualTo("Accepted"));
+
+            var asking16  = CSMS.AskToRenew("cs016", "ChargingTicketCertificate");
+            var trigger16 = await Receive(station16);
+
+            Assert.Multiple(() => {
+                Assert.That(trigger16[2]!.Value<String>(),                      Is.EqualTo("ExtendedTriggerMessage"), trigger16.ToString());
+                Assert.That(trigger16[3]!["requestedMessage"]!.Value<String>(), Is.EqualTo("SignChargePointCertificate"));
+            });
+
+            await Send(station16, new JArray(3, trigger16[1]!.Value<String>()!, new JObject(new JProperty("status", "Accepted"))));
+
+            Assert.That((await asking16).Answer, Is.EqualTo("Accepted"));
 
         }
 
@@ -1089,6 +1316,34 @@ namespace cloud.charging.open.CSMS.Tests
 
                 foreach (var one in chain)
                     one.Dispose();
+
+            }
+
+        }
+
+        /// <summary>
+        /// A station asks for the certificate of its station key, and takes it.
+        /// </summary>
+        private async Task SignedATicketCertificate(ClientWebSocket Station, String Id, String StationId, String MessageId = "t1")
+        {
+
+            var (key, csr) = KeyAndCSR(StationId);
+
+            using (key)
+            {
+
+                await Send(Station, SignCertificate(MessageId, csr, "ChargingTicketCertificate"));
+
+                var answer = await Receive(Station);
+                Assert.That(answer[2]!["status"]!.Value<String>(), Is.EqualTo("Accepted"), answer.ToString());
+
+                var signed = await Receive(Station);
+                Assert.That(signed[2]!.Value<String>(), Is.EqualTo("CertificateSigned"), signed.ToString());
+
+                await Send(Station, new JArray(3, signed[1]!.Value<String>()!, new JObject(new JProperty("status", "Accepted"))));
+
+                await WaitFor(() => CSMS.StationCertificates.Get(Id, "ChargingTicketCertificate")?.CommonName == StationId,
+                              "the charging ticket certificate the station took is not known");
 
             }
 

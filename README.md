@@ -338,6 +338,7 @@ to the station with `CertificateSigned`, with the CAs above it but the root:
 "certificateSigning": {
   "chargingStationCertificate": "https://pki.example.org/.well-known/est/stations",
   "v2gCertificate":             "https://pki.example.org/.well-known/est/secc",
+  "chargingTicketCertificate":  "https://pki.example.org/.well-known/est/tickets",
   "apiKey":                     "<an API key of the PKI>",
   "renewDaysBefore":            30,
   "ocspResponders":             [ "http://ocsp.example.com/" ]
@@ -360,7 +361,26 @@ hold is rejected, and so is a station's own certificate for any common name but
 the station's identity: a station would otherwise be signed a certificate to
 sign in as another. A SECC certificate names the SECC, which the CSMS does not
 know, and what it may be is the PKI's to say. One request of each kind for each
-station at a time. The **Certificate signing** page, and `GET` and `PUT`
+station at a time.
+
+The certificate of a station's **station key** - the key it signs its challenge
+to an app with before the app hands it a charging ticket ("Charging Tickets"
+0.4, section 10.5) - is the `ChargingTicketCertificate`, a type of WWCP_OCPP
+and not of OCPP: a station of OCPP 2.1 asks for it with that type, a station of
+OCPP 1.6 with the `certificateType` of the security extension, and either is
+sent it with that type. It goes to `chargingTicketCertificate`, a label of its
+own at the PKI below the CPO's root, for `digitalSignature`; the app follows the
+chain the station's challenge carries up to that root. Its common name is the
+station id the station signs as - `DE*GEF*S2`, not the identity it connects
+under -, and a CSR is rejected for the id of another CPO than the CSMS's
+`countryCode` and `partyId`, for an id another station still holds such a
+certificate for, and for a key other than of ECDSA P-256, as the challenge is
+signed with ES256. It is renewed as every other certificate is: with
+`TriggerMessage` of `SignChargingTicketCertificate`, a trigger of WWCP_OCPP,
+and with `ExtendedTriggerMessage` of `SignChargePointCertificate` over OCPP
+1.6, which has no other.
+
+The **Certificate signing** page, and `GET` and `PUT`
 `/api/v1/configuration/certificate-signing`, say where the CSRs go and what
 became of the latest hundred: signed, rejected, not signed by the PKI, or not
 taken by the station. The API key is never shown again, only whether there is

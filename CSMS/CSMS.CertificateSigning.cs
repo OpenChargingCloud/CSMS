@@ -59,7 +59,7 @@ namespace cloud.charging.open.CSMS
     /// </summary>
     /// <param name="At">When the station asked.</param>
     /// <param name="Station">The charging station, by its identity.</param>
-    /// <param name="CertificateType">"ChargingStationCertificate" or "V2GCertificate".</param>
+    /// <param name="CertificateType">"ChargingStationCertificate", "V2GCertificate" or "ChargingTicketCertificate".</param>
     /// <param name="Outcome">"signing", while it is at the PKI; "signed", once the station took the certificate; "rejected", where it was refused before it went anywhere; "failed", where the PKI did not sign it; "notTaken", where the station did not take what it was sent.</param>
     /// <param name="Detail">Why, in a sentence, where it was not signed; null otherwise.</param>
     /// <param name="Certificate">The SHA-256 fingerprint of the certificate signed; null where there is none.</param>
@@ -110,6 +110,18 @@ namespace cloud.charging.open.CSMS
     /// a certificate to sign in as another. A SECC certificate names the SECC,
     /// which this CSMS does not know, and is sent on as it is; what it may be
     /// is the PKI's to say, below its V2G sub-CA.
+    /// </para>
+    /// <para>
+    /// A charging ticket certificate - a type of WWCP_OCPP, not of OCPP - is
+    /// that of the station key, the key a station signs its challenge to an
+    /// app with before the app hands it a charging ticket: the app follows its
+    /// chain up to the CPO's root. Its common name is the station id the
+    /// station signs as - "DE*GEF*S2", of this CPO, and not the identity it
+    /// connects under -, and a CSR is refused for the id of another CPO, for
+    /// an id another station holds a certificate for still, and for a key
+    /// other than of ECDSA P-256, which the challenge is signed with (ES256).
+    /// A station of OCPP 1.6 asks for it with the certificateType of the
+    /// security extension, and is sent it with that type.
     /// </para>
     /// <para>
     /// One request of each kind for each station at a time: a station that asks
@@ -281,6 +293,7 @@ namespace cloud.charging.open.CSMS
 
             json["chargingStationCertificate"] ??= null;
             json["v2gCertificate"]             ??= null;
+            json["chargingTicketCertificate"]  ??= null;
             json["renewDaysBefore"]              = (Int32) certificateSigning.RenewBefore.TotalDays;
 
             json.Add("certificates", new JArray(StationCertificates.All.Select(certificate => {
@@ -389,13 +402,13 @@ namespace cloud.charging.open.CSMS
 
             #region Where it goes
 
-            var est = type == CertificateSigningUse.ChargingStationCertificate ? settings.ChargingStationCertificate
-                    : type == CertificateSigningUse.V2GCertificate             ? settings.V2GCertificate
-                    : null;
+            var est = settings.ESTFor(type.ToString());
 
             if (est is null)
                 return Rejected("Unsupported",
-                                type == CertificateSigningUse.ChargingStationCertificate || type == CertificateSigningUse.V2GCertificate
+                                type == CertificateSigningUse.ChargingStationCertificate ||
+                                type == CertificateSigningUse.V2GCertificate             ||
+                                type == CertificateSigningUse.ChargingTicketCertificate
                                     ? $"This CSMS signs no {type}: it was told no PKI to send it to."
                                     : $"This CSMS signs no {type}.");
 
@@ -422,6 +435,14 @@ namespace cloud.charging.open.CSMS
             {
                 return Rejected("InvalidCSR",
                                 $"The CSR is for '{commonName ?? "no common name"}', and the certificate of a charging station names the station itself: '{station}'.");
+            }
+
+            String? stationId = null;
+
+            if (type == CertificateSigningUse.ChargingTicketCertificate &&
+                TicketCertificateRefused(csr, station, now, out stationId) is String notThis)
+            {
+                return Rejected("InvalidCSR", notThis);
             }
 
             #endregion
@@ -453,7 +474,7 @@ namespace cloud.charging.open.CSMS
                     {
                         await Task.WhenAny(sent.Task, Task.Delay(AnswerSentWait));
                         answerSent.TryRemove(Request, out _);
-                        await SignAndSend(station, CSR, der, type, est, settings.APIKey, now, SendChain);
+                        await SignAndSend(station, CSR, der, type, est, settings.APIKey, now, SendChain, stationId);
                     }
                     finally
                     {
@@ -467,13 +488,77 @@ namespace cloud.charging.open.CSMS
 
         #endregion
 
-        #region (private) SignAndSend(Station, CSRPEM, CSR, Type, EST, APIKey, At, SendChain)
+        #region (private) TicketCertificateRefused(CSR, Station, Now, out StationId)
+
+        /// <summary>
+        /// The most characters a station id may have, as the station has it.
+        /// </summary>
+        public const Int32 MaxStationIdLength = 48;
+
+        /// <summary>
+        /// Why the CSR of a station key is not sent on - or null, and the
+        /// station id it names.
+        /// </summary>
+        /// <param name="CSR">The CSR, its signature checked.</param>
+        /// <param name="Station">The charging station, by the name it connects under.</param>
+        /// <param name="Now">Now: a certificate of another station that ran out holds the id no more.</param>
+        /// <param name="StationId">The common name of the CSR, where it is not refused.</param>
+        private String? TicketCertificateRefused(CertificateRequest  CSR,
+                                                 String              Station,
+                                                 DateTimeOffset      Now,
+                                                 out String?         StationId)
+        {
+
+            StationId = null;
+
+            var commonName = CommonNameOf(CSR.SubjectName);
+            var operatorId = $"{PartyId.CountryCode}*{PartyId.PartyId}*";
+
+            if (commonName is null ||
+                commonName.Length > MaxStationIdLength ||
+                commonName.Any(character => character <= ' ' || character > '~'))
+            {
+                return $"The CSR is for '{commonName ?? "no common name"}', and the certificate of a station key names the station id it signs as: " +
+                       $"printable characters without spaces, at most {MaxStationIdLength}, as '{operatorId}S1'.";
+            }
+
+            if (!commonName.StartsWith(operatorId, StringComparison.OrdinalIgnoreCase) ||
+                commonName.Length == operatorId.Length)
+            {
+                return $"The CSR is for '{commonName}', and this CSMS signs the station keys of its own stations only: their ids begin with '{operatorId}'.";
+            }
+
+            if (StationCertificates.All.FirstOrDefault(certificate => certificate.CertificateType == CertificateSigningUse.ChargingTicketCertificate.ToString() &&
+                                                                      certificate.Station    != Station &&
+                                                                      certificate.NotAfter   >  Now &&
+                                                                      String.Equals(certificate.CommonName, commonName, StringComparison.OrdinalIgnoreCase)) is { } other)
+            {
+                return $"'{commonName}' is the station id of '{other.Station}', whose charging ticket certificate holds until {other.NotAfter.ToUniversalTime():u}: " +
+                       "a station key signs as one station only.";
+            }
+
+            // ES256: the challenge is signed with ECDSA P-256 and SHA-256.
+            using (var key = CSR.PublicKey.GetECDsaPublicKey())
+            {
+                if (key?.ExportParameters(false).Curve.Oid?.Value != "1.2.840.10045.3.1.7")
+                    return "The CSR is for a key other than of ECDSA P-256, and the station's challenge is signed with ES256.";
+            }
+
+            StationId = commonName;
+            return null;
+
+        }
+
+        #endregion
+
+        #region (private) SignAndSend(Station, CSRPEM, CSR, Type, EST, APIKey, At, SendChain, StationId = null)
 
         /// <summary>
         /// The CSR to the PKI, and the certificate it signs to the station.
         /// </summary>
         /// <param name="CSRPEM">The CSR of the request, as PEM.</param>
         /// <param name="CSR">The CSR of the request, as DER.</param>
+        /// <param name="StationId">The station id a charging ticket certificate names; null for every other.</param>
         private async Task SignAndSend(String                                              Station,
                                        String                                              CSRPEM,
                                        Byte[]                                              CSR,
@@ -481,7 +566,8 @@ namespace cloud.charging.open.CSMS
                                        Uri                                                 EST,
                                        String?                                             APIKey,
                                        DateTimeOffset                                      At,
-                                       Func<String, Task<(String Status, String Detail)>>  SendChain)
+                                       Func<String, Task<(String Status, String Detail)>>  SendChain,
+                                       String?                                             StationId   = null)
         {
 
             var station = Station;
@@ -577,7 +663,8 @@ namespace cloud.charging.open.CSMS
 
                 StationCertificates.Note(station, Type.ToString(), fingerprint, certificate.NotAfter.ToUniversalTime(), "signed", TimeProvider.GetUtcNow(),
                                          certificate.NotBefore.ToUniversalTime(),
-                                         certificate.SerialNumber);
+                                         certificate.SerialNumber,
+                                         StationId);
 
                 Log.Notice($"'{station}' took the {Type} {fingerprint}, signed by '{certificate.Issuer}' and valid until {certificate.NotAfter.ToUniversalTime():u}.",
                            "ocpp", "certificate", "station", "security");

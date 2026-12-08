@@ -29,6 +29,7 @@ function csms({ method, path, body }: Asked): unknown {
         held = { ...held,
                  chargingStationCertificate:  'chargingStationCertificate' in update ? update['chargingStationCertificate'] as string | null : held.chargingStationCertificate,
                  v2gCertificate:              'v2gCertificate'             in update ? update['v2gCertificate']             as string | null : held.v2gCertificate,
+                 chargingTicketCertificate:   'chargingTicketCertificate'  in update ? update['chargingTicketCertificate']  as string | null : held.chargingTicketCertificate,
                  apiKey:                      'apiKey'                     in update ? update['apiKey'] !== null                            : held.apiKey,
                  renewDaysBefore:             'renewDaysBefore'            in update ? update['renewDaysBefore']            as number        : held.renewDaysBefore,
                  ocspResponders:              'ocspResponders'             in update ? update['ocspResponders'] as unknown  as string[]      : held.ocspResponders };
@@ -60,6 +61,7 @@ function aCSMS(): CertificateSigning {
     return {
         chargingStationCertificate:  'https://pki.example.org/.well-known/est/stations',
         v2gCertificate:              null,
+        chargingTicketCertificate:   null,
         apiKey:                      true,
         renewDaysBefore:             30,
         ocspResponders:              [],
@@ -99,6 +101,7 @@ describe('the certificate signing page', () => {
 
         field(root, '#signing-form', 'v2gCertificate').value              = 'https://pki.example.org/.well-known/est/secc';
         field(root, '#signing-form', 'chargingStationCertificate').value  = '';
+        field(root, '#signing-form', 'chargingTicketCertificate').value   = 'https://pki.example.org/.well-known/est/tickets';
 
         submit(root, '#signing-form');
 
@@ -106,7 +109,8 @@ describe('the certificate signing page', () => {
 
         const sent = asked.find(one => one.method === 'PUT')!.body as Record<string, unknown>;
 
-        assert.deepEqual(sent, { chargingStationCertificate: null, v2gCertificate: 'https://pki.example.org/.well-known/est/secc', renewDaysBefore: 30, ocspResponders: [] },
+        assert.deepEqual(sent, { chargingStationCertificate: null, v2gCertificate: 'https://pki.example.org/.well-known/est/secc',
+                                 chargingTicketCertificate: 'https://pki.example.org/.well-known/est/tickets', renewDaysBefore: 30, ocspResponders: [] },
                          'no API key where none was typed');
 
         await until(() => /Saved/.test(root.querySelector('#signing-note')?.textContent ?? ''), 'it did not say it saved');

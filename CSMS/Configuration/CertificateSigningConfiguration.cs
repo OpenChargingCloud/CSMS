@@ -38,6 +38,7 @@ namespace cloud.charging.open.CSMS.Configuration
     /// "certificateSigning": {
     ///   "chargingStationCertificate": "https://pki.example.org/.well-known/est/stations",
     ///   "v2gCertificate":             "https://pki.example.org/.well-known/est/secc",
+    ///   "chargingTicketCertificate":  "https://pki.example.org/.well-known/est/tickets",
     ///   "apiKey":                     "...",
     ///   "renewDaysBefore":            30,
     ///   "ocspResponders":             [ "http://ocsp.example.com/" ]
@@ -79,11 +80,13 @@ namespace cloud.charging.open.CSMS.Configuration
     /// <param name="APIKey">The API key this CSMS signs in to the PKI with; null for none.</param>
     /// <param name="RenewDaysBefore">How many days before a station's certificate runs out the station is asked for a new one; 0 for never, null for the default.</param>
     /// <param name="OCSPResponders">The OCSP responders a station may have asked through this CSMS, beside those on the host of an EST server; null for none.</param>
+    /// <param name="ChargingTicketCertificate">The EST server the certificate of a charging station's station key is signed at - the key it signs its challenge to an app with, before the app hands it a charging ticket; null for none. It needs digitalSignature, and is no certificate to sign in with: a label of its own at the PKI, below the CPO's root.</param>
     public sealed record CertificateSigningConfiguration(Uri?                  ChargingStationCertificate   = null,
                                                          Uri?                  V2GCertificate               = null,
                                                          String?               APIKey                       = null,
                                                          Int32?                RenewDaysBefore              = null,
-                                                         IReadOnlyList<Uri>?   OCSPResponders               = null)
+                                                         IReadOnlyList<Uri>?   OCSPResponders               = null,
+                                                         Uri?                  ChargingTicketCertificate    = null)
     {
 
         #region Data
@@ -123,7 +126,7 @@ namespace cloud.charging.open.CSMS.Configuration
         /// Whether any kind of certificate is signed at all.
         /// </summary>
         public Boolean Signs
-            => ChargingStationCertificate is not null || V2GCertificate is not null;
+            => ChargingStationCertificate is not null || V2GCertificate is not null || ChargingTicketCertificate is not null;
 
         /// <summary>
         /// How long before a station's certificate runs out it is renewed;
@@ -140,6 +143,7 @@ namespace cloud.charging.open.CSMS.Configuration
             => CertificateType switch {
                    "ChargingStationCertificate"  => ChargingStationCertificate,
                    "V2GCertificate"              => V2GCertificate,
+                   "ChargingTicketCertificate"   => ChargingTicketCertificate,
                    _                             => null
                };
 
@@ -158,7 +162,7 @@ namespace cloud.charging.open.CSMS.Configuration
                 return false;
             }
 
-            foreach (var est in new[] { ChargingStationCertificate, V2GCertificate }.OfType<Uri>().Where(address => !IsConnection(address)))
+            foreach (var est in new[] { ChargingStationCertificate, V2GCertificate, ChargingTicketCertificate }.OfType<Uri>().Where(address => !IsConnection(address)))
                 if (String.Equals(est.Host, Responder.Host, StringComparison.OrdinalIgnoreCase) &&
                     (Responder.Port == est.Port || Responder.Port is 80 or 443))
                 {
@@ -193,7 +197,8 @@ namespace cloud.charging.open.CSMS.Configuration
             Error          = null;
 
             if (!TryReadAddress(JSON, "chargingStationCertificate", out var chargingStation, out Error) ||
-                !TryReadAddress(JSON, "v2gCertificate",             out var v2g,             out Error))
+                !TryReadAddress(JSON, "v2gCertificate",             out var v2g,             out Error) ||
+                !TryReadAddress(JSON, "chargingTicketCertificate",  out var chargingTicket,  out Error))
             {
                 return false;
             }
@@ -267,7 +272,7 @@ namespace cloud.charging.open.CSMS.Configuration
 
             }
 
-            Configuration = new CertificateSigningConfiguration(chargingStation, v2g, apiKey, renewDaysBefore, ocspResponders);
+            Configuration = new CertificateSigningConfiguration(chargingStation, v2g, apiKey, renewDaysBefore, ocspResponders, chargingTicket);
             return true;
 
         }
@@ -384,7 +389,8 @@ namespace cloud.charging.open.CSMS.Configuration
                     Update.V2GCertificate             ?? V2GCertificate,
                     Update.APIKey                     ?? APIKey,
                     Update.RenewDaysBefore            ?? RenewDaysBefore,
-                    Update.OCSPResponders             ?? OCSPResponders);
+                    Update.OCSPResponders             ?? OCSPResponders,
+                    Update.ChargingTicketCertificate  ?? ChargingTicketCertificate);
 
         /// <summary>
         /// This section without what the given names of it say: what a JSON
@@ -399,7 +405,8 @@ namespace cloud.charging.open.CSMS.Configuration
                         names.Contains("v2gCertificate")             ? null : V2GCertificate,
                         names.Contains("apiKey")                     ? null : APIKey,
                         names.Contains("renewDaysBefore")            ? null : RenewDaysBefore,
-                        names.Contains("ocspResponders")             ? null : OCSPResponders);
+                        names.Contains("ocspResponders")             ? null : OCSPResponders,
+                        names.Contains("chargingTicketCertificate")  ? null : ChargingTicketCertificate);
 
         }
 
@@ -421,6 +428,7 @@ namespace cloud.charging.open.CSMS.Configuration
             // its connection of the type "PKI" has as well.
             if (ChargingStationCertificate is not null)  json.Add("chargingStationCertificate", ChargingStationCertificate.OriginalString);
             if (V2GCertificate             is not null)  json.Add("v2gCertificate",             V2GCertificate.OriginalString);
+            if (ChargingTicketCertificate  is not null)  json.Add("chargingTicketCertificate",  ChargingTicketCertificate.OriginalString);
 
             if (RenewDaysBefore            is not null)  json.Add("renewDaysBefore",            RenewDaysBefore.Value);
             if (OCSPResponders             is not null)  json.Add("ocspResponders",             new JArray(OCSPResponders.Select(responder => responder.ToString())));
@@ -446,7 +454,8 @@ namespace cloud.charging.open.CSMS.Configuration
             => Signs
                    ? String.Join(" and ", new[] {
                                               ChargingStationCertificate is not null ? $"charging station certificates at {ChargingStationCertificate}" : null,
-                                              V2GCertificate             is not null ? $"V2G certificates at {V2GCertificate}"                          : null
+                                              V2GCertificate             is not null ? $"V2G certificates at {V2GCertificate}"                          : null,
+                                              ChargingTicketCertificate  is not null ? $"charging ticket certificates at {ChargingTicketCertificate}"   : null
                                           }.OfType<String>()) +
                      (APIKey is null ? ", signed in with no API key" : "") +
                      (RenewBefore > TimeSpan.Zero ? $", renewed {RenewBefore.TotalDays:0} days before they run out" : ", never renewed by this CSMS")

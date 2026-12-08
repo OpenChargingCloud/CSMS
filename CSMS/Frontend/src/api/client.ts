@@ -705,6 +705,8 @@ export interface CertificateRenewal {
 export interface CertificateSigning {
     chargingStationCertificate:  string | null;
     v2gCertificate:              string | null;
+    /** The EST server of the certificates of the station keys, which sign a station's challenge for charging tickets. */
+    chargingTicketCertificate:   string | null;
     /** Whether there is an API key; the key itself is never read back. */
     apiKey:                      boolean;
     /** How many days before a certificate runs out the station is asked for a new one; 0 for never. */
@@ -721,6 +723,7 @@ export interface CertificateSigning {
 export interface CertificateSigningUpdate {
     chargingStationCertificate?:  string | null;
     v2gCertificate?:              string | null;
+    chargingTicketCertificate?:   string | null;
     apiKey?:                      string | null;
     renewDaysBefore?:             number | null;
     ocspResponders?:              string[] | null;

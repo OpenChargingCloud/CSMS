@@ -116,16 +116,33 @@ namespace cloud.charging.open.CSMS
                                                                             CancellationToken                   CancellationToken)
         {
 
+            // Without a type, the charge point's own certificate, as the
+            // security extension has it; with one, the kind it names - and the
+            // certificate goes back with that type, to the key it was for.
+            var type    = Request.CertificateType is String named
+                              ? SigningUse.TryParse(named, out var use) ? use : (SigningUse?) null
+                              : SigningUse.ChargingStationCertificate;
+
+            if (type is null)
+            {
+
+                Log.Warning($"The SignCertificate request of '{Request.NetworkPath.Source}' for a {Request.CertificateType} was rejected: this CSMS signs no {Request.CertificateType}.", "ocpp", "certificate", "station");
+
+                return Task.FromResult(new OCPPv1_6_CS.SignCertificateResponse(Request, OCPPv1_6.GenericStatus.Rejected));
+
+            }
+
             var refused = BeginSigning(Request,
                                        Request.NetworkPath.Source.ToString(),
-                                       SigningUse.ChargingStationCertificate,
+                                       type.Value,
                                        Request.CSR,
                                        async pem => {
 
                                            var response = await csms16.OCPP.OUT.CertificateSigned(
                                                                     new OCPPv1_6_CS.CertificateSignedRequest(
                                                                         SourceRouting.To(Request.NetworkPath.Source),
-                                                                        OCPPCommon.CertificateChain.Parse(pem)
+                                                                        OCPPCommon.CertificateChain.Parse(pem),
+                                                                        CertificateType: Request.CertificateType
                                                                     )
                                                                 );
 
@@ -365,6 +382,10 @@ namespace cloud.charging.open.CSMS
             var trigger = CertificateType switch {
                               "ChargingStationCertificate"  => OCPPv1_6.MessageTrigger.SignChargePointCertificate,
                               "V2GCertificate"              => OCPPv1_6.MessageTrigger.SignV2GCertificate,
+                              // OCPP 1.6 has no trigger of its own for it: a
+                              // station with a station key answers this one
+                              // with the CSR of that key.
+                              "ChargingTicketCertificate"   => OCPPv1_6.MessageTrigger.SignChargePointCertificate,
                               _                             => (OCPPv1_6.MessageTrigger?) null
                           };
 

@@ -129,6 +129,17 @@ export const certificateSigningPage: Page = {
                                 none: the station is told this CSMS signs none.
                             </span>
 
+                            <label>Charging ticket certificates
+                                <input type="url" name="chargingTicketCertificate" placeholder="https://pki.example.org/.well-known/est/tickets"
+                                       .defaultValue=${signing.chargingTicketCertificate ?? ''} ?disabled=${!mayChange} />
+                            </label>
+                            <span class="hint">
+                                The certificate of a station's station key, which signs its challenge to an app before the
+                                app hands it a charging ticket: ECDSA P-256 with digitalSignature, below the CPO's root. Its
+                                common name is the station id it signs as, beginning with this CPO's id, and held by one
+                                station only.
+                            </span>
+
                             <label>API key
                                 <input type="password" name="apiKey" autocomplete="new-password"
                                        placeholder=${signing.apiKey ? 'kept - type a new one to replace it' : 'none'} ?disabled=${!mayChange} />
@@ -198,6 +209,7 @@ export const certificateSigningPage: Page = {
                                     <select name="certificateType">
                                         <option value="ChargingStationCertificate">Charging station certificate</option>
                                         <option value="V2GCertificate">V2G certificate</option>
+                                        <option value="ChargingTicketCertificate">Charging ticket certificate</option>
                                     </select>
                                 </label>
                                 <button type="submit" class="btn">Ask for a new one</button>
@@ -278,6 +290,7 @@ export const certificateSigningPage: Page = {
 
             const station = field(form, 'chargingStationCertificate', false).trim();
             const v2g     = field(form, 'v2gCertificate', false).trim();
+            const tickets = field(form, 'chargingTicketCertificate', false).trim();
             const apiKey  = field(form, 'apiKey', false).trim();
             const remove  = form.querySelector('[name="removeAPIKey"]') !== null && isChecked(form, 'removeAPIKey');
             const days    = numberField(form, 'renewDaysBefore');
@@ -289,6 +302,7 @@ export const certificateSigningPage: Page = {
             const update: CertificateSigningUpdate = {
                 chargingStationCertificate:  station.length > 0 ? station : null,
                 v2gCertificate:              v2g.length     > 0 ? v2g     : null,
+                chargingTicketCertificate:   tickets.length > 0 ? tickets : null,
                 // Emptied: the default, as null says.
                 renewDaysBefore:             Number.isNaN(days) ? null : days,
                 ocspResponders:              ocsp,
