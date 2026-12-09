@@ -187,35 +187,43 @@ namespace cloud.charging.open.CSMS.OCPP
     /// </summary>
     /// <param name="LocalController">The Local Controller, by its identity at this CSMS.</param>
     /// <param name="CurrentKeyPin">The key pin of the key its station port presents now, as last read: EVQICtrlr[TLSServer].ActiveKeyPin.</param>
-    /// <param name="NextKeyPin">The key pin of the next key it announced, as last read; null for none.</param>
+    /// <param name="NextKeyPin">The key pin of the key whose start lies ahead and comes first, as last read - the one it presents next by itself; null for none.</param>
     /// <param name="KeyCreated">When its current key was made, as last read.</param>
     /// <param name="Read">When the pins were last read; null where they never were.</param>
     /// <param name="Stations">The charging stations behind it.</param>
     /// <param name="Uplink">Its own line to this CSMS, where it reported a key pin of it; null where it never did.</param>
+    /// <param name="KeyPins">The key pins of every key of its station port that had not ended, as last read: EVQICtrlr[TLSServer].KeyPins, the current one first.</param>
+    /// <param name="NextKeyValidFrom">The start of the next key, as last read.</param>
     public sealed record LocalControllerKeyPins(String                        LocalController,
-                                                String?                       CurrentKeyPin   = null,
-                                                String?                       NextKeyPin      = null,
-                                                DateTimeOffset?               KeyCreated      = null,
-                                                DateTimeOffset?               Read            = null,
-                                                IReadOnlyList<StationPinSet>? Stations        = null,
-                                                LocalControllerUplink?        Uplink          = null)
+                                                String?                       CurrentKeyPin     = null,
+                                                String?                       NextKeyPin        = null,
+                                                DateTimeOffset?               KeyCreated        = null,
+                                                DateTimeOffset?               Read              = null,
+                                                IReadOnlyList<StationPinSet>? Stations          = null,
+                                                LocalControllerUplink?        Uplink            = null,
+                                                IReadOnlyList<String>?        KeyPins           = null,
+                                                DateTimeOffset?               NextKeyValidFrom  = null)
     {
 
         /// <summary>
-        /// The key pins a station behind it is to hold: the current key's, and the next key's where one is
-        /// announced - the current one first.
+        /// The key pins a station behind it is to hold: those of every key that had not ended, the current one
+        /// first - or, where those were not read, the current key's and the next key's.
         /// </summary>
         public IReadOnlyList<String> Pins
 
-            => [.. new[] { CurrentKeyPin, NextKeyPin }.OfType<String>()];
+            => KeyPins is { Count: > 0 }
+                   ? KeyPins
+                   : [.. new[] { CurrentKeyPin, NextKeyPin }.OfType<String>()];
 
         public JObject ToJSON()
 
             => new (
-                   new JProperty("localController",  LocalController),
-                   new JProperty("currentKeyPin",    CurrentKeyPin),
-                   new JProperty("nextKeyPin",       NextKeyPin),
-                   new JProperty("keyCreated",       KeyCreated?.ToUniversalTime().ToString("o")),
+                   new JProperty("localController",   LocalController),
+                   new JProperty("currentKeyPin",     CurrentKeyPin),
+                   new JProperty("nextKeyPin",        NextKeyPin),
+                   new JProperty("nextKeyValidFrom",  NextKeyValidFrom?.ToUniversalTime().ToString("o")),
+                   new JProperty("keyPins",           new JArray(Pins)),
+                   new JProperty("keyCreated",        KeyCreated?.ToUniversalTime().ToString("o")),
                    new JProperty("read",             Read?.ToUniversalTime().ToString("o")),
                    new JProperty("stations",         new JArray((Stations ?? []).Select(station => station.ToJSON()))),
                    new JProperty("uplink",           Uplink?.ToJSON())
@@ -238,7 +246,11 @@ namespace cloud.charging.open.CSMS.OCPP
                            KeyPinStore.ParseTime(JSON["keyCreated"]),
                            KeyPinStore.ParseTime(JSON["read"]),
                            [.. (JSON["stations"] as JArray ?? []).Select(StationPinSet.TryParse).OfType<StationPinSet>()],
-                           LocalControllerUplink.TryParse(JSON["uplink"])
+                           LocalControllerUplink.TryParse(JSON["uplink"]),
+                           JSON["keyPins"] is JArray keyPins
+                               ? [.. keyPins.Where(pin => pin.Type == JTokenType.String).Select(pin => pin.Value<String>()!)]
+                               : null,
+                           KeyPinStore.ParseTime(JSON["nextKeyValidFrom"])
                        );
 
             }
@@ -492,16 +504,19 @@ namespace cloud.charging.open.CSMS.OCPP
 
         #endregion
 
-        #region NotePins(LocalController, CurrentKeyPin, NextKeyPin, KeyCreated, At)
+        #region NotePins(LocalController, CurrentKeyPin, NextKeyPin, KeyCreated, At, KeyPins = null, NextKeyValidFrom = null)
 
         /// <summary>
-        /// The key pins read of a Local Controller.
+        /// The key pins read of a Local Controller: the current key's, the next key's with its start, and those
+        /// of every key that has not ended.
         /// </summary>
-        public void NotePins(String           LocalController,
-                             String?          CurrentKeyPin,
-                             String?          NextKeyPin,
-                             DateTimeOffset?  KeyCreated,
-                             DateTimeOffset   At)
+        public void NotePins(String                  LocalController,
+                             String?                 CurrentKeyPin,
+                             String?                 NextKeyPin,
+                             DateTimeOffset?         KeyCreated,
+                             DateTimeOffset          At,
+                             IReadOnlyList<String>?  KeyPins            = null,
+                             DateTimeOffset?         NextKeyValidFrom   = null)
         {
 
             lock (updateLock)
@@ -510,10 +525,12 @@ namespace cloud.charging.open.CSMS.OCPP
                 controllers[LocalController] = (controllers.TryGetValue(LocalController, out var known)
                                                     ? known
                                                     : new LocalControllerKeyPins(LocalController, Stations: [])) with {
-                                                   CurrentKeyPin  = CurrentKeyPin,
-                                                   NextKeyPin     = NextKeyPin,
-                                                   KeyCreated     = KeyCreated,
-                                                   Read           = At
+                                                   CurrentKeyPin     = CurrentKeyPin,
+                                                   NextKeyPin        = NextKeyPin,
+                                                   NextKeyValidFrom  = NextKeyValidFrom,
+                                                   KeyPins           = KeyPins,
+                                                   KeyCreated        = KeyCreated,
+                                                   Read              = At
                                                };
 
                 Save();

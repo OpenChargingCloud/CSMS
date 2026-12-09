@@ -40,17 +40,20 @@ namespace cloud.charging.open.CSMS.CommandLine
     /// <para>
     /// keyPins lists every local controller with the key pins last read of it and the stations behind it;
     /// keyPins show &lt;controller&gt; one controller; keyPins rollover &lt;controller&gt; [grace] rolls it over to
-    /// its announced next key - every station handed [current, next], each asked whether it has the next pin,
-    /// the controller switched only then, and after the grace period - seconds, or 30s, 5m, 1h; 0 for at once
-    /// - every station handed [next]; keyPins confirm &lt;station|controller&gt; hands a station, or every station
-    /// behind a controller, the controller's pins as it reports them now; keyPins forget &lt;station&gt; forgets the
+    /// its key whose start lies ahead (Key Pins Specification 0.2, 10.3) - every station handed the pins of
+    /// every key that has not ended, each asked whether it has the next key's, that key's start written to now
+    /// only then, the old key's end to the end of the grace period - seconds, or 30s, 5m, 1h; 0 for at once -,
+    /// and every station handed the pins left once it has passed; keyPins confirm &lt;station|controller&gt; hands
+    /// a station, or every station behind a controller, the controller's pins as it reports them now; keyPins
+    /// forget &lt;station&gt; forgets the
     /// controller a station that moved was behind, and the route through it, so that its next BootNotification
     /// notes it behind the controller it comes through. keyPins signer shows the public key of
     /// the signing key, in the form a station's pin set signers take it; keyPins signer create makes it.
     /// </para>
     /// <para>
     /// Looking is at the stations' permission, as the page of the certificate signing reads; everything that
-    /// changes whom a station believes - a pin set, a switch, the signing key, where a station's pin sets go -
+    /// changes whom a station believes - a pin set, a key's start or end, the signing key, where a station's
+    /// pin sets go -
     /// is at the certificates', which
     /// only the administrators have. The console may do everything.
     /// </para>
@@ -183,8 +186,14 @@ namespace cloud.charging.open.CSMS.CommandLine
                          (connected ? overlay ? "connected, in the overlay network" : "connected, in standard mode" : "not connected");
 
             yield return Controller.Read is DateTimeOffset read
-                             ? $"  key pins read {read.ToLocalTime():yyyy-MM-dd HH:mm:ss}: current {Controller.CurrentKeyPin ?? "-"}, next {Controller.NextKeyPin ?? "none announced"}" +
-                               (Controller.KeyCreated is DateTimeOffset created ? $", current key made {created.ToLocalTime():yyyy-MM-dd}" : "")
+                             ? $"  key pins read {read.ToLocalTime():yyyy-MM-dd HH:mm:ss}: current {Controller.CurrentKeyPin ?? "-"}" +
+                               (Controller.KeyCreated is DateTimeOffset created ? $", made {created.ToLocalTime():yyyy-MM-dd}" : "") +
+                               (Controller.NextKeyPin is String next
+                                    ? $"; next {next}" + (Controller.NextKeyValidFrom is DateTimeOffset from ? $" from {from.ToLocalTime():yyyy-MM-dd HH:mm:ss}" : "")
+                                    : "; no key whose start lies ahead") +
+                               (Controller.Pins.Where(pin => pin != Controller.CurrentKeyPin && pin != Controller.NextKeyPin).ToArray() is { Length: > 0 } others
+                                    ? $"; not ended yet {String.Join(", ", others)}"
+                                    : "")
                              : "  key pins not read yet";
 
             if (Controller.Uplink is LocalControllerUplink uplink)
@@ -236,7 +245,7 @@ namespace cloud.charging.open.CSMS.CommandLine
 
             }
 
-            cli.Node.Log.Notice($"{cli.Caller.Asker} rolls the local controller '{LocalController}' over to its next key.",
+            cli.Node.Log.Notice($"{cli.Caller.Asker} rolls the local controller '{LocalController}' over to its key whose start lies ahead.",
                                 cli.Caller.Tags("ocpp", "keypins", "security"));
 
             var run = await cli.CSMS.RolloverAsync(LocalController, grace, CancellationToken);

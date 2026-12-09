@@ -18,6 +18,7 @@
 #region Usings
 
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
@@ -56,7 +57,8 @@ namespace cloud.charging.open.CSMS.Tests
     /// <para>
     /// The local controller lc001 and the station cs001 behind it are one plain WebSocket that connects to the CSMS
     /// in the overlay network - X-OCPP-NetworkingMode: OverlayNetwork - and answers what is addressed to either
-    /// as each of them would: the controller its EVQICtrlr[TLSServer], the station its TLSClientController,
+    /// as each of them would: the controller its EVQICtrlr[TLSServer] of the Key Pins Specification 0.2 - keys
+    /// with a start and an end, the newest one valid presented -, the station its TLSClientController,
     /// whose pin sets it takes only where they verify as a station verifies them - by the CSMS's public key, for
     /// cs001, without a time window - and only with a higher version. What the CSMS asked of whom, in its
     /// order, is kept.
@@ -105,8 +107,222 @@ namespace cloud.charging.open.CSMS.Tests
 
             #region The controller
 
-            public KeyPin   Current             { get; set; } = APin();
-            public KeyPin?  Next                { get; set; } = APin();
+            /// <summary>
+            /// Whether it refuses every end the CSMS writes, with "NoValidKey".
+            /// </summary>
+            public Boolean RefusesEnds { get; set; }
+
+            /// <summary>
+            /// A server key of the controller's station port: its pin, when it was made, and its start and its end
+            /// as they were written.
+            /// </summary>
+            public sealed class ServerKey(KeyPin           Pin,
+                                          DateTimeOffset   Created,
+                                          DateTimeOffset?  From    = null,
+                                          DateTimeOffset?  Until   = null)
+            {
+
+                public KeyPin           Pin      { get; }      = Pin;
+                public DateTimeOffset   Created  { get; }      = Created;
+                public DateTimeOffset?  From     { get; set; } = From;
+                public DateTimeOffset?  Until    { get; set; } = Until;
+
+                public DateTimeOffset   Start
+                    => From ?? Created;
+
+                public Boolean ValidAt(DateTimeOffset Moment)
+                    => Start <= Moment && (Until is null || Until > Moment);
+
+            }
+
+            private readonly Object keysLock = new ();
+
+            /// <summary>
+            /// The keys of its station port: one valid since a day ago, and one made an hour ago whose start
+            /// lies two days ahead.
+            /// </summary>
+            public List<ServerKey>  Keys    { get; } = [ new (APin(), DateTimeOffset.UtcNow.AddDays(-1)),
+                                                         new (APin(), DateTimeOffset.UtcNow.AddHours(-1), DateTimeOffset.UtcNow.AddDays(2)) ];
+
+            /// <summary>
+            /// The starts and ends the CSMS wrote, in its order.
+            /// </summary>
+            public ConcurrentQueue<(String Variable, KeyPin Pin, DateTimeOffset? At)>  Written  { get; } = new ();
+
+            /// <summary>
+            /// The key it presents: the newest one already valid.
+            /// </summary>
+            public KeyPin Current
+            {
+                get
+                {
+                    lock (keysLock)
+                        return Presented(DateTimeOffset.UtcNow).Pin;
+                }
+            }
+
+            /// <summary>
+            /// The key whose start lies ahead and comes first; null for none.
+            /// </summary>
+            public KeyPin? Next
+            {
+                get
+                {
+                    lock (keysLock)
+                    {
+                        var now = DateTimeOffset.UtcNow;
+                        return Keys.Where(key => key.Start > now).OrderBy(key => key.Start).FirstOrDefault()?.Pin;
+                    }
+                }
+            }
+
+            public ServerKey KeyOf(KeyPin Pin)
+            {
+                lock (keysLock)
+                    return Keys.First(key => key.Pin == Pin);
+            }
+
+            /// <summary>
+            /// Every key whose start lies ahead taken out.
+            /// </summary>
+            public void TakeOutTheKeysAhead()
+            {
+                lock (keysLock)
+                {
+                    var now = DateTimeOffset.UtcNow;
+                    Keys.RemoveAll(key => key.Start > now);
+                }
+            }
+
+            /// <summary>
+            /// The newest key valid at the given moment - or, where none is, the one whose end passed last.
+            /// </summary>
+            private ServerKey Presented(DateTimeOffset Moment)
+
+                => Keys.Where(key => key.ValidAt(Moment)).OrderByDescending(key => key.Start).FirstOrDefault()
+                       ?? Keys.OrderByDescending(key => key.Until).First();
+
+            /// <summary>
+            /// KeyPins: every key that has not ended, the one presented first, then by their start, the latest
+            /// first.
+            /// </summary>
+            private IEnumerable<ServerKey> Listed(DateTimeOffset Moment)
+            {
+
+                var presented = Presented(Moment);
+
+                return [ presented,
+                         .. Keys.Where(key => key != presented && (key.Until is null || key.Until > Moment)).
+                                 OrderByDescending(key => key.Start) ];
+
+            }
+
+            /// <summary>
+            /// A variable of EVQICtrlr[TLSServer], as the controller answers it: NextKeyPin of version 0.1 is
+            /// unknown, and so is a key pin that is no key of the port.
+            /// </summary>
+            private (String Status, String? Value) ValueOf(String   Variable,
+                                                           String?  Instance)
+            {
+
+                lock (keysLock)
+                {
+
+                    var now = DateTimeOffset.UtcNow;
+
+                    if (!String.IsNullOrEmpty(Instance))
+                    {
+
+                        var key = Keys.FirstOrDefault(key => String.Equals(key.Pin.ToHex(), Instance, StringComparison.OrdinalIgnoreCase));
+
+                        if (key is null)
+                            return ("UnknownVariable", null);
+
+                        return Variable switch {
+                                   "KeyValidFrom"   => ("Accepted", key.From?. ToString("o") ?? ""),
+                                   "KeyValidUntil"  => ("Accepted", key.Until?.ToString("o") ?? ""),
+                                   "KeyCreated"     => ("Accepted", key.Created.ToString("o")),
+                                   _                => ("UnknownVariable", null)
+                               };
+
+                    }
+
+                    var presented = Presented(now);
+
+                    return Variable switch {
+                               "ActiveKeyPin"   => ("Accepted", presented.Pin.ToHex()),
+                               "KeyPins"        => ("Accepted", String.Join(",", Listed(now).Select(key => key.Pin.ToHex()))),
+                               "KeyCreated"     => ("Accepted", presented.Created.ToString("o")),
+                               "RawPublicKeys"  => ("Accepted", "Off"),
+                               _                => ("UnknownVariable", null)
+                           };
+
+                }
+
+            }
+
+            /// <summary>
+            /// A start or an end the CSMS writes, taken as the controller takes it: ActiveKeyPin is read-only, a
+            /// key pin that is no key of the port is "UnknownVariable", an end not after the start
+            /// "InvalidValue", and what would leave no key valid now "NoValidKey".
+            /// </summary>
+            private (String Status, String? Reason) WriteWindow(String   Variable,
+                                                                String?  Instance,
+                                                                String?  Value)
+            {
+
+                if (Variable is not ("KeyValidFrom" or "KeyValidUntil") || String.IsNullOrEmpty(Instance))
+                    return ("Rejected", "ReadOnly");
+
+                if (Variable == "KeyValidUntil" && RefusesEnds)
+                    return ("Rejected", "NoValidKey");
+
+                lock (keysLock)
+                {
+
+                    var key = Keys.FirstOrDefault(key => String.Equals(key.Pin.ToHex(), Instance, StringComparison.OrdinalIgnoreCase));
+
+                    if (key is null)
+                        return ("UnknownVariable", null);
+
+                    DateTimeOffset? at = null;
+
+                    if (!String.IsNullOrEmpty(Value))
+                    {
+
+                        if (!DateTimeOffset.TryParse(Value, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsed))
+                            return ("Rejected", "InvalidValue");
+
+                        at = parsed;
+
+                    }
+
+                    var (from, until) = Variable == "KeyValidFrom"
+                                            ? (at,       key.Until)
+                                            : (key.From, at);
+
+                    if (until is not null && until <= (from ?? key.Created))
+                        return ("Rejected", "InvalidValue");
+
+                    var (wasFrom, wasUntil) = (key.From, key.Until);
+
+                    key.From   = from;
+                    key.Until  = until;
+
+                    if (!Keys.Any(key => key.ValidAt(DateTimeOffset.UtcNow)))
+                    {
+                        key.From   = wasFrom;
+                        key.Until  = wasUntil;
+                        return ("Rejected", "NoValidKey");
+                    }
+
+                    Written.Enqueue((Variable, key.Pin, at));
+
+                    return ("Accepted", null);
+
+                }
+
+            }
 
             #endregion
 
@@ -409,18 +625,23 @@ namespace cloud.charging.open.CSMS.Tests
 
                 if (Action == "GetVariables")
                     return new JObject(new JProperty("getVariableResult", new JArray(
-                               (Payload["getVariableData"] as JArray ?? []).OfType<JObject>().Select(data => new JObject(
-                                   new JProperty("attributeStatus",  "Accepted"),
-                                   new JProperty("attributeValue",   (data["variable"]?["name"]?.Value<String>()) switch {
-                                                                          "ActiveKeyPin"  => Current.ToHex(),
-                                                                          "NextKeyPin"    => Next?.ToHex() ?? "",
-                                                                          "KeyPins"       => String.Join(",", new[] { Current, Next }.OfType<KeyPin>().Select(pin => pin.ToHex())),
-                                                                          "KeyCreated"    => "2026-10-01T00:00:00.000Z",
-                                                                          _               => ""
-                                                                      }),
-                                   new JProperty("component",        data["component"]),
-                                   new JProperty("variable",         data["variable"])
-                               ))
+                               (Payload["getVariableData"] as JArray ?? []).OfType<JObject>().Select(data => {
+
+                                   var (status, value) = ValueOf(data["variable"]?["name"]?.    Value<String>() ?? "",
+                                                                 data["variable"]?["instance"]?.Value<String>());
+
+                                   var result = new JObject(
+                                                    new JProperty("attributeStatus",  status),
+                                                    new JProperty("component",        data["component"]),
+                                                    new JProperty("variable",         data["variable"])
+                                                );
+
+                                   if (value is not null)
+                                       result.Add("attributeValue", value);
+
+                                   return result;
+
+                               })
                            )));
 
                 // The SSH keys of its stations: the station's one old key listed, the next one installed, the
@@ -441,21 +662,20 @@ namespace cloud.charging.open.CSMS.Tests
                     return new JObject(new JProperty("setVariableResult", new JArray(
                                (Payload["setVariableData"] as JArray ?? []).OfType<JObject>().Select(data => {
 
-                                   var switched = data["variable"]?["name"]?.Value<String>() == "ActiveKeyPin" &&
-                                                  Next is not null &&
-                                                  data["attributeValue"]?.Value<String>() == Next.ToHex();
+                                   var (status, reason) = WriteWindow(data["variable"]?["name"]?.    Value<String>() ?? "",
+                                                                      data["variable"]?["instance"]?.Value<String>(),
+                                                                      data["attributeValue"]?.        Value<String>());
 
-                                   if (switched)
-                                   {
-                                       Current = Next!;
-                                       Next    = null;
-                                   }
+                                   var result = new JObject(
+                                                    new JProperty("attributeStatus",  status),
+                                                    new JProperty("component",        data["component"]),
+                                                    new JProperty("variable",         data["variable"])
+                                                );
 
-                                   return new JObject(
-                                              new JProperty("attributeStatus",  switched ? "Accepted" : "Rejected"),
-                                              new JProperty("component",        data["component"]),
-                                              new JProperty("variable",         data["variable"])
-                                          );
+                                   if (reason is not null)
+                                       result.Add("attributeStatusInfo", new JObject(new JProperty("reasonCode", reason)));
+
+                                   return result;
 
                                })
                            )));
@@ -1256,9 +1476,11 @@ namespace cloud.charging.open.CSMS.Tests
         #region TheRollover_HandsTheNextPin_AsksForIt_SwitchesOnlyThen_AndTakesTheOldAway()
 
         /// <summary>
-        /// The rollover in its order: the controller's pins read; the station handed [current, next] with the
-        /// version above its own; asked whether it has the next pin; only then the controller switched; and the
-        /// station handed [next] with the version above that. The controller stays connected throughout.
+        /// The rollover in its order (Key Pins Specification 0.2, 10.3): the controller's keys read; the station
+        /// handed [current, next] with the version above its own; asked whether it has the next pin; only then
+        /// the next key's start written to a moment that has come - and the old key's end after it, ActiveKeyPin
+        /// never -; and the station handed [next] with the version above that. The controller presents the next
+        /// key, the old one has ended, and the controller stays connected throughout.
         /// </summary>
         [Test]
         public async Task TheRollover_HandsTheNextPin_AsksForIt_SwitchesOnlyThen_AndTakesTheOldAway()
@@ -1292,6 +1514,17 @@ namespace cloud.charging.open.CSMS.Tests
                 Assert.That(lc.Taken.Select(taken => taken.Version), Is.EqualTo(new[] { 6UL, 7UL }));
                 Assert.That(lc.StationPins,                   Is.EqualTo(new[] { next }));
                 Assert.That(lc.Current,                       Is.EqualTo(next), "the controller was not switched");
+
+                Assert.That(lc.Written.Select(written => $"{written.Variable}[{written.Pin}]"),
+                                                              Is.EqualTo(new[] { $"KeyValidFrom[{next}]", $"KeyValidUntil[{current}]" }),
+                                                              "not the next key's start, and then the old key's end");
+                Assert.That(lc.Written.First().At,            Is.LessThanOrEqualTo(DateTimeOffset.UtcNow).And.GreaterThan(DateTimeOffset.UtcNow.AddMinutes(-1)),
+                                                              "the next key's start is no moment that has just come");
+                Assert.That(lc.KeyOf(current).Until,          Is.EqualTo(lc.Written.First().At), "the old key does not end at the switch, with no grace");
+                Assert.That(lc.Asked.Any(asked => asked.Destination == "lc001" &&
+                                                  asked.Payload.ToString().Contains("ActiveKeyPin") &&
+                                                  asked.Action == "SetVariables"),
+                                                              Is.False, "ActiveKeyPin was written");
 
                 Assert.That(CSMS.IsConnected("lc001"),        Is.True, "the controller lost its connection");
                 Assert.That(CSMS.KeyPins.Get("lc001")?.CurrentKeyPin, Is.EqualTo(next.ToHex()), "the store does not say what the controller presents now");
@@ -1329,8 +1562,118 @@ namespace cloud.charging.open.CSMS.Tests
             Assert.Multiple(() => {
                 Assert.That(run.Done,                         Is.False, "the rollover was done");
                 Assert.That(run.Said.LastOrDefault() ?? "",   Does.Contain("cs001").And.Contain("is not switched"));
-                Assert.That(IndexOf("lc001", "SetVariables"), Is.EqualTo(-1), $"the controller was told to switch: {Asked}");
+                Assert.That(IndexOf("lc001", "SetVariables"), Is.EqualTo(-1), $"a start or an end was written - the next key's start lies two days ahead: {Asked}");
                 Assert.That(lc.Current,                       Is.EqualTo(current));
+            });
+
+        }
+
+        #endregion
+
+        #region ANearStart_IsMovedLater_WhereAStationDoesNotHaveTheNextPin()
+
+        /// <summary>
+        /// The controller presents its next key by itself at its start. Where that start comes within a day and a
+        /// station does not have the next pin, the rollover moves the start a day ahead - and writes nothing
+        /// else: the controller keeps presenting its key, and the old key does not end.
+        /// </summary>
+        [Test]
+        public async Task ANearStart_IsMovedLater_WhereAStationDoesNotHaveTheNextPin()
+        {
+
+            ASigningKey();
+
+            lc.PinSetSigner  = null;
+            lc.StationPins   = [ lc.Current ];
+
+            var current      = lc.Current;
+            var next         = lc.Next!;
+
+            lc.KeyOf(next).From = DateTimeOffset.UtcNow.AddHours(1);
+
+            var run          = await CSMS.RolloverAsync("lc001", TimeSpan.Zero);
+
+            Assert.Multiple(() => {
+                Assert.That(run.Done,                                       Is.False, "the rollover was done");
+                Assert.That(run.Said,                                       Has.Some.Contains($"The start of the next key {next} is moved to"));
+                Assert.That(run.Said.LastOrDefault() ?? "",                 Does.Contain("cs001").And.Contain("is not switched"));
+                Assert.That(lc.Written.Select(written => $"{written.Variable}[{written.Pin}]"),
+                                                                            Is.EqualTo(new[] { $"KeyValidFrom[{next}]" }));
+                Assert.That(lc.KeyOf(next).From,                            Is.GreaterThan(DateTimeOffset.UtcNow.AddHours(23)), "the start was not moved a day ahead");
+                Assert.That(lc.KeyOf(current).Until,                        Is.Null, "the old key ends");
+                Assert.That(lc.Current,                                     Is.EqualTo(current));
+            });
+
+        }
+
+        #endregion
+
+        #region TheKeysOfAController_AreReadWithTheirStartAndEnd()
+
+        /// <summary>
+        /// The controller's keys as the CSMS reads them - KeyPins, ActiveKeyPin and each key's KeyValidFrom,
+        /// KeyValidUntil and KeyCreated with its pin as the instance - and as the store keeps them: the current
+        /// key, the next one with its start, and every key that has not ended; NextKeyPin of version 0.1 is
+        /// not asked for.
+        /// </summary>
+        [Test]
+        public async Task TheKeysOfAController_AreReadWithTheirStartAndEnd()
+        {
+
+            var current      = lc.Current;
+            var next         = lc.Next!;
+            var start        = lc.KeyOf(next).From!.Value;
+
+            var keys         = await CSMS.ReadLocalControllerKeysAsync("lc001");
+            var noted        = CSMS.KeyPins.Get("lc001");
+
+            Assert.Multiple(() => {
+                Assert.That(keys.Problem,                                   Is.Null);
+                Assert.That(keys.Current,                                   Is.EqualTo(current));
+                Assert.That(keys.Next,                                      Is.EqualTo(next));
+                Assert.That(keys.Pins,                                      Is.EqualTo(new[] { current, next }));
+                Assert.That(keys.KeyOf(next)?.ValidFrom,                    Is.EqualTo(start));
+                Assert.That(keys.KeyOf(next)?.Created,                      Is.EqualTo(lc.KeyOf(next).Created));
+                Assert.That(keys.KeyOf(current)?.ValidFrom,                 Is.Null);
+                Assert.That(keys.KeyOf(current)?.ValidUntil,                Is.Null);
+                Assert.That(keys.KeyCreated,                                Is.EqualTo(lc.KeyOf(current).Created));
+                Assert.That(noted?.CurrentKeyPin,                           Is.EqualTo(current.ToHex()));
+                Assert.That(noted?.NextKeyPin,                              Is.EqualTo(next.ToHex()));
+                Assert.That(noted?.NextKeyValidFrom,                        Is.EqualTo(start));
+                Assert.That(noted?.Pins,                                    Is.EqualTo(new[] { current.ToHex(), next.ToHex() }));
+                Assert.That(lc.Asked.Any(asked => asked.Payload.ToString().Contains("NextKeyPin")),
+                                                                            Is.False, "NextKeyPin of version 0.1 was asked for");
+            });
+
+        }
+
+        #endregion
+
+        #region AKeyThatDoesNotEnd_IsNotTakenAwayFromTheStations()
+
+        /// <summary>
+        /// A controller that refuses the old key's end leaves the old key valid: the rollover says why and that
+        /// the stations keep its pin, and does not take it away.
+        /// </summary>
+        [Test]
+        public async Task AKeyThatDoesNotEnd_IsNotTakenAwayFromTheStations()
+        {
+
+            lc.PinSetSigner  = ASigningKey();
+            lc.StationPins   = [ lc.Current ];
+
+            var current      = lc.Current;
+            var next         = lc.Next!;
+
+            lc.RefusesEnds   = true;
+
+            var run          = await CSMS.RolloverAsync("lc001", TimeSpan.Zero);
+
+            Assert.Multiple(() => {
+                Assert.That(run.Done,                                       Is.False, String.Join(Environment.NewLine, run.Said));
+                Assert.That(run.Said,                                       Has.Some.Contains($"The end of the old key {current} could not be written"));
+                Assert.That(lc.Current,                                     Is.EqualTo(next), "the next key's start was not written");
+                Assert.That(lc.StationPins,                                 Is.EqualTo(new[] { current, next }), "the old key pin was taken away");
             });
 
         }
@@ -1340,7 +1683,7 @@ namespace cloud.charging.open.CSMS.Tests
         #region WithoutANextKey_TheRolloverIsRefused_AndSaysHowToAnnounceOne()
 
         /// <summary>
-        /// A controller that announced no next key cannot be rolled over: refused, with how to announce one,
+        /// A controller without a key whose start lies ahead cannot be rolled over: refused, with how to make one,
         /// and nothing is sent to anybody.
         /// </summary>
         [Test]
@@ -1348,13 +1691,13 @@ namespace cloud.charging.open.CSMS.Tests
         {
 
             lc.PinSetSigner  = ASigningKey();
-            lc.Next          = null;
+            lc.TakeOutTheKeysAhead();
 
             var run          = await CSMS.RolloverAsync("lc001", TimeSpan.Zero);
 
             Assert.Multiple(() => {
                 Assert.That(run.Done,                                              Is.False);
-                Assert.That(run.Said.Single(),                                     Does.Contain("serverKeys next"));
+                Assert.That(run.Said.Single(),                                     Does.Contain("serverKeys create from"));
                 Assert.That(lc.Asked.Select(asked => asked.Action).Distinct(),     Is.EqualTo(new[] { "GetVariables" }), $"more than the pins were asked: {Asked}");
             });
 
@@ -1395,7 +1738,8 @@ namespace cloud.charging.open.CSMS.Tests
         #region TheGracePeriod_KeepsTheOldPin_UntilItIsOver()
 
         /// <summary>
-        /// After the switch the old pin stays for the grace period, and is taken away once it is over.
+        /// After the switch the old key stays valid for the grace period - its end written there - and its pin
+        /// is taken away once it is over.
         /// </summary>
         [Test]
         public async Task TheGracePeriod_KeepsTheOldPin_UntilItIsOver()
@@ -1421,6 +1765,8 @@ namespace cloud.charging.open.CSMS.Tests
                 Assert.That(duringGrace,      Is.EqualTo(new[] { current, next }), "the old pin was taken away before the grace period was over");
                 Assert.That(run.Done,         Is.True, String.Join(Environment.NewLine, run.Said));
                 Assert.That(lc.StationPins,   Is.EqualTo(new[] { next }));
+                Assert.That(lc.KeyOf(current).Until - lc.KeyOf(next).From,
+                                              Is.EqualTo(TimeSpan.FromSeconds(3)), "the old key does not end at the end of the grace period");
             });
 
         }

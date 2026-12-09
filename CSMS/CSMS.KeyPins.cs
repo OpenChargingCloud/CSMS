@@ -94,16 +94,61 @@ namespace cloud.charging.open.CSMS
 
 
     /// <summary>
-    /// The keys of a Local Controller's station port, as it reported them: EVQICtrlr[TLSServer].
+    /// One server key of a Local Controller's station port, as it reported it: its pin, and its start, its
+    /// end and when it was made - EVQICtrlr[TLSServer].KeyValidFrom, KeyValidUntil and KeyCreated with the
+    /// key pin as their instance (Key Pins Specification 0.2, 7.2).
     /// </summary>
-    /// <param name="Current">The key pin of the key it presents now.</param>
-    /// <param name="Next">The key pin of the next key it announced; null for none.</param>
+    /// <param name="Pin">The key pin.</param>
+    /// <param name="ValidFrom">From when it may be presented; null for from when it was made.</param>
+    /// <param name="ValidUntil">Until when it may be presented; null for no end.</param>
+    /// <param name="Created">When it was made; null where that was not said.</param>
+    public sealed record LocalControllerKey(KeyPin           Pin,
+                                            DateTimeOffset?  ValidFrom,
+                                            DateTimeOffset?  ValidUntil,
+                                            DateTimeOffset?  Created)
+    {
+
+        /// <summary>
+        /// Its start: from when it may be presented, or when it was made where it has no start of its own.
+        /// </summary>
+        public DateTimeOffset? Start
+            => ValidFrom ?? Created;
+
+    }
+
+
+    /// <summary>
+    /// The keys of a Local Controller's station port, as it reported them: EVQICtrlr[TLSServer] of the Key
+    /// Pins Specification 0.2 (sections 7.2 and 9).
+    /// </summary>
+    /// <param name="Current">The key pin of the key it presents now: ActiveKeyPin.</param>
+    /// <param name="Next">The key pin of the key whose start lies ahead and comes first - the one it presents next by itself; null for none.</param>
     /// <param name="KeyCreated">When the current key was made.</param>
     /// <param name="Problem">Why they could not be read; null where they were.</param>
-    public sealed record LocalControllerKeys(KeyPin?          Current,
-                                             KeyPin?          Next,
-                                             DateTimeOffset?  KeyCreated,
-                                             String?          Problem);
+    /// <param name="Keys">Every key that has not ended, in the order of KeyPins: the one presented first, then by their start, the latest first.</param>
+    public sealed record LocalControllerKeys(KeyPin?                            Current,
+                                             KeyPin?                            Next,
+                                             DateTimeOffset?                    KeyCreated,
+                                             String?                            Problem,
+                                             IReadOnlyList<LocalControllerKey>? Keys   = null)
+    {
+
+        /// <summary>
+        /// The key pins a station behind the controller is to hold: those of every key that has not ended,
+        /// the one presented first - or the current one alone, where no others were read.
+        /// </summary>
+        public IReadOnlyList<KeyPin> Pins
+            => Keys is { Count: > 0 }
+                   ? [.. Keys.Select(key => key.Pin)]
+                   : [.. new[] { Current }.OfType<KeyPin>()];
+
+        /// <summary>
+        /// The key of the given pin, where it was read.
+        /// </summary>
+        public LocalControllerKey? KeyOf(KeyPin Pin)
+            => Keys?.FirstOrDefault(key => key.Pin == Pin);
+
+    }
 
 
     /// <summary>
@@ -148,16 +193,26 @@ namespace cloud.charging.open.CSMS
     /// which gives the version it holds as well.
     /// </para>
     /// <para>
-    /// <b>Confirmation</b> (sections 5.6 and 5.7): a station behind a controller that reports KeyPinLearned is
-    /// handed the controller's real pins, as the controller reports them - its current key's, and the next
-    /// key's where one is announced. Whether the pin it learned is among them or not: it is confirmed, or the
-    /// station refuses the server it learned it of and comes back to the real one.
+    /// <b>The keys of a controller</b> are read from its EVQICtrlr[TLSServer] (Key Pins Specification 0.2,
+    /// sections 7.2 and 9): KeyPins - every key of its station port that has not ended, the one presented
+    /// first -, ActiveKeyPin, and per key KeyValidFrom, KeyValidUntil and KeyCreated with the key pin as the
+    /// instance. A controller presents the newest key that is already valid, by itself: nothing is switched,
+    /// and ActiveKeyPin is read-only.
     /// </para>
     /// <para>
-    /// <b>Rollover</b> (section 5.5): every station behind the controller is handed [current, next], each is
-    /// asked whether it has the next pin, and only then is the controller told to switch; after a grace period
-    /// the old pin is taken away. A station that does not have the next pin stops the rollover before the
-    /// switch, as it could not connect again after it.
+    /// <b>Confirmation</b> (sections 5.6 and 5.7): a station behind a controller that reports KeyPinLearned is
+    /// handed the controller's real pins, as the controller reports them - those of every key that has not
+    /// ended. Whether the pin it learned is among them or not: it is confirmed, or the station refuses the
+    /// server it learned it of and comes back to the real one.
+    /// </para>
+    /// <para>
+    /// <b>Rollover</b> (section 5.5; Key Pins Specification 0.2, 10.3): the controller has a key whose start
+    /// lies ahead, made there. Every station behind it is handed the pins of every key that has not ended,
+    /// each is asked whether it has the next key's, and only then is the next key's start written to now,
+    /// from which the controller presents it; the old key's end is written to the end of a grace period, and
+    /// once it has passed the old pin is taken away. A station that does not have the next pin stops the
+    /// rollover before the start is written, as it could not connect again after it - and where the start
+    /// comes soon, it is moved later.
     /// </para>
     /// <para>
     /// One run at a time per controller: a confirmation that comes in during a rollover waits for it, as both
@@ -170,8 +225,8 @@ namespace cloud.charging.open.CSMS
         #region Data
 
         /// <summary>
-        /// How long a rollover waits between the switch and taking the old key pin away, unless it is told
-        /// otherwise.
+        /// How long the old key stays valid after a rollover's switch - its end written there - before its pin
+        /// is taken away, unless the rollover is told otherwise.
         /// </summary>
         /// <remarks>
         /// Short: a station connected before the switch stays connected, and one that connects after it is shown
@@ -184,6 +239,21 @@ namespace cloud.charging.open.CSMS
         /// The longest grace period a rollover may be given.
         /// </summary>
         public static readonly TimeSpan  MaxRolloverGrace      = TimeSpan.FromDays(1);
+
+        /// <summary>
+        /// How far ahead a rollover moves the start of a controller's next key where a station behind it does not
+        /// have its pin, and the start would come sooner: the controller presents the key by itself at its start,
+        /// and that station could not connect again after it.
+        /// </summary>
+        public static readonly TimeSpan  NextKeyHeldBack       = TimeSpan.FromDays(1);
+
+        /// <summary>
+        /// The variables of a Local Controller's station port per key, the key pin their instance (Key Pins
+        /// Specification 0.2, 7.2).
+        /// </summary>
+        public const  String  KeyValidFrom           = "KeyValidFrom";
+        public const  String  KeyValidUntil          = "KeyValidUntil";
+        public const  String  KeyCreated             = "KeyCreated";
 
         /// <summary>
         /// The component, instance and variables of a Local Controller's station port keys.
@@ -599,7 +669,9 @@ namespace cloud.charging.open.CSMS
         #region ReadLocalControllerKeysAsync(LocalController)
 
         /// <summary>
-        /// Read the keys of a Local Controller's station port - EVQICtrlr[TLSServer] - and note them.
+        /// Read the keys of a Local Controller's station port - EVQICtrlr[TLSServer] of the Key Pins
+        /// Specification 0.2, 7.2 - and note them: KeyPins, ActiveKeyPin and KeyCreated, and the start, the end
+        /// and the making of every key KeyPins names, with its key pin as the instance.
         /// </summary>
         public async Task<LocalControllerKeys> ReadLocalControllerKeysAsync(String LocalController)
         {
@@ -610,10 +682,12 @@ namespace cloud.charging.open.CSMS
             try
             {
 
+                #region KeyPins, ActiveKeyPin and KeyCreated
+
                 var response = await csms01.OCPP.OUT.GetVariables(
                                          new OCPPv2_1_CSMS.GetVariablesRequest(
                                              SourceRouting.To(id),
-                                             [.. new[] { "ActiveKeyPin", "NextKeyPin", "KeyCreated" }.
+                                             [.. new[] { "KeyPins", "ActiveKeyPin", KeyCreated }.
                                                      Select(variable => new OCPPv2_1.GetVariableData(new OCPPv2_1.Component(EVQICtrlr, TLSServer),
                                                                                                      new OCPPv2_1.Variable(variable)))],
                                              NetworkPath: FromThisCSMS
@@ -626,7 +700,7 @@ namespace cloud.charging.open.CSMS
                                                    $"{WhyNot(response.Result)}");
 
                 var results = response.Results.
-                                  Where (result => result.Component.Name == EVQICtrlr).
+                                  Where  (result => result.Component.Name == EVQICtrlr && String.IsNullOrEmpty(result.Variable.Instance)).
                                   GroupBy(result => result.Variable.Name).
                                   ToDictionary(group => group.Key, group => group.First());
 
@@ -639,25 +713,84 @@ namespace cloud.charging.open.CSMS
                     return new LocalControllerKeys(null, null, null,
                                                    $"'{LocalController}' answered '{active.AttributeValue}' for its current key pin, which is no key pin.");
 
-                KeyPin? next = null;
-
-                if (results.TryGetValue("NextKeyPin", out var nextResult) &&
-                    nextResult.AttributeStatus == OCPPv2_1.GetVariableStatus.Accepted &&
-                    !String.IsNullOrWhiteSpace(nextResult.AttributeValue) &&
-                    !KeyPin.TryParse(nextResult.AttributeValue, out next))
-                {
+                if (!results.TryGetValue("KeyPins", out var listed) || listed.AttributeStatus != OCPPv2_1.GetVariableStatus.Accepted)
                     return new LocalControllerKeys(current, null, null,
-                                                   $"'{LocalController}' answered '{nextResult.AttributeValue}' for its next key pin, which is no key pin.");
+                                                   $"'{LocalController}' has no {EVQICtrlr}[{TLSServer}].KeyPins ({listed?.AttributeStatus.ToString() ?? "no answer"}): " +
+                                                   "it is no local controller of the Key Pins Specification 0.2, whose keys have a start and an end.");
+
+                var pins = new List<KeyPin>();
+
+                foreach (var text in (listed.AttributeValue ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+                {
+
+                    if (!KeyPin.TryParse(text, out var pin))
+                        return new LocalControllerKeys(current, null, null,
+                                                       $"'{LocalController}' answered '{text}' among its key pins, which is no key pin.");
+
+                    if (!pins.Contains(pin))
+                        pins.Add(pin);
+
                 }
 
-                DateTimeOffset? created = results.TryGetValue("KeyCreated", out var createdResult) &&
-                                          DateTimeOffset.TryParse(createdResult.AttributeValue, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var at)
-                                              ? at
-                                              : null;
+                // The one presented comes first - where the list did not name
+                // it, it is put there all the same: a station is to hold it.
+                pins.Remove(current);
+                pins.Insert(0, current);
 
-                KeyPins.NotePins(LocalController, current.ToHex(), next?.ToHex(), created, TimeProvider.GetUtcNow());
+                var created = TimeOf(results.GetValueOrDefault(KeyCreated)?.AttributeValue);
 
-                return new LocalControllerKeys(current, next, created, null);
+                #endregion
+
+                #region The start, the end and the making of each key
+
+                var windows = await csms01.OCPP.OUT.GetVariables(
+                                        new OCPPv2_1_CSMS.GetVariablesRequest(
+                                            SourceRouting.To(id),
+                                            [.. pins.SelectMany(pin => new[] { KeyValidFrom, KeyValidUntil, KeyCreated }.
+                                                                           Select(variable => new OCPPv2_1.GetVariableData(new OCPPv2_1.Component(EVQICtrlr, TLSServer),
+                                                                                                                           new OCPPv2_1.Variable(variable, pin.ToHex()))))],
+                                            NetworkPath: FromThisCSMS
+                                        )
+                                    );
+
+                if (windows.Result.ResultCode != OCPPResultCode.OK)
+                    return new LocalControllerKeys(current, null, created, $"'{LocalController}' did not answer GetVariables of the start and the end of its keys: " +
+                                                                           $"{WhyNot(windows.Result)}");
+
+                var perKey  = windows.Results.
+                                  Where  (result => result.Component.Name == EVQICtrlr &&
+                                                    !String.IsNullOrEmpty(result.Variable.Instance) &&
+                                                    result.AttributeStatus == OCPPv2_1.GetVariableStatus.Accepted).
+                                  GroupBy(result => result.Variable.Instance!, StringComparer.OrdinalIgnoreCase).
+                                  ToDictionary(group => group.Key,
+                                               group => group.GroupBy(result => result.Variable.Name).
+                                                              ToDictionary(variable => variable.Key, variable => variable.First().AttributeValue),
+                                               StringComparer.OrdinalIgnoreCase);
+
+                var keys    = pins.Select(pin => {
+
+                                  var values = perKey.GetValueOrDefault(pin.ToHex());
+
+                                  return new LocalControllerKey(pin,
+                                                                TimeOf(values?.GetValueOrDefault(KeyValidFrom)),
+                                                                TimeOf(values?.GetValueOrDefault(KeyValidUntil)),
+                                                                TimeOf(values?.GetValueOrDefault(KeyCreated)) ?? (pin == current ? created : null));
+
+                              }).ToList();
+
+                #endregion
+
+                var now     = TimeProvider.GetUtcNow();
+
+                // The one it presents next by itself: the first start to come.
+                var next    = keys.Where  (key => key.Pin != current && key.ValidFrom > now).
+                                   OrderBy(key => key.ValidFrom).
+                                   FirstOrDefault();
+
+                KeyPins.NotePins(LocalController, current.ToHex(), next?.Pin.ToHex(), created, now,
+                                 [.. pins.Select(pin => pin.ToHex())], next?.ValidFrom);
+
+                return new LocalControllerKeys(current, next?.Pin, created, null, keys);
 
             }
             catch (Exception e)
@@ -669,12 +802,60 @@ namespace cloud.charging.open.CSMS
 
         #endregion
 
+        #region (private static) TimeOf(Text) / FloorToSecond(Moment) / RFC3339(Moment)
+
+        /// <summary>
+        /// A moment as a Local Controller says it - RFC 3339 -, or null for "" and for what is none.
+        /// </summary>
+        private static DateTimeOffset? TimeOf(String? Text)
+
+            => !String.IsNullOrWhiteSpace(Text) &&
+               DateTimeOffset.TryParse(Text, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var at)
+                   ? at
+                   : null;
+
+        private static DateTimeOffset FloorToSecond(DateTimeOffset Moment)
+            => DateTimeOffset.FromUnixTimeSeconds(Moment.ToUnixTimeSeconds());
+
+        /// <summary>
+        /// A moment as this CSMS writes it: RFC 3339 in UTC, to the second.
+        /// </summary>
+        private static String RFC3339(DateTimeOffset Moment)
+            => Moment.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+
+        #endregion
+
+        #region (private) KeysSaid(LocalController, Keys)
+
+        /// <summary>
+        /// What a controller's keys are, in a line: the one it presents, the next one with its start, and any
+        /// other that has not ended.
+        /// </summary>
+        private static String KeysSaid(String               LocalController,
+                                       LocalControllerKeys  Keys)
+        {
+
+            var others = Keys.Pins.Where(pin => pin != Keys.Current && pin != Keys.Next).ToArray();
+
+            return $"'{LocalController}' presents the key pin {Keys.Current}" +
+                   (Keys.Next is KeyPin next
+                        ? $"; its next key {next} starts at {RFC3339(Keys.KeyOf(next)?.ValidFrom ?? default)}"
+                        : "") +
+                   (others.Length > 0
+                        ? $"; the key pin(s) {String.Join(", ", others)} have not ended yet"
+                        : "") +
+                   ".";
+
+        }
+
+        #endregion
+
         #region ConfirmAsync(StationOrLocalController, Named = null, CancellationToken = default)
 
         /// <summary>
         /// Hand a charging station behind a Local Controller - or every one behind the given controller - the
-        /// controller's key pins as it reports them now: its current key's, and the next key's where one is
-        /// announced, with a version above the one the station holds.
+        /// controller's key pins as it reports them now: those of every key that has not ended, the one it
+        /// presents first, with a version above the one the station holds.
         /// </summary>
         /// <remarks>
         /// What confirms a pin learned on first use, or refuses it where it is not the controller's; and what
@@ -714,10 +895,9 @@ namespace cloud.charging.open.CSMS
                 if (keys.Problem is not null || keys.Current is null)
                     return Refused(keys.Problem ?? $"'{controller}' reported no current key pin.");
 
-                var pins   = new[] { keys.Current, keys.Next }.OfType<KeyPin>().ToArray();
+                var pins   = keys.Pins;
 
-                said.Add($"'{controller}' presents the key pin {keys.Current}" +
-                         (keys.Next is not null ? $" and announced the next key pin {keys.Next}." : "."));
+                said.Add(KeysSaid(controller, keys));
 
                 String[] stations  = whole
                                          ? [.. (KeyPins.Get(controller)?.Stations ?? []).Select(station => station.Station)]
@@ -755,14 +935,21 @@ namespace cloud.charging.open.CSMS
         #region RolloverAsync(LocalController, Grace = null, CancellationToken = default)
 
         /// <summary>
-        /// Roll a Local Controller's station port over to its announced next key, without a station behind it
-        /// losing its connection (white paper, section 5.5): every station is handed [current, next], each is
-        /// asked whether it has the next pin, the controller is told to switch only then, and after the grace
-        /// period every station is handed [next].
+        /// Roll a Local Controller's station port over to its key whose start lies ahead, without a station
+        /// behind it losing its connection (white paper, section 5.5; Key Pins Specification 0.2, 10.3): every
+        /// station is handed the pins of every key that has not ended, each is asked whether it has the next
+        /// key's, and only then is the next key's start written to now - KeyValidFrom -, from which the
+        /// controller presents it by itself; the old key's end is written to the end of the grace period -
+        /// KeyValidUntil -, and once that has passed every station is handed the pins of the keys left.
         /// </summary>
+        /// <remarks>
+        /// A station without the next key's pin stops the rollover before the start is written, as it could not
+        /// connect again after it; where the start would come within <see cref="NextKeyHeldBack"/>, it is moved
+        /// to then, so that the controller does not present the key by itself before that station has its pin.
+        /// </remarks>
         /// <param name="LocalController">The Local Controller, by its identity at this CSMS.</param>
-        /// <param name="Grace">How long the old pin is left after the switch; <see cref="DefaultRolloverGrace"/> by default, zero for at once.</param>
-        /// <param name="CancellationToken">To stop: before the switch nothing is switched, during the grace the old pin stays until 'keyPins confirm' takes it away.</param>
+        /// <param name="Grace">How long the old key stays valid after the switch; <see cref="DefaultRolloverGrace"/> by default, zero for at once.</param>
+        /// <param name="CancellationToken">To stop: before the switch nothing is written; during the grace the old key ends at the controller all the same, and 'keyPins confirm' takes its pin away.</param>
         public async Task<KeyPinRun> RolloverAsync(String             LocalController,
                                                    TimeSpan?          Grace               = null,
                                                    CancellationToken  CancellationToken   = default)
@@ -787,7 +974,7 @@ namespace cloud.charging.open.CSMS
                 var said      = new List<String>();
                 var outcomes  = new List<PinSetOutcome>();
 
-                #region 1. The controller's keys: a next one has to be announced
+                #region 1. The controller's keys: one has to start ahead
 
                 var keys = await ReadLocalControllerKeysAsync(controller);
 
@@ -795,23 +982,25 @@ namespace cloud.charging.open.CSMS
                     return Refused(keys.Problem ?? $"'{controller}' reported no current key pin.");
 
                 if (keys.Next is null)
-                    return Refused($"'{controller}' has announced no next key: its station port has the key pin {keys.Current} alone. Announce one at the " +
-                                    "local controller - 'serverKeys next' on its command line, or on its server keys page - and roll over again.");
+                    return Refused($"'{controller}' has no key whose start lies ahead: its station port has the key pin(s) {String.Join(", ", keys.Pins)}. " +
+                                    "Make one at the local controller with a start ahead - 'serverKeys create from <time>' on its command line, or on its " +
+                                    "server keys page - and roll over again.");
 
                 var current   = keys.Current;
                 var next      = keys.Next;
+                var pins      = keys.Pins;
 
-                said.Add($"'{controller}' presents the key pin {current} and announced the next key pin {next}.");
+                said.Add(KeysSaid(controller, keys));
 
                 var stations  = (KeyPins.Get(controller)?.Stations ?? []).Select(station => station.Station).ToArray();
 
                 said.Add(stations.Length > 0
                              ? $"{stations.Length} charging station(s) are known behind '{controller}': {String.Join(", ", stations)}."
-                             : $"No charging station is known behind '{controller}': there is nobody to hand the next key pin before the switch.");
+                             : $"No charging station is known behind '{controller}': there is nobody to hand the next key pin before its start.");
 
                 #endregion
 
-                #region 2. Every station: [current, next]
+                #region 2. Every station: the pins of every key that has not ended
 
                 var endpoints  = new Dictionary<String, (String Connection, UInt64 Version)>(StringComparer.Ordinal);
                 var lacking    = new List<String>();
@@ -821,7 +1010,7 @@ namespace cloud.charging.open.CSMS
 
                     CancellationToken.ThrowIfCancellationRequested();
 
-                    var outcome = await HandOver(station, controller, [ current, next ], [ current, next ], null, LeaveWhereHeld: true);
+                    var outcome = await HandOver(station, controller, pins, pins, null, LeaveWhereHeld: true);
 
                     outcomes.Add(outcome);
                     said.Add(Said(outcome));
@@ -835,7 +1024,7 @@ namespace cloud.charging.open.CSMS
 
                 #endregion
 
-                #region 3. Every station has the next pin, or nothing is switched
+                #region 3. Every station has the next pin, or no start is written - and a near one is moved later
 
                 foreach (var (station, endpoint) in endpoints.ToArray())
                 {
@@ -855,6 +1044,24 @@ namespace cloud.charging.open.CSMS
                 if (lacking.Count > 0)
                 {
 
+                    var start      = keys.KeyOf(next)?.ValidFrom;
+                    var heldBack   = FloorToSecond(TimeProvider.GetUtcNow() + NextKeyHeldBack);
+
+                    if (start is null || start < heldBack)
+                    {
+
+                        var moved = await SetKeyWindowAsync(controller, next, KeyValidFrom, heldBack);
+
+                        said.Add(moved is null
+                                     ? $"The start of the next key {next} is moved to {RFC3339(heldBack)}, so that '{controller}' does not present it " +
+                                        "before every station has its pin."
+                                     : $"The start of the next key {next} could not be moved later: {moved}. '{controller}' presents it by itself " +
+                                       $"from {(start is DateTimeOffset at ? RFC3339(at) : "its start")}, and a station without its pin cannot connect then.");
+
+                        Log.Warning(said.Last(), "ocpp", "keypins", "security");
+
+                    }
+
                     said.Add($"{lacking.Count} charging station(s) do not have the next key pin: {String.Join("; ", lacking)}. " +
                              $"'{controller}' is not switched: a station without the next key pin could not connect again after it. " +
                               "Put that right and roll over again.");
@@ -871,50 +1078,87 @@ namespace cloud.charging.open.CSMS
 
                 #endregion
 
-                #region 4. The switch
+                #region 4. The switch: the next key's start written to now
 
-                var switched = await SwitchLocalController(controller, next);
+                var moment    = await AMomentAfter(keys.KeyOf(current)?.Start, CancellationToken);
+                var switched  = await SetKeyWindowAsync(controller, next, KeyValidFrom, moment);
 
                 if (switched is not null)
                 {
-                    said.Add($"'{controller}' was not switched: {switched}");
+                    said.Add($"'{controller}' was not switched: the start of its next key {next} could not be written: {switched}");
                     Log.Warning(said.Last(), "ocpp", "keypins", "security");
                     return new KeyPinRun(false, said, outcomes);
                 }
 
                 said.Add($"'{controller}' presents its next key from its next handshake on; the stations connected to it stay connected.");
 
-                Log.Notice($"The local controller '{controller}' was switched from the key pin {current} to {next}; " +
-                           $"its {endpoints.Count} station(s) had the next key pin.", "ocpp", "keypins", "security");
+                Log.Notice($"The start of the key {next} of the local controller '{controller}' was written to {RFC3339(moment)}: it presents that key " +
+                           $"instead of {current}; its {endpoints.Count} station(s) had the next key pin.", "ocpp", "keypins", "security");
 
                 #endregion
 
-                #region 5. After the grace period: [next]
+                #region 5. The old key's end: after the grace period
+
+                var end    = moment + grace;
+
+                if (end != FloorToSecond(end))
+                    end = FloorToSecond(end).AddSeconds(1);
+
+                var ended  = await SetKeyWindowAsync(controller, current, KeyValidUntil, end);
+
+                if (ended is not null)
+                {
+
+                    said.Add($"The end of the old key {current} could not be written: {ended}. The stations keep its pin beside {next} until it " +
+                             $"ends at '{controller}', and 'keyPins confirm {controller}' takes it away then.");
+
+                    Log.Warning(said.Last(), "ocpp", "keypins", "security");
+
+                    await ReadLocalControllerKeysAsync(controller);
+
+                    return new KeyPinRun(false, said, outcomes);
+
+                }
 
                 if (grace > TimeSpan.Zero)
                 {
 
-                    said.Add($"The old key pin {current} is taken away after {grace.TotalSeconds:0} second(s).");
+                    said.Add($"The old key {current} ends at {RFC3339(end)}, after {grace.TotalSeconds:0} second(s); its pin is taken away then.");
 
                     try
                     {
-                        await Task.Delay(grace, TimeProvider, CancellationToken);
+                        if (end - TimeProvider.GetUtcNow() is { } wait && wait > TimeSpan.Zero)
+                            await Task.Delay(wait, TimeProvider, CancellationToken);
                     }
                     catch (OperationCanceledException)
                     {
-                        said.Add($"Cut off before the old key pin was taken away: the stations hold {current} beside {next} until " +
-                                 $"'keyPins confirm {controller}' takes it away.");
+                        said.Add($"Cut off before the old key pin was taken away: the old key ends at '{controller}' at {RFC3339(end)} all the same, and " +
+                                 $"'keyPins confirm {controller}' takes its pin away from the stations then.");
                         return new KeyPinRun(false, said, outcomes);
                     }
 
                 }
 
+                #endregion
+
+                #region 6. Every station: the pins of the keys left
+
+                var after = await ReadLocalControllerKeysAsync(controller);
+
+                if (after.Problem is not null || after.Current is null)
+                {
+                    said.Add($"The old key pin {current} was not taken away: {after.Problem ?? $"'{controller}' reported no current key pin."} " +
+                             $"'keyPins confirm {controller}' takes it away once the keys can be read.");
+                    return new KeyPinRun(false, said, outcomes);
+                }
+
+                var left   = after.Pins;
                 var failed = new List<String>();
 
                 foreach (var (station, endpoint) in endpoints)
                 {
 
-                    var outcome = await SendPinSet(station, endpoint.Connection, [ next ], endpoint.Version + 1);
+                    var outcome = await SendPinSet(station, endpoint.Connection, left, endpoint.Version + 1);
 
                     outcomes.Add(outcome);
                     said.Add(Said(outcome));
@@ -924,9 +1168,6 @@ namespace cloud.charging.open.CSMS
 
                 }
 
-                // What it presents now, for the store and the page.
-                await ReadLocalControllerKeysAsync(controller);
-
                 if (failed.Count > 0)
                 {
                     said.Add($"{failed.Count} station(s) still hold the old key pin {current} beside {next}: {String.Join(", ", failed)}. " +
@@ -934,7 +1175,14 @@ namespace cloud.charging.open.CSMS
                     return new KeyPinRun(false, said, outcomes);
                 }
 
-                said.Add($"'{controller}' is rolled over to the key pin {next}.");
+                if (left.Contains(current))
+                {
+                    said.Add($"'{controller}' still lists the old key {current} as not ended, and the stations keep its pin: " +
+                             $"'keyPins confirm {controller}' takes it away once it has ended.");
+                    return new KeyPinRun(false, said, outcomes);
+                }
+
+                said.Add($"'{controller}' is rolled over to the key pin {after.Current}.");
 
                 return new KeyPinRun(true, said, outcomes);
 
@@ -945,6 +1193,31 @@ namespace cloud.charging.open.CSMS
             {
                 runLock.Release();
             }
+
+        }
+
+        #endregion
+
+        #region (private) AMomentAfter(Start, CancellationToken)
+
+        /// <summary>
+        /// A moment that has come, to the second as it is written, and after the given start - waited for
+        /// where it is not there yet: a start written there makes a key the newest one valid, the one presented.
+        /// </summary>
+        private async Task<DateTimeOffset> AMomentAfter(DateTimeOffset?    Start,
+                                                        CancellationToken  CancellationToken)
+        {
+
+            var now     = TimeProvider.GetUtcNow();
+            var moment  = FloorToSecond(now);
+
+            if (Start is DateTimeOffset start && moment <= start)
+                moment = FloorToSecond(start).AddSeconds(1);
+
+            if (moment > now)
+                await Task.Delay(moment - now, TimeProvider, CancellationToken);
+
+            return moment;
 
         }
 
@@ -1350,14 +1623,19 @@ namespace cloud.charging.open.CSMS
 
         #endregion
 
-        #region (private) SwitchLocalController(LocalController, Next)
+        #region (private) SetKeyWindowAsync(LocalController, Pin, Variable, At)
 
         /// <summary>
-        /// Tell a Local Controller to present its next key: SetVariables of EVQICtrlr[TLSServer].ActiveKeyPin.
+        /// Write the start or the end of one key of a Local Controller's station port: SetVariables of
+        /// EVQICtrlr[TLSServer].KeyValidFrom or KeyValidUntil, the key pin as the instance (Key Pins
+        /// Specification 0.2, 7.2).
         /// </summary>
-        /// <returns>Null where it switched; why not otherwise.</returns>
-        private async Task<String?> SwitchLocalController(String  LocalController,
-                                                          KeyPin  Next)
+        /// <returns>Null where it was written; why not otherwise - Rejected with InvalidValue or NoValidKey, or
+        /// UnknownVariable for a key pin that is no key of the station port.</returns>
+        private async Task<String?> SetKeyWindowAsync(String          LocalController,
+                                                      KeyPin          Pin,
+                                                      String          Variable,
+                                                      DateTimeOffset  At)
         {
 
             if (!NetworkingNode_Id.TryParse(LocalController, out var id))
@@ -1370,26 +1648,26 @@ namespace cloud.charging.open.CSMS
                                          new OCPPv2_1_CSMS.SetVariablesRequest(
                                              SourceRouting.To(id),
                                              [ new OCPPv2_1.SetVariableData(new OCPPv2_1.Component(EVQICtrlr, TLSServer),
-                                                                            new OCPPv2_1.Variable("ActiveKeyPin"),
-                                                                            Next.ToHex()) ],
+                                                                            new OCPPv2_1.Variable(Variable, Pin.ToHex()),
+                                                                            RFC3339(At)) ],
                                              NetworkPath: FromThisCSMS
                                          )
                                      );
 
                 if (response.Result.ResultCode != OCPPResultCode.OK)
-                    return $"no answer to SetVariables: {WhyNot(response.Result)}";
+                    return $"no answer to SetVariables of {Variable}[{Pin}]: {WhyNot(response.Result)}";
 
                 var result = response.SetVariableResults.FirstOrDefault();
 
                 return result?.AttributeStatus == OCPPv2_1.SetVariableStatus.Accepted
                            ? null
-                           : $"{result?.AttributeStatus.ToString() ?? "no result"}" +
-                             (result?.AttributeStatusInfo is not null ? $" {result.AttributeStatusInfo.ReasonCode}: {result.AttributeStatusInfo.AdditionalInfo}" : "");
+                           : $"{Variable}[{Pin}] {result?.AttributeStatus.ToString() ?? "no result"}" +
+                             (result?.AttributeStatusInfo is not null ? $" {result.AttributeStatusInfo.ReasonCode}: {result.AttributeStatusInfo.AdditionalInfo}".TrimEnd(' ', ':') : "");
 
             }
             catch (Exception e)
             {
-                return $"failed: {e.Message}";
+                return $"{Variable}[{Pin}] failed: {e.Message}";
             }
 
         }

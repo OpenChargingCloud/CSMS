@@ -39,7 +39,7 @@ namespace cloud.charging.open.CSMS
     /// |---|---|
     /// | <c>GET v1/key-pins</c> | the signing key's public part, and every local controller with the key pins last read of it and the stations behind it |
     /// | <c>GET v1/key-pins/local-controllers/{controller}</c> | one of them; 404 where it is not known |
-    /// | <c>POST v1/key-pins/local-controllers/{controller}/rollover</c> | <c>{ graceSeconds }</c>, optional: rolled over to its announced next key, answered when it is done - 200 with what came of it, 409 where it was refused or stopped |
+    /// | <c>POST v1/key-pins/local-controllers/{controller}/rollover</c> | <c>{ graceSeconds }</c>, optional: rolled over to its key whose start lies ahead (Key Pins Specification 0.2, 10.3), answered when it is done - 200 with what came of it, 409 where it was refused or stopped |
     /// | <c>POST v1/key-pins/local-controllers/{controller}/uplink</c> | <c>{ pins }</c>, optional: a signed pin set for the controller's own line to this CSMS - this CSMS's own key pins, or the given ones: 200 or 409 as above |
     /// | <c>POST v1/key-pins/confirm/{station or controller}</c> | the controller's key pins as it reports them now, handed to the station or to every station behind it: 200 or 409 as above |
     /// | <c>DELETE v1/key-pins/stations/{station}</c> | a station that moved: the controller it was behind forgotten, and the route through it - 200 with the controller; 404 where it was known behind none |
@@ -47,8 +47,8 @@ namespace cloud.charging.open.CSMS
     /// | <c>POST v1/key-pins/signer</c> | the signing key made: 201 with its public key; 409 where there is one |
     /// <para>
     /// Reading at the stations' permission; everything that changes whom a station believes - a pin set, a
-    /// switch, the signing key, where a station's pin sets go - at the certificates', which only the
-    /// administrators have.
+    /// key's start or end, the signing key, where a station's pin sets go - at the certificates', which only
+    /// the administrators have.
     /// </para>
     /// </remarks>
     public partial class CSMSHTTPAPI

@@ -102,7 +102,7 @@ namespace cloud.charging.open.CSMS.Tests
             });
 
             store.NoteStation ("cs002", "lc001", At);
-            store.NotePins    ("lc001", Current, Next, At.AddDays(-30), At);
+            store.NotePins    ("lc001", Current, Next, At.AddDays(-30), At, [ Current, Next ], At.AddDays(2));
             store.NoteConnection("cs001", "lc", 3);
             store.NoteSent    ("cs001", "lc", 4, [ Current, Next ], At.AddMinutes(2), "Accepted", true);
             store.NoteConnection("cs002", "lc", 9);
@@ -120,6 +120,8 @@ namespace cloud.charging.open.CSMS.Tests
                 Assert.That(controller?.CurrentKeyPin,               Is.EqualTo(Current));
                 Assert.That(controller?.NextKeyPin,                  Is.EqualTo(Next));
                 Assert.That(controller?.Pins,                        Is.EqualTo(new[] { Current, Next }));
+                Assert.That(controller?.KeyPins,                     Is.EqualTo(new[] { Current, Next }));
+                Assert.That(controller?.NextKeyValidFrom,            Is.EqualTo(At.AddDays(2)));
                 Assert.That(controller?.KeyCreated,                  Is.EqualTo(At.AddDays(-30)));
                 Assert.That(controller?.Read,                        Is.EqualTo(At));
                 Assert.That(controller?.Stations?.Select(station => station.Station), Is.EqualTo(new[] { "cs001", "cs002" }));

@@ -531,9 +531,17 @@ The CSMS learns which stations are behind which controller from their
 `BootNotification`s, which come with the controller as their last hop where the
 controller connects in the overlay network (`"networkingMode": "overlay"` in its
 `csms` section), and keeps them in `ocpp-key-pins.json`, with the controller's
-pins as last read (`EVQICtrlr[TLSServer]`) and per station the endpoint the
-pins are for, the version last sent and whether it was taken. The routes to
-those stations are put back from it at the next start.
+pins as last read and per station the endpoint the pins are for, the version
+last sent and whether it was taken. The routes to those stations are put back
+from it at the next start.
+
+A controller's keys are read from its `EVQICtrlr[TLSServer]` as the Key Pins
+Specification 0.2 has them (sections 7.2 and 9): `KeyPins` - every key of its
+station port that has not ended, the one it presents first -, `ActiveKeyPin`,
+and per key `KeyValidFrom`, `KeyValidUntil` and `KeyCreated` with the key pin
+as the instance. The controller presents the newest key that is already valid,
+by itself; `ActiveKeyPin` is read-only, and the CSMS changes which key is
+presented only by writing a key's start or end.
 
 The first controller a station comes through keeps it. Any node that connects in
 the overlay network - a charging station as well as a controller - can name
@@ -544,16 +552,21 @@ by hand, `keyPins forget <station>`, and its next `BootNotification` notes it
 behind the controller it comes through.
 
 - A station that reports `KeyPinLearned` is handed the controller's pins as
-  the controller reports them - current, and next where one is announced -
-  with the version above its own: the pin it learned is confirmed, or, where it
-  is not the controller's, refused. Without a signing key nothing is sent, and
-  the log says so.
-- `keyPins rollover <controller> [grace]` rolls the controller over to its
-  announced next key (`serverKeys next` at the controller): every station is
-  handed [current, next], asked whether it has the next pin, and only then is
-  the controller switched (`ActiveKeyPin`); after the grace period, 30 seconds
-  unless given (`0`, `45s`, `5m`, `1h`), every station is handed [next]. A
-  station without the next pin stops it before the switch.
+  the controller reports them - those of every key that has not ended, the one
+  it presents first - with the version above its own: the pin it learned is
+  confirmed, or, where it is not the controller's, refused. Without a signing
+  key nothing is sent, and the log says so.
+- `keyPins rollover <controller> [grace]` rolls the controller over to its key
+  whose start lies ahead (made at the controller: `serverKeys create from
+  <time>`), as section 10.3 has it: every station is handed the pins of every
+  key that has not ended and asked whether it has the next key's; only then is
+  that key's start written to now (`KeyValidFrom`), from which the controller
+  presents it, and the old key's end (`KeyValidUntil`) to the end of the grace
+  period, 30 seconds unless given (`0`, `45s`, `5m`, `1h`). Once it has passed,
+  every station is handed the pins of the keys left. A station without the next
+  pin stops it before the start is written; where that start would come within
+  a day, it is moved a day ahead, so that the controller does not present the
+  key by itself before the station has its pin.
 - `keyPins confirm <station|controller>` hands a station, or every station
   behind a controller that does not hold exactly them, the controller's pins
   now; `keyPins` and `keyPins show <controller>` list them.
