@@ -390,7 +390,13 @@ namespace cloud.charging.open.CSMS.WebPayments
                                ? zone
                                : TimeZoneInfo.Utc;
 
-            return WebPaymentSettlement.Settle(parsedTariff, timeZone, Started.Value, Until, Samples);
+            // What the meter signed, where its document verified: the readings
+            // the energy is cut at (see WebPaymentSettlement).
+            var signed   = SignedMeterData is String document
+                               ? CSMS.SignedReadingsOf(document, MeterPublicKey)
+                               : [];
+
+            return WebPaymentSettlement.Settle(parsedTariff, timeZone, Started.Value, Until, Samples.Concat(signed));
 
         }
 

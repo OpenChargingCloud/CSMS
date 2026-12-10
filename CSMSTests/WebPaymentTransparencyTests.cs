@@ -44,6 +44,17 @@ namespace cloud.charging.open.CSMS.Tests
         /// </summary>
         public static (String Document, Byte[] PublicKey) Of(Decimal StartKWh,
                                                              Decimal StopKWh)
+
+            => Of(("2026-12-07T10:00:00", "B", StartKWh),
+                  ("2026-12-07T11:00:00", "E", StopKWh));
+
+        /// <summary>
+        /// The document of a charge with the given readings - when, as OCMF
+        /// writes it without its milliseconds and offset, which kind ("B",
+        /// "T", "E") and the meter in kWh -, and the public key of the meter
+        /// that signed it.
+        /// </summary>
+        public static (String Document, Byte[] PublicKey) Of(params (String Time, String Type, Decimal KWh)[] Readings)
         {
 
             var suite    = SignatureSuites.Get("Ed25519");
@@ -54,8 +65,7 @@ namespace cloud.charging.open.CSMS.Tests
 
             var payload  = "{\"FV\":\"1.0\",\"GI\":\"CSMS-TEST\",\"GS\":\"GW1\",\"GV\":\"1.0\",\"PG\":\"T1\",\"MV\":\"ACME\",\"MM\":\"M1\",\"MS\":\"MS-4711\",\"MF\":\"1.0\"," +
                            "\"IS\":false,\"IT\":\"NONE\",\"ID\":\"\",\"RD\":[" +
-                           ReadingOf("2026-12-07T10:00:00", "B", StartKWh) + "," +
-                           ReadingOf("2026-12-07T11:00:00", "E", StopKWh) +
+                           String.Join(",", Readings.Select(reading => ReadingOf(reading.Time, reading.Type, reading.KWh))) +
                            "]}";
 
             var signature = Convert.ToHexStringLower(suite.Sign(Encoding.UTF8.GetBytes(payload), keyPair.PrivateKey));

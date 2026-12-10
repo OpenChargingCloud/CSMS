@@ -86,6 +86,20 @@ export interface SettlementLine {
     gross:      number;
 }
 
+/**
+ * A part of a charge the price changed in without a reading the meter signed
+ * at the change: billed at the lowest price that held in it.
+ */
+export interface BillingError {
+    from:       string;
+    to:         string;
+    dimension:  string;
+    unit:       string;
+    quantity:   number;
+    prices:     number[];
+    billed:     number;
+}
+
 /** What a charge cost by its tariff, line by line. */
 export interface Settlement {
     currency:         string;
@@ -98,6 +112,8 @@ export interface Settlement {
     energyKWh:        number;
     chargingSeconds:  number;
     parkingSeconds:   number;
+    /** Where the price changed without a signed reading - absent before they were said. */
+    billingErrors?:   BillingError[];
 }
 
 /** Who sold the charge, as the configuration names them. */
@@ -386,6 +402,8 @@ export interface Vocabulary {
     captureStates:    Record<CaptureState, string>;
     limitReached:     string;
     notAnInvoice:     string;
+    /** Said under the lines where the price changed without a signed reading at the change. */
+    billingError:     string;
     transparency:     string;
     verdicts:         Record<Verdict, (status: string) => string>;
     notSigned:        string;
@@ -492,6 +510,7 @@ const de: Vocabulary = {
     },
     limitReached:     'Die Ladung wurde beendet, weil sie den vorgemerkten Betrag erreicht hat.',
     notAnInvoice:     'Dieser Beleg ist keine Rechnung.',
+    billingError:     'Als sich der Preis während der Ladung änderte, hat der Zähler keinen Wert signiert. Was dazwischen geladen wurde, ist zum niedrigeren Preis berechnet.',
     transparency:     'Messwerte prüfen',
     verdicts: {
         valid:        () => 'Der Zähler hat die Messwerte signiert; die Signatur ist gültig.',
@@ -603,6 +622,7 @@ const en: Vocabulary = {
     },
     limitReached:     'The charge was stopped because it reached the amount held.',
     notAnInvoice:     'This receipt is not an invoice.',
+    billingError:     'When the price changed during the charge, the meter signed no reading. What was charged in between is billed at the lower price.',
     transparency:     'Check the readings',
     verdicts: {
         valid:        () => 'The meter signed the readings; the signature is valid.',

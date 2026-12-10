@@ -752,6 +752,12 @@ namespace cloud.charging.open.CSMS
 
             Session.Settlement     = settlement?.ToJSON();
             Session.Cost           = settlement?.Gross ?? CostOf(Session, At);
+
+            // The price changed without a reading the meter signed at the
+            // change: billed at the lowest price that held, and said.
+            foreach (var error in settlement?.BillingErrors ?? [])
+                Log.Warning($"Billing error in the charge paid for at the EVSE {Session.EVSEId} of {Session.Station}: the price changed between {error.From:u} and {error.To:u} without a signed meter reading at the change - {error.Quantity:0.###} {error.Unit} of {error.Dimension} billed at the lowest price that held, {error.Billed} of {String.Join(", ", error.Prices)}.",
+                            "webpayment", "billing");
             Session.Captured       = Math.Min(Session.Cost.Value, Session.HoldAmount ?? Session.Cost.Value);
             Session.CaptureState   = WebPaymentCaptures.Pending;
             Session.NextCaptureAt  = TimeProvider.GetUtcNow();

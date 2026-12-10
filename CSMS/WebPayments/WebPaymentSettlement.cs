@@ -37,9 +37,47 @@ namespace cloud.charging.open.CSMS.WebPayments
     /// <param name="At">When.</param>
     /// <param name="EnergyWh">What was charged since the start, in Wh.</param>
     /// <param name="Charging">Whether the car took energy from then on; null where the station did not say.</param>
+    /// <param name="Signed">Whether the meter signed it: a reading of the OCMF document of the charge that verified.</param>
     public sealed record ChargeSample(DateTimeOffset  At,
                                       Decimal         EnergyWh,
-                                      Boolean?        Charging);
+                                      Boolean?        Charging,
+                                      Boolean         Signed   = false);
+
+
+    /// <summary>
+    /// A part of a charge the price changed in without a signed reading of the
+    /// meter at the change: what is billed of it, at the lowest of the prices
+    /// that held in it - a billing error, said on the settlement.
+    /// </summary>
+    /// <param name="From">The reading before the change: the start, or a signed one.</param>
+    /// <param name="To">The reading after it: a signed one, or the end.</param>
+    /// <param name="Dimension">ENERGY, TIME or PARKING_TIME.</param>
+    /// <param name="Unit">kWh or h.</param>
+    /// <param name="Quantity">How much of the dimension it was.</param>
+    /// <param name="Prices">The prices of one unit that held in it, lowest first; 0 where one held that has no price for it.</param>
+    /// <param name="Billed">The price it was billed at: the lowest.</param>
+    public sealed record BillingError(DateTimeOffset          From,
+                                      DateTimeOffset          To,
+                                      String                  Dimension,
+                                      String                  Unit,
+                                      Decimal                 Quantity,
+                                      IReadOnlyList<Decimal>  Prices,
+                                      Decimal                 Billed)
+    {
+
+        public JObject ToJSON()
+
+            => new (
+                   new JProperty("from",       From.ToString("o")),
+                   new JProperty("to",         To.  ToString("o")),
+                   new JProperty("dimension",  Dimension),
+                   new JProperty("unit",       Unit),
+                   new JProperty("quantity",   Math.Round(Quantity, 4, MidpointRounding.AwayFromZero)),
+                   new JProperty("prices",     new JArray(Prices)),
+                   new JProperty("billed",     Billed)
+               );
+
+    }
 
 
     /// <summary>
@@ -107,6 +145,7 @@ namespace cloud.charging.open.CSMS.WebPayments
     /// <param name="EnergyWh">What was charged, in Wh.</param>
     /// <param name="ChargingTime">How long energy flowed.</param>
     /// <param name="ParkingTime">How long the car stood without.</param>
+    /// <param name="BillingErrors">Where the price changed without a signed reading at the change, and what was billed instead.</param>
     public sealed record Settlement(String                         Currency,
                                     String                         TaxIncluded,
                                     IReadOnlyList<SettlementLine>  Lines,
@@ -115,7 +154,8 @@ namespace cloud.charging.open.CSMS.WebPayments
                                     Decimal                        Gross,
                                     Decimal                        EnergyWh,
                                     TimeSpan                       ChargingTime,
-                                    TimeSpan                       ParkingTime)
+                                    TimeSpan                       ParkingTime,
+                                    IReadOnlyList<BillingError>    BillingErrors)
     {
 
         /// <summary>
@@ -144,7 +184,8 @@ namespace cloud.charging.open.CSMS.WebPayments
                                                          )))),
                    new JProperty("energyKWh",            Math.Round(EnergyWh / 1000m, 3)),
                    new JProperty("chargingSeconds",      (Int64) Math.Round(ChargingTime.TotalSeconds)),
-                   new JProperty("parkingSeconds",       (Int64) Math.Round(ParkingTime. TotalSeconds))
+                   new JProperty("parkingSeconds",       (Int64) Math.Round(ParkingTime. TotalSeconds)),
+                   new JProperty("billingErrors",        new JArray(BillingErrors.Select(error => error.ToJSON())))
                );
 
     }
@@ -160,17 +201,29 @@ namespace cloud.charging.open.CSMS.WebPayments
     /// priced by the first element whose restrictions hold then and that has a
     /// price for it: ENERGY for what flows, TIME while the car charges,
     /// PARKING_TIME while it stands without, FLAT once, by the element that
-    /// holds at the start. The charge is cut where anything a restriction
-    /// looks at changes - the time of day and the day in the location's time
-    /// zone, the energy and the duration so far, a meter reading - and each
-    /// piece is priced on its own. Between two readings the energy is taken to
-    /// have flowed evenly.
+    /// holds at the start.
+    /// </para>
+    /// <para>
+    /// <b>Measured, never worked out.</b> What flowed is known at the readings
+    /// the meter signed and at the start and the end - and nowhere between
+    /// them: the energy is never spread over the time between two readings.
+    /// Where a charge has a signed document, only what was signed counts;
+    /// readings that were not signed say whether the car charged, and nothing
+    /// of how much. The price of a part between two such readings is known
+    /// where it is the same all through it, and where it changes only with
+    /// the energy so far - a price of the first 10 kWh - which cuts the energy
+    /// itself. Where it changes with the clock, the duration or anything else
+    /// in between, the meter should have signed a reading at the change (OCMF
+    /// "T"). Where it did not, the part is billed at the lowest of the prices
+    /// that held in it, and that is a billing error the settlement says (see
+    /// <see cref="BillingError"/>). A signed reading within
+    /// <see cref="AtTheChange"/> of a change is the reading at it.
     /// </para>
     /// <para>
     /// <b>Step sizes</b> round up the whole of a dimension, by the step size of
     /// the element that priced it last; the rounding is billed at that
     /// element's price. <b>Power</b> restrictions are decided by the mean
-    /// power of a piece. <b>Current</b> is not measured here: an element that
+    /// power between two readings. <b>Current</b> is not measured here: an element that
     /// holds only for some current is never applied, and neither is one of a
     /// reservation.
     /// </para>
@@ -185,6 +238,13 @@ namespace cloud.charging.open.CSMS.WebPayments
     {
 
         #region Data
+
+        /// <summary>
+        /// How far from a change of the price a signed reading may be and still
+        /// be the reading at it: a meter told to read at the change reads a
+        /// moment after it.
+        /// </summary>
+        public static readonly TimeSpan AtTheChange = TimeSpan.FromSeconds(2);
 
         private static readonly TariffDimension[] metered = [
             TariffDimension.ENERGY,
@@ -204,7 +264,7 @@ namespace cloud.charging.open.CSMS.WebPayments
         /// <param name="TimeZone">The time zone of its location.</param>
         /// <param name="Start">When it started.</param>
         /// <param name="End">When it ended, or now while it runs.</param>
-        /// <param name="Samples">What the meter said, in any order.</param>
+        /// <param name="Samples">What the meter said, in any order - signed or not.</param>
         public static Settlement Settle(V.Tariff                     Tariff,
                                         TimeZoneInfo                 TimeZone,
                                         DateTimeOffset               Start,
@@ -216,50 +276,117 @@ namespace cloud.charging.open.CSMS.WebPayments
                 End = Start;
 
             var elements  = Tariff.TariffElements.ToArray();
-            var timeline  = Timeline(Start, End, Samples);
+            var samples   = Samples.ToArray();
+            var readings  = Readings(Start, End, samples);
+            var states    = samples.Where (sample => sample.Charging.HasValue).
+                                    Select(sample => (At: Clamp(sample.At, Start, End), Charging: sample.Charging!.Value)).
+                                    OrderBy(state => state.At).
+                                    ToArray();
 
-            // What each piece of the charge is billed as, in the order it came.
-            var periods   = new List<(TariffDimension Dimension, Int32 Element, V.PriceComponent Price, Decimal Volume)>();
+            // What each part of the charge is billed as, in the order it came.
+            var periods       = new List<(TariffDimension Dimension, Int32 Element, V.PriceComponent Price, Decimal Volume)>();
+            var errors        = new List<BillingError>();
 
             var chargingTime  = TimeSpan.Zero;
             var parkingTime   = TimeSpan.Zero;
 
-            var cuts = Cuts(elements, TimeZone, Start, End, timeline);
+            var cuts          = Cuts(elements, TimeZone, Start, End, readings, states);
 
-            for (var i = 0; i + 1 < cuts.Count; i++)
+            // The energy so far at which a price may change: the energy itself
+            // is cut there, which needs no reading.
+            var thresholds    = elements.Select (element => element.TariffRestrictions).
+                                         OfType<V.TariffRestrictions>().
+                                         SelectMany(restrictions => new[] { restrictions.MinkWh, restrictions.MaxkWh }).
+                                         OfType<Decimal>().
+                                         Select (kWh => kWh * 1000m).
+                                         Distinct().
+                                         Order().
+                                         ToArray();
+
+            for (var r = 0; r + 1 < readings.Count; r++)
             {
 
-                var from      = cuts[i];
-                var to        = cuts[i + 1];
-                var length    = to - from;
+                var before    = readings[r];
+                var after     = readings[r + 1];
+                var length    = after.At - before.At;
+                var energy    = after.EnergyWh - before.EnergyWh;
 
-                if (length <= TimeSpan.Zero)
+                if (length <= TimeSpan.Zero && energy <= 0)
                     continue;
 
-                var middle    = from + length / 2;
-                var energy    = EnergyAt(timeline, to) - EnergyAt(timeline, from);
-                var charging  = ChargingAt(timeline, from);
-                var kWh       = EnergyAt(timeline, middle) / 1000m;
-                var duration  = middle - Start;
-                var power_kW  = energy / 1000m / (Decimal) length.TotalHours;
+                // The mean power between the two readings: what was measured.
+                Decimal? power_kW = length > TimeSpan.Zero ? energy / 1000m / (Decimal) length.TotalHours : null;
 
-                if (charging) chargingTime += length;
-                else          parkingTime  += length;
+                // The energy between them, cut where a price of the energy so
+                // far may change: from, to, and the energy so far within it.
+                var bands     = Bands(before.EnergyWh, after.EnergyWh, thresholds);
 
-                foreach (var dimension in metered)
+                // The parts between them, cut by the clock, the duration and
+                // whether the car charges.
+                var edges     = cuts.Where  (cut => cut > before.At && cut < after.At).
+                                     Prepend(before.At).
+                                     Append (after.At).
+                                     ToArray();
+
+                var parts     = edges.Zip(edges.Skip(1)).ToArray();
+
+                #region The energy
+
+                if (energy > 0)
                 {
 
-                    var volume = dimension == TariffDimension.ENERGY        ? energy
-                               : dimension == TariffDimension.TIME          ? charging  ? (Decimal) length.TotalSeconds : 0m
-                               : /* PARKING_TIME */                           !charging ? (Decimal) length.TotalSeconds : 0m;
+                    // The price of each band, in each part: where it is the same
+                    // in every part, the bands are billed as they are.
+                    var priced = parts.Select(part => bands.Select(band => PriceOf(elements, TariffDimension.ENERGY,
+                                                                                      element => Holds(element, TimeZone, Middle(part), band.kWh / 1000m, Middle(part) - Start, power_kW))).
+                                                            ToArray()).
+                                       ToArray();
 
-                    if (volume <= 0)
-                        continue;
+                    if (priced.All(inPart => inPart.SequenceEqual(priced[0])))
+                    {
+                        for (var b = 0; b < bands.Length; b++)
+                            if (priced[0][b] is (Int32 element, V.PriceComponent price))
+                                periods.Add((TariffDimension.ENERGY, element, price, bands[b].Wh));
+                    }
 
-                    if (PriceOf(elements, dimension, element => Holds(element, TimeZone, middle, kWh, duration, power_kW)) is (Int32 index, V.PriceComponent price))
-                        periods.Add((dimension, index, price, volume));
+                    else
+                        Lowest(TariffDimension.ENERGY, "kWh", before.At, after.At, energy, energy / 1000m, priced.SelectMany(inPart => inPart));
 
                 }
+
+                #endregion
+
+                #region The time
+
+                foreach (var part in parts.Where(part => part.Second > part.First))
+                {
+
+                    var charging   = ChargingAt(states, part.First);
+                    var seconds    = (Decimal) (part.Second - part.First).TotalSeconds;
+                    var dimension  = charging ? TariffDimension.TIME : TariffDimension.PARKING_TIME;
+
+                    if (charging) chargingTime += part.Second - part.First;
+                    else          parkingTime  += part.Second - part.First;
+
+                    var priced     = bands.Select(band => PriceOf(elements, dimension,
+                                                                    element => Holds(element, TimeZone, Middle(part), band.kWh / 1000m, Middle(part) - Start, power_kW))).
+                                           Distinct().
+                                           ToArray();
+
+                    if (priced.Length == 1)
+                    {
+                        if (priced[0] is (Int32 element, V.PriceComponent price))
+                            periods.Add((dimension, element, price, seconds));
+                    }
+
+                    // Whether a price of the energy so far held, while the energy
+                    // between the readings is not known: not measured.
+                    else
+                        Lowest(dimension, "h", before.At, after.At, seconds, seconds / 3600m, priced);
+
+                }
+
+                #endregion
 
             }
 
@@ -328,114 +455,177 @@ namespace cloud.charging.open.CSMS.WebPayments
                        net,
                        gross - net,
                        gross,
-                       EnergyAt(timeline, End),
+                       readings[^1].EnergyWh,
                        chargingTime,
-                       parkingTime
+                       parkingTime,
+                       // One for each stretch between two readings, dimension and price.
+                       errors.GroupBy(error => (error.From, error.To, error.Dimension, error.Billed)).
+                              Select (group => group.First() with {
+                                                   Quantity  = group.Sum(error => error.Quantity),
+                                                   Prices    = group.SelectMany(error => error.Prices).Distinct().Order().ToArray()
+                                               }).
+                              ToArray()
                    );
+
+
+            // A part the price changed in without a signed reading at the
+            // change: billed at the lowest price that held in it - nothing,
+            // where one held that has no price for it - and said.
+            void Lowest(TariffDimension                                       Dimension,
+                        String                                                Unit,
+                        DateTimeOffset                                        From,
+                        DateTimeOffset                                        To,
+                        Decimal                                               Volume,
+                        Decimal                                               Quantity,
+                        IEnumerable<(Int32 Element, V.PriceComponent Price)?> Prices)
+            {
+
+                var held    = Prices.Distinct().ToArray();
+                var lowest  = held.OfType<(Int32 Element, V.PriceComponent Price)>().
+                                   OrderBy(price => price.Price.Price).
+                                   FirstOrDefault();
+
+                var free    = held.Any(price => price is null) || lowest == default;
+
+                if (!free)
+                    periods.Add((Dimension, lowest.Element, lowest.Price, Volume));
+
+                errors.Add(new BillingError(
+                               From,
+                               To,
+                               Dimension.ToString(),
+                               Unit,
+                               Quantity,
+                               held.Select(price => price?.Price.Price ?? 0m).Distinct().Order().ToArray(),
+                               free ? 0m : lowest.Price.Price
+                           ));
+
+            }
 
         }
 
         #endregion
 
 
-        #region (private static) Timeline(Start, End, Samples)
+        #region (private static) Readings(Start, End, Samples)
 
         /// <summary>
-        /// The readings in order, from nothing at the start, never going back:
-        /// a meter that counts less than before has not given anything back.
+        /// Where what flowed is known: the start, every reading the meter
+        /// signed, and the end - with what was charged by then, never going
+        /// back. Where the charge has signed readings, the energy is theirs;
+        /// where it has none, the end is the most any reading said.
         /// </summary>
-        private static List<ChargeSample> Timeline(DateTimeOffset             Start,
-                                                   DateTimeOffset             End,
-                                                   IEnumerable<ChargeSample>  Samples)
+        private static List<ChargeSample> Readings(DateTimeOffset  Start,
+                                                   DateTimeOffset  End,
+                                                   ChargeSample[]  Samples)
         {
 
-            var timeline = new List<ChargeSample> { new (Start, 0m, null) };
-            var most     = 0m;
+            var signed    = Samples.Where(sample => sample.Signed).OrderBy(sample => sample.At).ToArray();
+            var readings  = new List<ChargeSample> { new (Start, 0m, null, true) };
+            var most      = 0m;
 
-            foreach (var sample in Samples.OrderBy(sample => sample.At))
+            foreach (var sample in signed)
             {
-
-                var at = sample.At < Start ? Start : sample.At > End ? End : sample.At;
 
                 most = Math.Max(most, sample.EnergyWh);
 
-                timeline.Add(new ChargeSample(at, most, sample.Charging));
+                var at = Clamp(sample.At, Start, End);
+
+                // Two readings at one moment: the later one says what it was -
+                // but the start is nothing charged, whatever a meter whose clock
+                // is behind says at it.
+                if (readings.Count > 1 && readings[^1].At == at)
+                    readings[^1] = new ChargeSample(at, most, null, true);
+                else
+                    readings.Add(new ChargeSample(at, most, null, true));
 
             }
 
-            return timeline;
+            if (signed.Length == 0)
+                most = Samples.Select(sample => sample.EnergyWh).DefaultIfEmpty(0m).Max();
+
+            if (readings[^1].At < End)
+                readings.Add(new ChargeSample(End, most, null, signed.Length > 0));
+            else
+                readings[^1] = new ChargeSample(End, most, null, readings[^1].Signed);
+
+            return readings;
 
         }
 
         #endregion
 
-        #region (private static) EnergyAt(Timeline, At) / ChargingAt(Timeline, At)
+        #region (private static) Bands(From, To, Thresholds)
 
         /// <summary>
-        /// What was charged by the given moment, in Wh: evenly between two
-        /// readings, as the last one said after them.
+        /// The energy between two readings, cut where a price of the energy so
+        /// far may change: how much of it is in each band, and the energy so far
+        /// in the middle of it.
         /// </summary>
-        private static Decimal EnergyAt(List<ChargeSample>  Timeline,
-                                        DateTimeOffset      At)
+        private static (Decimal Wh, Decimal kWh)[] Bands(Decimal    From,
+                                                         Decimal    To,
+                                                         Decimal[]  Thresholds)
         {
 
-            for (var i = Timeline.Count - 1; i >= 0; i--)
-            {
+            if (To <= From)
+                return [ (0m, From) ];
 
-                var before = Timeline[i];
+            var edges = Thresholds.Where(threshold => threshold > From && threshold < To).
+                                   Prepend(From).
+                                   Append (To).
+                                   ToArray();
 
-                if (before.At > At)
-                    continue;
-
-                if (i + 1 >= Timeline.Count || Timeline[i + 1].At <= before.At)
-                    return before.EnergyWh;
-
-                var after  = Timeline[i + 1];
-                var share  = (Decimal) ((At - before.At).TotalSeconds / (after.At - before.At).TotalSeconds);
-
-                return before.EnergyWh + (after.EnergyWh - before.EnergyWh) * share;
-
-            }
-
-            return 0m;
+            return edges.Zip(edges.Skip(1)).
+                         Select(band => (band.Second - band.First, (band.First + band.Second) / 2m)).
+                         ToArray();
 
         }
+
+        #endregion
+
+        #region (private static) ChargingAt(States, At) / Middle(Part) / Clamp(At, Start, End)
 
         /// <summary>
         /// Whether the car took energy from the given moment on: as the station
         /// last said; charging where it never did.
         /// </summary>
-        private static Boolean ChargingAt(List<ChargeSample>  Timeline,
-                                          DateTimeOffset      At)
+        private static Boolean ChargingAt((DateTimeOffset At, Boolean Charging)[]  States,
+                                          DateTimeOffset                           At)
         {
 
-            for (var i = Timeline.Count - 1; i >= 0; i--)
-                if (Timeline[i].At <= At && Timeline[i].Charging is Boolean charging)
-                    return charging;
+            for (var i = States.Length - 1; i >= 0; i--)
+                if (States[i].At <= At)
+                    return States[i].Charging;
 
             return true;
 
         }
 
+        private static DateTimeOffset Middle((DateTimeOffset First, DateTimeOffset Second) Part)
+            => Part.First + (Part.Second - Part.First) / 2;
+
+        private static DateTimeOffset Clamp(DateTimeOffset At, DateTimeOffset Start, DateTimeOffset End)
+            => At < Start ? Start : At > End ? End : At;
+
         #endregion
 
-        #region (private static) Cuts(Elements, TimeZone, Start, End, Timeline)
+        #region (private static) Cuts(Elements, TimeZone, Start, End, Readings, States)
 
         /// <summary>
-        /// Where the charge is cut into pieces: wherever anything a restriction
-        /// looks at may change, and at every reading.
+        /// Where the time of a charge is cut: wherever the clock, the duration
+        /// or whether the car charges may change a price, and at every reading.
+        /// A change within <see cref="AtTheChange"/> of a signed reading is
+        /// taken to be at that reading.
         /// </summary>
-        private static List<DateTimeOffset> Cuts(V.TariffElement[]   Elements,
-                                                 TimeZoneInfo        TimeZone,
-                                                 DateTimeOffset      Start,
-                                                 DateTimeOffset      End,
-                                                 List<ChargeSample>  Timeline)
+        private static List<DateTimeOffset> Cuts(V.TariffElement[]                        Elements,
+                                                 TimeZoneInfo                             TimeZone,
+                                                 DateTimeOffset                           Start,
+                                                 DateTimeOffset                           End,
+                                                 List<ChargeSample>                       Readings,
+                                                 (DateTimeOffset At, Boolean Charging)[]  States)
         {
 
-            var cuts = new SortedSet<DateTimeOffset> { Start, End };
-
-            foreach (var sample in Timeline)
-                cuts.Add(sample.At);
+            var changes = new List<DateTimeOffset>();
 
             // The clock: every local midnight, and every time of day an
             // element starts or ends at, from the day before to the day after.
@@ -461,53 +651,41 @@ namespace cloud.charging.open.CSMS.WebPayments
                     if (TimeZone.IsInvalidTime(local))
                         continue;
 
-                    cuts.Add(new DateTimeOffset(local, TimeZone.GetUtcOffset(local)));
+                    changes.Add(new DateTimeOffset(local, TimeZone.GetUtcOffset(local)));
 
                 }
 
-            // The duration and the energy so far.
+            // The duration so far.
             foreach (var restrictions in Elements.Select(element => element.TariffRestrictions).OfType<V.TariffRestrictions>())
             {
+                if (restrictions.MinDuration is TimeSpan minDuration) changes.Add(Start + minDuration);
+                if (restrictions.MaxDuration is TimeSpan maxDuration) changes.Add(Start + maxDuration);
+            }
 
-                if (restrictions.MinDuration is TimeSpan minDuration) cuts.Add(Start + minDuration);
-                if (restrictions.MaxDuration is TimeSpan maxDuration) cuts.Add(Start + maxDuration);
+            // A change right at a signed reading is at that reading.
+            var signed = Readings.Where(reading => reading.Signed).Select(reading => reading.At).ToArray();
 
-                if (restrictions.MinkWh is Decimal minkWh && When(Timeline, minkWh * 1000m) is DateTimeOffset reachedMin) cuts.Add(reachedMin);
-                if (restrictions.MaxkWh is Decimal maxkWh && When(Timeline, maxkWh * 1000m) is DateTimeOffset reachedMax) cuts.Add(reachedMax);
+            var cuts   = new SortedSet<DateTimeOffset> { Start, End };
+
+            foreach (var reading in Readings)
+                cuts.Add(reading.At);
+
+            foreach (var state in States)
+                cuts.Add(state.At);
+
+            foreach (var change in changes)
+            {
+
+                var at = signed.Where(reading => (reading - change).Duration() <= AtTheChange).
+                                OrderBy(reading => (reading - change).Duration()).
+                                Select(reading => (DateTimeOffset?) reading).
+                                FirstOrDefault();
+
+                cuts.Add(at ?? change);
 
             }
 
             return cuts.Where(cut => cut >= Start && cut <= End).ToList();
-
-        }
-
-        /// <summary>
-        /// When the energy charged first reached the given amount, in Wh; null
-        /// where it never did.
-        /// </summary>
-        private static DateTimeOffset? When(List<ChargeSample>  Timeline,
-                                            Decimal             EnergyWh)
-        {
-
-            if (EnergyWh <= 0)
-                return null;
-
-            for (var i = 0; i + 1 < Timeline.Count; i++)
-            {
-
-                var before = Timeline[i];
-                var after  = Timeline[i + 1];
-
-                if (after.EnergyWh < EnergyWh || after.EnergyWh <= before.EnergyWh)
-                    continue;
-
-                var share = (Double) ((EnergyWh - before.EnergyWh) / (after.EnergyWh - before.EnergyWh));
-
-                return before.At + (after.At - before.At) * share;
-
-            }
-
-            return null;
 
         }
 

@@ -511,6 +511,9 @@ function settlementOf(settlement: Settlement, currency: string): TemplateResult 
                       </li>`;
               })}
         </ul>
+        ${(settlement.billingErrors ?? []).length > 0
+              ? html`<p class="note billing-error">${words.billingError}</p>`
+              : nothing}
         <dl class="figures">
             ${settlement.taxIncluded !== 'na' ? html`<dt>${words.net}</dt><dd>${money(settlement.net, currency, language)}</dd>` : nothing}
             ${settlement.vatByRate.map(rate => html`<dt>${words.vatAt(rateOf(rate.rate, language))}</dt><dd>${money(rate.vat, currency, language)}</dd>`)}

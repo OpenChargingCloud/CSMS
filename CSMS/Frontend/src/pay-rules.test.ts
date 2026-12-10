@@ -225,6 +225,11 @@ describe('the receipt', () => {
         }
     });
 
+    it('says where the lower price was billed because the meter signed nothing at a change', () => {
+        assert.match(vocabularyOf('de').billingError, /niedrigeren Preis/);
+        assert.match(vocabularyOf('en').billingError, /lower price/);
+    });
+
     it('writes a VAT rate as the language of the phone does', () => {
         assert.equal(rateOf(19,  'de'), '19');
         assert.equal(rateOf(5.5, 'de'), '5,5');

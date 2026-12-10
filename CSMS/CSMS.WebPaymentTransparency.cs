@@ -219,6 +219,82 @@ namespace cloud.charging.open.CSMS
 
         #endregion
 
+        #region (internal static) SignedReadingsOf(Document, PublicKey)
+
+        /// <summary>
+        /// The readings of a signed document whose signature verified, in Wh
+        /// since its first one, and when they were taken: what a settlement
+        /// may cut the energy at. None where it did not verify.
+        /// </summary>
+        internal static IReadOnlyList<WebPayments.ChargeSample> SignedReadingsOf(String   Document,
+                                                                                 String?  PublicKey)
+        {
+
+            if (Checked(Document, PublicKey).Verification != nameof(VerificationResult.ValidSignature))
+                return [];
+
+            try
+            {
+
+                var parts     = Document.Split('|');
+
+                if (parts.Length < 3 || JObject.Parse(parts[1])["RD"] is not JArray readings)
+                    return [];
+
+                var result    = new List<WebPayments.ChargeSample>();
+                Decimal? first = null;
+
+                foreach (var reading in readings.OfType<JObject>())
+                {
+
+                    if (MomentOf(reading["TM"]?.Value<String>()) is not DateTimeOffset at ||
+                        reading["RV"]?.Type is not (JTokenType.Float or JTokenType.Integer))
+                        continue;
+
+                    var value  = reading["RV"]!.Value<Decimal>();
+                    var wh     = (reading["RU"]?.Value<String>() ?? "kWh") switch {
+                                     "Wh"  => value,
+                                     _     => value * 1000m
+                                 };
+
+                    first ??= wh;
+
+                    result.Add(new WebPayments.ChargeSample(at, wh - first.Value, null, Signed: true));
+
+                }
+
+                return result;
+
+            }
+            catch (Exception)
+            {
+                return [];
+            }
+
+        }
+
+        /// <summary>
+        /// When a reading of an OCMF document was taken: "2026-10-20T10:00:00,000+0000 S".
+        /// </summary>
+        private static DateTimeOffset? MomentOf(String? Text)
+        {
+
+            if (Text is null || Text.Length < 28)
+                return null;
+
+            // An offset without a colon, which no format string of .NET reads.
+            if (!DateTime.TryParseExact(Text[..23], "yyyy-MM-dd'T'HH:mm:ss','fff", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var local) ||
+                Text[23] is not ('+' or '-')                                                                                                                                                       ||
+                !Int32.TryParse(Text[24..26], out var hours)                                                                                                                                       ||
+                !Int32.TryParse(Text[26..28], out var minutes))
+                return null;
+
+            return new DateTimeOffset(local, (Text[23] == '-' ? -1 : 1) * new TimeSpan(hours, minutes, 0));
+
+        }
+
+        #endregion
+
         #region (private) TransparencyJSON(Session)
 
         /// <summary>

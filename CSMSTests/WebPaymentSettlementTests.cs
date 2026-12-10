@@ -161,22 +161,30 @@ namespace cloud.charging.open.CSMS.Tests
 
         #region ThePriceOfTheNightBeginsDuringTheCharge()
 
+        private static V.Tariff DayAndNight
+
+            => Tariff(V.TaxIncluded.Yes, [
+                   Element(new V.TariffRestrictions(StartTime: V.Time.FromHourMin(22, 0), EndTime: V.Time.FromHourMin(6, 0)),
+                           Price(TariffDimension.ENERGY, 0.30m)),
+                   Element(null, Price(TariffDimension.ENERGY, 0.50m))
+               ]);
+
         /// <summary>
-        /// From 21:00 to 23:00, 11 kWh an hour: the first hour at the price of
-        /// the day, the second at the price of the night.
+        /// From 21:00 to 23:00, 11 kWh an hour, the meter signed a reading at
+        /// 22:00: the first hour at the price of the day, the second at the
+        /// price of the night.
         /// </summary>
         [Test]
         public void ThePriceOfTheNightBeginsDuringTheCharge()
         {
 
-            var tariff = Tariff(V.TaxIncluded.Yes, [
-                             Element(new V.TariffRestrictions(StartTime: V.Time.FromHourMin(22, 0), EndTime: V.Time.FromHourMin(6, 0)),
-                                     Price(TariffDimension.ENERGY, 0.30m)),
-                             Element(null, Price(TariffDimension.ENERGY, 0.50m))
-                         ]);
+            var settlement = WebPaymentSettlement.Settle(DayAndNight, TimeZoneInfo.Utc, start, start + TimeSpan.FromHours(2), [
+                                 new ChargeSample(start,                         0,      null, Signed: true),
+                                 new ChargeSample(start + TimeSpan.FromHours(1), 11_000, null, Signed: true),
+                                 new ChargeSample(start + TimeSpan.FromHours(2), 22_000, null, Signed: true)
+                             ]);
 
-            var settlement = Evenly(tariff, TimeSpan.FromHours(2), 22_000);
-
+            Assert.That(settlement.BillingErrors,  Is.Empty);
             Assert.That(settlement.Lines,  Has.Count.EqualTo(2));
 
             var day    = settlement.Lines.Single(line => line.Element == 1);
@@ -187,6 +195,78 @@ namespace cloud.charging.open.CSMS.Tests
             Assert.That(day.  Gross,     Is.EqualTo(5.50m));
             Assert.That(night.Gross,     Is.EqualTo(3.30m));
             Assert.That(settlement.Gross, Is.EqualTo(8.80m));
+
+        }
+
+        /// <summary>
+        /// A meter told to read at the change reads a moment after it: a
+        /// second late is still the reading at the change.
+        /// </summary>
+        [Test]
+        public void AReadingAMomentAfterTheChange_IsTheReadingAtIt()
+        {
+
+            var settlement = WebPaymentSettlement.Settle(DayAndNight, TimeZoneInfo.Utc, start, start + TimeSpan.FromHours(2), [
+                                 new ChargeSample(start + TimeSpan.FromHours(1) + TimeSpan.FromSeconds(1), 11_000, null, Signed: true),
+                                 new ChargeSample(start + TimeSpan.FromHours(2),                           22_000, null, Signed: true)
+                             ]);
+
+            Assert.That(settlement.BillingErrors,                                    Is.Empty);
+            Assert.That(settlement.Lines.Single(line => line.Element == 1).Quantity,  Is.EqualTo(11m));
+            Assert.That(settlement.Lines.Single(line => line.Element == 0).Quantity,  Is.EqualTo(11m));
+
+        }
+
+        /// <summary>
+        /// Without a signed reading at 22:00 the energy of the two hours is not
+        /// known by the hour - and is not worked out: all of it at the price of
+        /// the night, the lower one, and a billing error that says so. Readings
+        /// that were not signed change nothing.
+        /// </summary>
+        [Test]
+        public void WithoutASignedReadingAtTheChange_TheLowerPrice_AndABillingError()
+        {
+
+            var settlement = WebPaymentSettlement.Settle(DayAndNight, TimeZoneInfo.Utc, start, start + TimeSpan.FromHours(2), [
+                                 new ChargeSample(start + TimeSpan.FromHours(1), 11_000, null),
+                                 new ChargeSample(start + TimeSpan.FromHours(2), 22_000, null)
+                             ]);
+
+            var error = settlement.BillingErrors.Single();
+
+            Assert.Multiple(() => {
+                Assert.That(settlement.Lines.Single().Element,   Is.EqualTo(0));
+                Assert.That(settlement.Lines.Single().Quantity,  Is.EqualTo(22m));
+                Assert.That(settlement.Gross,                    Is.EqualTo(6.60m));
+                Assert.That(error.From,                          Is.EqualTo(start));
+                Assert.That(error.To,                            Is.EqualTo(start + TimeSpan.FromHours(2)));
+                Assert.That(error.Dimension,                     Is.EqualTo("ENERGY"));
+                Assert.That(error.Quantity,                      Is.EqualTo(22m));
+                Assert.That(error.Prices,                        Is.EqualTo(new[] { 0.30m, 0.50m }));
+                Assert.That(error.Billed,                        Is.EqualTo(0.30m));
+                Assert.That(settlement.ToJSON()["billingErrors"]!.Count(), Is.EqualTo(1));
+            });
+
+        }
+
+        /// <summary>
+        /// Where the time is priced by the clock, the clock is what measures
+        /// it: no reading needed, and no billing error.
+        /// </summary>
+        [Test]
+        public void TimeByTheClock_NeedsNoReading()
+        {
+
+            var tariff = Tariff(V.TaxIncluded.Yes, [
+                             Element(new V.TariffRestrictions(StartTime: V.Time.FromHourMin(22, 0), EndTime: V.Time.FromHourMin(6, 0)),
+                                     Price(TariffDimension.TIME, 1.00m)),
+                             Element(null, Price(TariffDimension.TIME, 3.00m))
+                         ]);
+
+            var settlement = Evenly(tariff, TimeSpan.FromHours(2), 22_000);
+
+            Assert.That(settlement.BillingErrors,  Is.Empty);
+            Assert.That(settlement.Gross,          Is.EqualTo(4.00m));
 
         }
 
@@ -211,8 +291,10 @@ namespace cloud.charging.open.CSMS.Tests
                          ]);
 
             var from        = start - TimeSpan.FromMinutes(30);
-            var settlement  = WebPaymentSettlement.Settle(tariff, berlin, from, from + TimeSpan.FromHours(1),
-                                                          [ new ChargeSample(from + TimeSpan.FromHours(1), 10_000, null) ]);
+            var settlement  = WebPaymentSettlement.Settle(tariff, berlin, from, from + TimeSpan.FromHours(1), [
+                                                              new ChargeSample(start,                          5_000, null, Signed: true),
+                                                              new ChargeSample(from + TimeSpan.FromHours(1), 10_000, null, Signed: true)
+                                                          ]);
 
             Assert.That(settlement.Lines.Single(line => line.Element == 0).Quantity,  Is.EqualTo(5m));
             Assert.That(settlement.Lines.Single(line => line.Element == 1).Quantity,  Is.EqualTo(5m));
@@ -437,14 +519,23 @@ namespace cloud.charging.open.CSMS.Tests
                              Element(null,                                     Price(TariffDimension.ENERGY, 0.49m))
                          ]);
 
-            // 60 kWh in the first hour, 10 kWh in the second.
+            // 60 kWh in the first hour, 10 kWh in the second, signed.
             var settlement = WebPaymentSettlement.Settle(tariff, TimeZoneInfo.Utc, start, start + TimeSpan.FromHours(2), [
-                                 new ChargeSample(start + TimeSpan.FromHours(1), 60_000, null),
-                                 new ChargeSample(start + TimeSpan.FromHours(2), 70_000, null)
+                                 new ChargeSample(start + TimeSpan.FromHours(1), 60_000, null, Signed: true),
+                                 new ChargeSample(start + TimeSpan.FromHours(2), 70_000, null, Signed: true)
                              ]);
 
             Assert.That(settlement.Lines.Single(line => line.Element == 0).Quantity,  Is.EqualTo(60m));
             Assert.That(settlement.Lines.Single(line => line.Element == 1).Quantity,  Is.EqualTo(10m));
+
+            // Not signed: what is known is the mean of the two hours, 35 kW.
+            var unsigned   = WebPaymentSettlement.Settle(tariff, TimeZoneInfo.Utc, start, start + TimeSpan.FromHours(2), [
+                                 new ChargeSample(start + TimeSpan.FromHours(1), 60_000, null),
+                                 new ChargeSample(start + TimeSpan.FromHours(2), 70_000, null)
+                             ]);
+
+            Assert.That(unsigned.Lines.Single().Element,  Is.EqualTo(1));
+            Assert.That(unsigned.Lines.Single().Quantity, Is.EqualTo(70m));
 
         }
 
@@ -549,6 +640,42 @@ namespace cloud.charging.open.CSMS.Tests
             Assert.That(session.Samples.Count,              Is.LessThanOrEqualTo(WebPaymentSession.MaxSamples));
             Assert.That(session.Samples[^1].EnergyWh,       Is.EqualTo(WebPaymentSession.MaxSamples * 3 - 1));
             Assert.That(session.Samples[0].EnergyWh,        Is.EqualTo(0m));
+
+        }
+
+        #endregion
+
+        #region TheReadingsOfASignedDocument_AreWhereTheEnergyIsCut()
+
+        /// <summary>
+        /// The readings of an OCMF document that verified are the signed
+        /// readings of a settlement - from its first, in Wh; a document that
+        /// does not verify has none.
+        /// </summary>
+        [Test]
+        public void TheReadingsOfASignedDocument_AreWhereTheEnergyIsCut()
+        {
+
+            var (document, publicKey) = SignedOCMF.Of(("2026-01-14T21:00:00", "B", 100m),
+                                                      ("2026-01-14T22:00:01", "T", 111m),
+                                                      ("2026-01-14T23:00:00", "E", 122m));
+
+            var readings = CSMS.SignedReadingsOf(document, Convert.ToHexString(publicKey));
+
+            Assert.That(readings.Select(reading => (reading.At, reading.EnergyWh, reading.Signed)),
+                        Is.EqualTo(new[] {
+                            (start,                                                   0m,      true),
+                            (start + TimeSpan.FromHours(1) + TimeSpan.FromSeconds(1), 11_000m, true),
+                            (start + TimeSpan.FromHours(2),                           22_000m, true)
+                        }));
+
+            var settlement = WebPaymentSettlement.Settle(DayAndNight, TimeZoneInfo.Utc, start, start + TimeSpan.FromHours(2), readings);
+
+            Assert.That(settlement.BillingErrors,  Is.Empty);
+            Assert.That(settlement.Gross,          Is.EqualTo(8.80m));
+
+            Assert.That(CSMS.SignedReadingsOf(document.Replace("\"RV\":111", "\"RV\":112"), Convert.ToHexString(publicKey)), Is.Empty,
+                        "the readings of a document that does not verify");
 
         }
 
