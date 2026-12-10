@@ -406,6 +406,13 @@ namespace cloud.charging.open.CSMS
 
             AttachSSHKeyEnrolment(csms01);
 
+            // ResolveDNS from the stations and local controllers, over the
+            // station port - over OCPP 2.1 as itself, over OCPP 2.0.1 and 1.6 as
+            // a DataTransfer: answered by "dns.ocppResolver", which is off
+            // unless switched on, from its zone or asked of this CSMS's own
+            // name servers (white paper "DNS over OCPP", sections 3.1 and 5).
+            OCPPConnecting.ServeResolveDNS(csms01, csms16);
+
             // The key pins of the stations behind the local controllers: the
             // signing key of the pin sets, the store, and the stations'
             // security events of key pins (see CSMS.KeyPins.cs).
