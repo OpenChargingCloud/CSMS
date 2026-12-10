@@ -108,6 +108,17 @@ namespace cloud.charging.open.CSMS.Tests
             #region The controller
 
             /// <summary>
+            /// How far its clock is ahead of the test's - behind, where it is less than zero.
+            /// </summary>
+            public TimeSpan ClockOffset { get; set; }
+
+            /// <summary>
+            /// The time of day by its clock.
+            /// </summary>
+            public DateTimeOffset Now
+                => DateTimeOffset.UtcNow + ClockOffset;
+
+            /// <summary>
             /// Whether it refuses every end the CSMS writes, with "NoValidKey".
             /// </summary>
             public Boolean RefusesEnds { get; set; }
@@ -157,7 +168,7 @@ namespace cloud.charging.open.CSMS.Tests
                 get
                 {
                     lock (keysLock)
-                        return Presented(DateTimeOffset.UtcNow).Pin;
+                        return Presented(Now).Pin;
                 }
             }
 
@@ -170,7 +181,7 @@ namespace cloud.charging.open.CSMS.Tests
                 {
                     lock (keysLock)
                     {
-                        var now = DateTimeOffset.UtcNow;
+                        var now = Now;
                         return Keys.Where(key => key.Start > now).OrderBy(key => key.Start).FirstOrDefault()?.Pin;
                     }
                 }
@@ -189,7 +200,7 @@ namespace cloud.charging.open.CSMS.Tests
             {
                 lock (keysLock)
                 {
-                    var now = DateTimeOffset.UtcNow;
+                    var now = Now;
                     Keys.RemoveAll(key => key.Start > now);
                 }
             }
@@ -228,7 +239,7 @@ namespace cloud.charging.open.CSMS.Tests
                 lock (keysLock)
                 {
 
-                    var now = DateTimeOffset.UtcNow;
+                    var now = Now;
 
                     if (!String.IsNullOrEmpty(Instance))
                     {
@@ -309,7 +320,7 @@ namespace cloud.charging.open.CSMS.Tests
                     key.From   = from;
                     key.Until  = until;
 
-                    if (!Keys.Any(key => key.ValidAt(DateTimeOffset.UtcNow)))
+                    if (!Keys.Any(key => key.ValidAt(Now)))
                     {
                         key.From   = wasFrom;
                         key.Until  = wasUntil;
@@ -1767,6 +1778,35 @@ namespace cloud.charging.open.CSMS.Tests
                 Assert.That(lc.StationPins,   Is.EqualTo(new[] { next }));
                 Assert.That(lc.KeyOf(current).Until - lc.KeyOf(next).From,
                                               Is.EqualTo(TimeSpan.FromSeconds(3)), "the old key does not end at the end of the grace period");
+            });
+
+        }
+
+        #endregion
+
+        #region AControllerWhoseClockIsBehind_HasItsOldPinTakenAway_OnceItsEndHasCome()
+
+        /// <summary>
+        /// A controller whose clock is a second and a half behind the CSMS's ends the old key that much later
+        /// than the CSMS's clock says: the CSMS reads its keys again until it has, and takes the old pin away
+        /// then.
+        /// </summary>
+        [Test]
+        public async Task AControllerWhoseClockIsBehind_HasItsOldPinTakenAway_OnceItsEndHasCome()
+        {
+
+            lc.PinSetSigner  = ASigningKey();
+            lc.StationPins   = [ lc.Current ];
+            lc.ClockOffset   = TimeSpan.FromSeconds(-1.5);
+
+            var next         = lc.Next!;
+
+            var run          = await CSMS.RolloverAsync("lc001", TimeSpan.Zero);
+
+            Assert.Multiple(() => {
+                Assert.That(run.Done,         Is.True, String.Join(Environment.NewLine, run.Said));
+                Assert.That(lc.Current,       Is.EqualTo(next));
+                Assert.That(lc.StationPins,   Is.EqualTo(new[] { next }));
             });
 
         }

@@ -248,6 +248,12 @@ namespace cloud.charging.open.CSMS
         public static readonly TimeSpan  NextKeyHeldBack       = TimeSpan.FromDays(1);
 
         /// <summary>
+        /// How long a rollover reads a controller's keys again where it still lists the old key once its end has
+        /// come by this CSMS's clock: a controller whose clock is a little behind ends it a little later.
+        /// </summary>
+        public static readonly TimeSpan  OldKeyEndPatience     = TimeSpan.FromSeconds(5);
+
+        /// <summary>
         /// The variables of a Local Controller's station port per key, the key pin their instance (Key Pins
         /// Specification 0.2, 7.2).
         /// </summary>
@@ -1121,29 +1127,38 @@ namespace cloud.charging.open.CSMS
                 }
 
                 if (grace > TimeSpan.Zero)
-                {
-
                     said.Add($"The old key {current} ends at {RFC3339(end)}, after {grace.TotalSeconds:0} second(s); its pin is taken away then.");
-
-                    try
-                    {
-                        if (end - TimeProvider.GetUtcNow() is { } wait && wait > TimeSpan.Zero)
-                            await Task.Delay(wait, TimeProvider, CancellationToken);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        said.Add($"Cut off before the old key pin was taken away: the old key ends at '{controller}' at {RFC3339(end)} all the same, and " +
-                                 $"'keyPins confirm {controller}' takes its pin away from the stations then.");
-                        return new KeyPinRun(false, said, outcomes);
-                    }
-
-                }
 
                 #endregion
 
-                #region 6. Every station: the pins of the keys left
+                #region 6. Every station: the pins of the keys left, once the old key has ended
 
-                var after = await ReadLocalControllerKeysAsync(controller);
+                LocalControllerKeys after;
+
+                try
+                {
+
+                    await UntilTheClockSays(end, CancellationToken);
+
+                    after = await ReadLocalControllerKeysAsync(controller);
+
+                    // A controller whose clock is a little behind this CSMS's
+                    // lists the old key a moment longer.
+                    var giveUp = TimeProvider.GetUtcNow() + OldKeyEndPatience;
+
+                    while (after.Problem is null && after.Pins.Contains(current) && TimeProvider.GetUtcNow() < giveUp)
+                    {
+                        await Task.Delay(TimeSpan.FromMilliseconds(250), TimeProvider, CancellationToken);
+                        after = await ReadLocalControllerKeysAsync(controller);
+                    }
+
+                }
+                catch (OperationCanceledException)
+                {
+                    said.Add($"Cut off before the old key pin was taken away: the old key ends at '{controller}' at {RFC3339(end)} all the same, and " +
+                             $"'keyPins confirm {controller}' takes its pin away from the stations then.");
+                    return new KeyPinRun(false, said, outcomes);
+                }
 
                 if (after.Problem is not null || after.Current is null)
                 {
@@ -1214,10 +1229,26 @@ namespace cloud.charging.open.CSMS
             if (Start is DateTimeOffset start && moment <= start)
                 moment = FloorToSecond(start).AddSeconds(1);
 
-            if (moment > now)
-                await Task.Delay(moment - now, TimeProvider, CancellationToken);
+            await UntilTheClockSays(moment, CancellationToken);
 
             return moment;
+
+        }
+
+        #endregion
+
+        #region (private) UntilTheClockSays(Moment, CancellationToken)
+
+        /// <summary>
+        /// Wait until this CSMS's time of day is the given moment: a delay is measured by another clock than
+        /// the time of day, and may end a little before it.
+        /// </summary>
+        private async Task UntilTheClockSays(DateTimeOffset     Moment,
+                                             CancellationToken  CancellationToken)
+        {
+
+            while (TimeProvider.GetUtcNow() is var now && now < Moment)
+                await Task.Delay(Moment - now + TimeSpan.FromMilliseconds(5), TimeProvider, CancellationToken);
 
         }
 
