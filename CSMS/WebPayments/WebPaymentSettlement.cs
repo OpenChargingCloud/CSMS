@@ -94,6 +94,7 @@ namespace cloud.charging.open.CSMS.WebPayments
     /// <param name="Net">Without VAT.</param>
     /// <param name="VAT">The VAT.</param>
     /// <param name="Gross">With VAT.</param>
+    /// <param name="Tariff">Which of the tariffs of the charge priced it, counted from 0: only where it had more than one (see <see cref="Settlement.Tariffs"/>).</param>
     public sealed record SettlementLine(String    Dimension,
                                         Int32?    Element,
                                         String    Unit,
@@ -103,7 +104,8 @@ namespace cloud.charging.open.CSMS.WebPayments
                                         Decimal?  VATRate,
                                         Decimal   Net,
                                         Decimal   VAT,
-                                        Decimal   Gross)
+                                        Decimal   Gross,
+                                        Int32?    Tariff  = null)
     {
 
         public JObject ToJSON()
@@ -126,6 +128,9 @@ namespace cloud.charging.open.CSMS.WebPayments
             if (VATRate is Decimal rate)
                 json["vatRate"] = rate;
 
+            if (Tariff is Int32 tariff)
+                json["tariff"] = tariff;
+
             return json;
 
         }
@@ -146,6 +151,7 @@ namespace cloud.charging.open.CSMS.WebPayments
     /// <param name="ChargingTime">How long energy flowed.</param>
     /// <param name="ParkingTime">How long the car stood without.</param>
     /// <param name="BillingErrors">Where the price changed without a signed reading at the change, and what was billed instead.</param>
+    /// <param name="Tariffs">Where the charge was given another tariff while it ran: each tariff, from when it held - the first from the start. Empty where it had one.</param>
     public sealed record Settlement(String                         Currency,
                                     String                         TaxIncluded,
                                     IReadOnlyList<SettlementLine>  Lines,
@@ -155,7 +161,8 @@ namespace cloud.charging.open.CSMS.WebPayments
                                     Decimal                        EnergyWh,
                                     TimeSpan                       ChargingTime,
                                     TimeSpan                       ParkingTime,
-                                    IReadOnlyList<BillingError>    BillingErrors)
+                                    IReadOnlyList<BillingError>    BillingErrors,
+                                    IReadOnlyList<SettledTariff>?  Tariffs  = null)
     {
 
         /// <summary>
@@ -169,8 +176,9 @@ namespace cloud.charging.open.CSMS.WebPayments
                      Select (group => (group.Key, group.Sum(line => line.Net), group.Sum(line => line.VAT)));
 
         public JObject ToJSON()
+        {
 
-            => new (
+            var json = new JObject(
                    new JProperty("currency",             Currency),
                    new JProperty("taxIncluded",          TaxIncluded),
                    new JProperty("lines",                new JArray(Lines.Select(line => line.ToJSON()))),
@@ -186,6 +194,33 @@ namespace cloud.charging.open.CSMS.WebPayments
                    new JProperty("chargingSeconds",      (Int64) Math.Round(ChargingTime.TotalSeconds)),
                    new JProperty("parkingSeconds",       (Int64) Math.Round(ParkingTime. TotalSeconds)),
                    new JProperty("billingErrors",        new JArray(BillingErrors.Select(error => error.ToJSON())))
+               );
+
+            if (Tariffs is { Count: > 0 } tariffs)
+                json.Add("tariffs", new JArray(tariffs.Select(tariff => tariff.ToJSON())));
+
+            return json;
+
+        }
+
+    }
+
+
+    /// <summary>
+    /// One of the tariffs a charge was settled by, where it had more than one:
+    /// the CSMS gave it another while it ran (ChangeTransactionTariff).
+    /// </summary>
+    /// <param name="From">From when it held: the start, or the signed reading at the change - or the change itself, where the meter signed none at it.</param>
+    /// <param name="Id">The tariff, as the station was given it: its id of OCPI and when it was last updated.</param>
+    public sealed record SettledTariff(DateTimeOffset  From,
+                                       String          Id)
+    {
+
+        public JObject ToJSON()
+
+            => new (
+                   new JProperty("from",  From.ToString("o")),
+                   new JProperty("id",    Id)
                );
 
     }
@@ -233,6 +268,18 @@ namespace cloud.charging.open.CSMS.WebPayments
     /// are the sums of the lines. The tariff's least and most price, where it
     /// has them, are a line of their own.
     /// </para>
+    /// <para>
+    /// <b>Another tariff while it runs.</b> Where the CSMS gave the charge
+    /// another tariff (ChangeTransactionTariff), each tariff prices the time
+    /// from its change on - which is a change of the price like any other: the
+    /// meter signed a reading at it (OCMF "T"), and the tariff holds from that
+    /// reading, or the part around it is billed at the lowest price that held
+    /// in it, a billing error. FLAT is priced once, by the tariff of the
+    /// start. Of the least prices, the lowest holds, and only where every
+    /// tariff has one; of the most prices, the lowest of those there are -
+    /// whichever way, nothing the charge was sold with costs more. The
+    /// tariffs share a currency, and whether their prices include taxes.
+    /// </para>
     /// </remarks>
     public static class WebPaymentSettlement
     {
@@ -255,7 +302,7 @@ namespace cloud.charging.open.CSMS.WebPayments
         #endregion
 
 
-        #region Settle(Tariff, TimeZone, Start, End, Samples)
+        #region Settle(Tariff,  TimeZone, Start, End, Samples)
 
         /// <summary>
         /// What a charge from start to end costs by the given tariff.
@@ -270,12 +317,35 @@ namespace cloud.charging.open.CSMS.WebPayments
                                         DateTimeOffset               Start,
                                         DateTimeOffset               End,
                                         IEnumerable<ChargeSample>    Samples)
+
+            => Settle([ (Start, Tariff) ], TimeZone, Start, End, Samples);
+
+        #endregion
+
+        #region Settle(Tariffs, TimeZone, Start, End, Samples)
+
+        /// <summary>
+        /// What a charge from start to end costs by the tariffs it was given,
+        /// each from its change on.
+        /// </summary>
+        /// <param name="Tariffs">The ad hoc tariff it was paid for at, and each it was given while it ran, from when the CSMS says it was given it: the first holds from the start, whatever it says.</param>
+        /// <param name="TimeZone">The time zone of its location.</param>
+        /// <param name="Start">When it started.</param>
+        /// <param name="End">When it ended, or now while it runs.</param>
+        /// <param name="Samples">What the meter said, in any order - signed or not.</param>
+        public static Settlement Settle(IReadOnlyList<(DateTimeOffset From, V.Tariff Tariff)>  Tariffs,
+                                        TimeZoneInfo                                          TimeZone,
+                                        DateTimeOffset                                        Start,
+                                        DateTimeOffset                                        End,
+                                        IEnumerable<ChargeSample>                             Samples)
         {
+
+            if (Tariffs.Count == 0)
+                throw new ArgumentException("A charge is settled by at least one tariff.", nameof(Tariffs));
 
             if (End < Start)
                 End = Start;
 
-            var elements  = Tariff.TariffElements.ToArray();
             var samples   = Samples.ToArray();
             var readings  = Readings(Start, End, samples);
             var states    = samples.Where (sample => sample.Charging.HasValue).
@@ -283,14 +353,26 @@ namespace cloud.charging.open.CSMS.WebPayments
                                     OrderBy(state => state.At).
                                     ToArray();
 
+            // The tariffs in the order they held, each from the signed reading
+            // at its change, where the meter signed one there.
+            var signedAt  = readings.Where(reading => reading.Signed).Select(reading => reading.At).ToArray();
+            var ordered   = Tariffs.OrderBy(tariff => tariff.From).ToArray();
+            var tariffs   = ordered.Select(tariff => tariff.Tariff).ToArray();
+            var from      = ordered.Select((tariff, index) => index == 0
+                                                                  ? Start
+                                                                  : AtASignedReading(Clamp(tariff.From, Start, End), signedAt)).
+                                    ToArray();
+            var elementsOf = tariffs.Select(tariff => tariff.TariffElements.ToArray()).ToArray();
+            var elements  = elementsOf.SelectMany(ofOne => ofOne).ToArray();
+
             // What each part of the charge is billed as, in the order it came.
-            var periods       = new List<(TariffDimension Dimension, Int32 Element, V.PriceComponent Price, Decimal Volume)>();
+            var periods       = new List<(TariffDimension Dimension, Int32 Tariff, Int32 Element, V.PriceComponent Price, Decimal Volume)>();
             var errors        = new List<BillingError>();
 
             var chargingTime  = TimeSpan.Zero;
             var parkingTime   = TimeSpan.Zero;
 
-            var cuts          = Cuts(elements, TimeZone, Start, End, readings, states);
+            var cuts          = Cuts(elements, TimeZone, Start, End, readings, states, from.Skip(1));
 
             // The energy so far at which a price may change: the energy itself
             // is cut there, which needs no reading.
@@ -337,7 +419,7 @@ namespace cloud.charging.open.CSMS.WebPayments
 
                     // The price of each band, in each part: where it is the same
                     // in every part, the bands are billed as they are.
-                    var priced = parts.Select(part => bands.Select(band => PriceOf(elements, TariffDimension.ENERGY,
+                    var priced = parts.Select(part => bands.Select(band => PriceAt(Middle(part), TariffDimension.ENERGY,
                                                                                       element => Holds(element, TimeZone, Middle(part), band.kWh / 1000m, Middle(part) - Start, power_kW))).
                                                             ToArray()).
                                        ToArray();
@@ -345,8 +427,8 @@ namespace cloud.charging.open.CSMS.WebPayments
                     if (priced.All(inPart => inPart.SequenceEqual(priced[0])))
                     {
                         for (var b = 0; b < bands.Length; b++)
-                            if (priced[0][b] is (Int32 element, V.PriceComponent price))
-                                periods.Add((TariffDimension.ENERGY, element, price, bands[b].Wh));
+                            if (priced[0][b] is (Int32 tariff, Int32 element, V.PriceComponent price))
+                                periods.Add((TariffDimension.ENERGY, tariff, element, price, bands[b].Wh));
                     }
 
                     else
@@ -368,15 +450,15 @@ namespace cloud.charging.open.CSMS.WebPayments
                     if (charging) chargingTime += part.Second - part.First;
                     else          parkingTime  += part.Second - part.First;
 
-                    var priced     = bands.Select(band => PriceOf(elements, dimension,
+                    var priced     = bands.Select(band => PriceAt(Middle(part), dimension,
                                                                     element => Holds(element, TimeZone, Middle(part), band.kWh / 1000m, Middle(part) - Start, power_kW))).
                                            Distinct().
                                            ToArray();
 
                     if (priced.Length == 1)
                     {
-                        if (priced[0] is (Int32 element, V.PriceComponent price))
-                            periods.Add((dimension, element, price, seconds));
+                        if (priced[0] is (Int32 tariff, Int32 element, V.PriceComponent price))
+                            periods.Add((dimension, tariff, element, price, seconds));
                     }
 
                     // Whether a price of the energy so far held, while the energy
@@ -392,9 +474,12 @@ namespace cloud.charging.open.CSMS.WebPayments
 
             var lines = new List<SettlementLine>();
 
+            // Which tariff a line is of, where there was more than one.
+            Int32? Which(Int32 Tariff) => tariffs.Length > 1 ? Tariff : null;
+
             // Once per charge, by what holds at its start.
-            if (PriceOf(elements, TariffDimension.FLAT, element => Holds(element, TimeZone, Start, 0m, TimeSpan.Zero, null)) is (Int32 flatElement, V.PriceComponent flat))
-                lines.Add(Line(Tariff, "FLAT", flatElement, "session", 1m, 1m, flat));
+            if (PriceAt(Start, TariffDimension.FLAT, element => Holds(element, TimeZone, Start, 0m, TimeSpan.Zero, null)) is (Int32 flatTariff, Int32 flatElement, V.PriceComponent flat))
+                lines.Add(Line(tariffs[flatTariff], "FLAT", flatElement, "session", 1m, 1m, flat) with { Tariff = Which(flatTariff) });
 
             foreach (var dimension in metered)
             {
@@ -413,7 +498,7 @@ namespace cloud.charging.open.CSMS.WebPayments
 
                 var groups   = ofIt.
                                    Select ((period, index) => (period, last: index == ofIt.Count - 1)).
-                                   GroupBy(entry => (entry.period.Element, entry.period.Price.Price, entry.period.Price.VAT)).
+                                   GroupBy(entry => (entry.period.Tariff, entry.period.Element, entry.period.Price.Price, entry.period.Price.VAT)).
                                    ToList();
 
                 foreach (var group in groups)
@@ -422,10 +507,12 @@ namespace cloud.charging.open.CSMS.WebPayments
                     var volume    = group.Sum(entry => entry.period.Volume);
                     var withStep  = volume + (group.Any(entry => entry.last) ? extra : 0m);
                     var price     = group.First().period.Price;
+                    var tariff    = tariffs[group.Key.Tariff];
 
-                    lines.Add(dimension == TariffDimension.ENERGY
-                                  ? Line(Tariff, "ENERGY",       group.Key.Element, "kWh", withStep / 1000m,  volume / 1000m,  price)
-                                  : Line(Tariff, dimension.ToString(), group.Key.Element, "h", withStep / 3600m, volume / 3600m, price));
+                    lines.Add((dimension == TariffDimension.ENERGY
+                                   ? Line(tariff, "ENERGY",             group.Key.Element, "kWh", withStep / 1000m, volume / 1000m, price)
+                                   : Line(tariff, dimension.ToString(), group.Key.Element, "h",   withStep / 3600m, volume / 3600m, price))
+                              with { Tariff = Which(group.Key.Tariff) });
 
                 }
 
@@ -434,19 +521,29 @@ namespace cloud.charging.open.CSMS.WebPayments
             var net    = lines.Sum(line => line.Net);
             var gross  = lines.Sum(line => line.Gross);
 
-            // The least and the most the tariff costs, each a line of its own.
-            if (Limit(Tariff.MinPrice, net, gross) is (Decimal minNet, Decimal minGross) && (minGross > 0 || minNet > 0))
+            // The least and the most the tariffs cost, each a line of its own:
+            // of the least, the lowest, where every tariff has one; of the
+            // most, the lowest there is.
+            V.PriceLimit? minPrice = tariffs.All(tariff => tariff.MinPrice.HasValue)
+                                         ? tariffs.Select(tariff => tariff.MinPrice!.Value).MinBy(limit => limit.BeforeTaxes)
+                                         : null;
+
+            V.PriceLimit? maxPrice = tariffs.Any(tariff => tariff.MaxPrice.HasValue)
+                                         ? tariffs.Where(tariff => tariff.MaxPrice.HasValue).Select(tariff => tariff.MaxPrice!.Value).MinBy(limit => limit.BeforeTaxes)
+                                         : null;
+
+            if (Limit(minPrice, net, gross) is (Decimal minNet, Decimal minGross) && (minGross > 0 || minNet > 0))
                 lines.Add(new SettlementLine("MIN_PRICE", null, "session", 1m, 1m, minGross, null, minNet, minGross - minNet, minGross));
 
-            else if (Limit(Tariff.MaxPrice, net, gross) is (Decimal maxNet, Decimal maxGross) && (maxGross < 0 || maxNet < 0))
+            else if (Limit(maxPrice, net, gross) is (Decimal maxNet, Decimal maxGross) && (maxGross < 0 || maxNet < 0))
                 lines.Add(new SettlementLine("MAX_PRICE", null, "session", 1m, 1m, maxGross, null, maxNet, maxGross - maxNet, maxGross));
 
             net    = lines.Sum(line => line.Net);
             gross  = lines.Sum(line => line.Gross);
 
             return new Settlement(
-                       Tariff.Currency.ISOCode,
-                       Tariff.TaxIncluded switch {
+                       tariffs[0].Currency.ISOCode,
+                       tariffs[0].TaxIncluded switch {
                            V.TaxIncluded.Yes  => "yes",
                            V.TaxIncluded.No   => "no",
                            _                  => "na"
@@ -464,31 +561,54 @@ namespace cloud.charging.open.CSMS.WebPayments
                                                    Quantity  = group.Sum(error => error.Quantity),
                                                    Prices    = group.SelectMany(error => error.Prices).Distinct().Order().ToArray()
                                                }).
-                              ToArray()
+                              ToArray(),
+                       tariffs.Length > 1
+                           ? tariffs.Select((tariff, index) => new SettledTariff(from[index], DefaultTariff.IdOf(tariff))).ToArray()
+                           : []
                    );
+
+
+            // The tariff that holds at a moment, and its price of the
+            // dimension there.
+            (Int32 Tariff, Int32 Element, V.PriceComponent Price)? PriceAt(DateTimeOffset                  At,
+                                                                           TariffDimension                 Dimension,
+                                                                           Func<V.TariffElement, Boolean>  Holds)
+            {
+
+                var tariff = 0;
+
+                for (var t = 1; t < from.Length; t++)
+                    if (from[t] <= At)
+                        tariff = t;
+
+                return PriceOf(elementsOf[tariff], Dimension, Holds) is (Int32 element, V.PriceComponent price)
+                           ? (tariff, element, price)
+                           : null;
+
+            }
 
 
             // A part the price changed in without a signed reading at the
             // change: billed at the lowest price that held in it - nothing,
             // where one held that has no price for it - and said.
-            void Lowest(TariffDimension                                       Dimension,
-                        String                                                Unit,
-                        DateTimeOffset                                        From,
-                        DateTimeOffset                                        To,
-                        Decimal                                               Volume,
-                        Decimal                                               Quantity,
-                        IEnumerable<(Int32 Element, V.PriceComponent Price)?> Prices)
+            void Lowest(TariffDimension                                                    Dimension,
+                        String                                                             Unit,
+                        DateTimeOffset                                                     From,
+                        DateTimeOffset                                                     To,
+                        Decimal                                                            Volume,
+                        Decimal                                                            Quantity,
+                        IEnumerable<(Int32 Tariff, Int32 Element, V.PriceComponent Price)?> Prices)
             {
 
                 var held    = Prices.Distinct().ToArray();
-                var lowest  = held.OfType<(Int32 Element, V.PriceComponent Price)>().
+                var lowest  = held.OfType<(Int32 Tariff, Int32 Element, V.PriceComponent Price)>().
                                    OrderBy(price => price.Price.Price).
                                    FirstOrDefault();
 
                 var free    = held.Any(price => price is null) || lowest == default;
 
                 if (!free)
-                    periods.Add((Dimension, lowest.Element, lowest.Price, Volume));
+                    periods.Add((Dimension, lowest.Tariff, lowest.Element, lowest.Price, Volume));
 
                 errors.Add(new BillingError(
                                From,
@@ -609,20 +729,23 @@ namespace cloud.charging.open.CSMS.WebPayments
 
         #endregion
 
-        #region (private static) Cuts(Elements, TimeZone, Start, End, Readings, States)
+        #region (private static) Cuts(Elements, TimeZone, Start, End, Readings, States, TariffChanges)
 
         /// <summary>
         /// Where the time of a charge is cut: wherever the clock, the duration
-        /// or whether the car charges may change a price, and at every reading.
-        /// A change within <see cref="AtTheChange"/> of a signed reading is
-        /// taken to be at that reading.
+        /// or whether the car charges may change a price, at every reading, and
+        /// where the charge was given another tariff. A change within
+        /// <see cref="AtTheChange"/> of a signed reading is taken to be at that
+        /// reading.
         /// </summary>
+        /// <param name="TariffChanges">Where it was given another tariff: already at the signed reading at it, where there is one.</param>
         private static List<DateTimeOffset> Cuts(V.TariffElement[]                        Elements,
                                                  TimeZoneInfo                             TimeZone,
                                                  DateTimeOffset                           Start,
                                                  DateTimeOffset                           End,
                                                  List<ChargeSample>                       Readings,
-                                                 (DateTimeOffset At, Boolean Charging)[]  States)
+                                                 (DateTimeOffset At, Boolean Charging)[]  States,
+                                                 IEnumerable<DateTimeOffset>              TariffChanges)
         {
 
             var changes = new List<DateTimeOffset>();
@@ -674,20 +797,30 @@ namespace cloud.charging.open.CSMS.WebPayments
                 cuts.Add(state.At);
 
             foreach (var change in changes)
-            {
+                cuts.Add(AtASignedReading(change, signed));
 
-                var at = signed.Where(reading => (reading - change).Duration() <= AtTheChange).
-                                OrderBy(reading => (reading - change).Duration()).
-                                Select(reading => (DateTimeOffset?) reading).
-                                FirstOrDefault();
-
-                cuts.Add(at ?? change);
-
-            }
+            foreach (var change in TariffChanges)
+                cuts.Add(change);
 
             return cuts.Where(cut => cut >= Start && cut <= End).ToList();
 
         }
+
+        #endregion
+
+        #region (private static) AtASignedReading(Change, Signed)
+
+        /// <summary>
+        /// A change of the price: at the signed reading nearest to it within
+        /// <see cref="AtTheChange"/>, where there is one, else where it is.
+        /// </summary>
+        private static DateTimeOffset AtASignedReading(DateTimeOffset    Change,
+                                                       DateTimeOffset[]  Signed)
+
+            => Signed.Where  (reading => (reading - Change).Duration() <= AtTheChange).
+                      OrderBy(reading => (reading - Change).Duration()).
+                      Select (reading => (DateTimeOffset?) reading).
+                      FirstOrDefault() ?? Change;
 
         #endregion
 

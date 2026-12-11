@@ -656,6 +656,8 @@ namespace cloud.charging.open.CSMS
 
                 KeepSigned(session, Request.MeterValues);
 
+                TariffChangedAt(session, Request);
+
                 if (ending)
                 {
                     EndedAt(session, Request.Timestamp, Request.TransactionInfo.StoppedReason?.ToString());
@@ -1357,6 +1359,12 @@ namespace cloud.charging.open.CSMS
             var stationId     = NetworkingNode_Id.Parse(Session.Station);
             var (location, evse) = WhereItStands(stationId, Session.EVSEId);
 
+            // The tariff in force now: a change may be kept meanwhile.
+            JObject? tariffNow;
+
+            lock (payLock)
+                tariffNow = Session.TariffNow?.DeepClone() as JObject;
+
             var json = new JObject(
                            new JProperty("ok",          true),
                            new JProperty("session",     Session.Id),
@@ -1380,7 +1388,7 @@ namespace cloud.charging.open.CSMS
                                                             new JProperty("evseId",    evse?.EVSEId?.ToString()),
                                                             new JProperty("status",    evseStatuses.TryGetValue((Session.Station, Session.EVSEId), out var status) ? status.ToString() : "UNKNOWN")
                                                         )),
-                           new JProperty("tariff",      Session.Tariff?.DeepClone()),
+                           new JProperty("tariff",      tariffNow),
                            new JProperty("payment",     new JObject(
                                                             new JProperty("available",  true),
                                                             new JProperty("provider",   Session.Provider),

@@ -666,6 +666,41 @@ Behind it, `/api/v1/charging-tickets`, at the permission to read the roaming:
 | `GET .../uses?twice=true` | the tickets started on twice, each with its transactions |
 | `GET .../uses/{station}/{transactionId}` | one transaction, with its evidence and its CDR; 404 where it is not known |
 
+### Another tariff for a charge under way
+
+A charge paid for on the payment page at a station of OCPP 2.1 can be given
+another tariff while it runs, with ChangeTransactionTariff:
+
+- **By itself, only cheaper.** When a tariff of OCPI is added or changed, each
+  charge under way whose EVSE now has a cheaper tariff is given it. Cheaper
+  means the same tariff at lower prices: the same elements, restrictions,
+  dimensions and VAT, no price or step size higher and at least one lower, or a
+  lower or dropped least price, or a lower or new most price. A dearer tariff,
+  or one built differently, waits for the next charge.
+- **By hand.** `POST /api/v1/transactions/{station}/{transactionId}/tariff`
+  with `{"tariffId": "..."}`, a tariff of OCPI 2.3.0 of this CSMS, at the
+  permission to run the stations. It answers once the station has said whether
+  it took the tariff:
+  - 200 with `{"taken": true, "status": "Accepted"}` where it did;
+  - 409 with why where it did not: the station's status, or `Unchanged`,
+    `AlreadyAsked`, `OtherCurrency`, `OtherTaxes`, `NotOCPP21`, `NotConnected`
+    or `NoAnswer`;
+  - 404 where no such charge runs or there is no such tariff.
+- **From the reading at the change.** The station has its meter sign a reading
+  at once (OCMF `T`) and says so in a TransactionEvent with the trigger
+  `TariffChanged` and the new tariff's id. The new tariff holds from that
+  moment. If the meter signed no reading there, the energy around the change is
+  not worked out. It is billed at the lower of the two prices and logged as a
+  billing error, as for any change of price.
+- **Settled tariff by tariff.** Each line of the settlement says which tariff
+  priced it, and `tariffs` lists each with the moment it took over. The flat
+  price is charged once, by the first tariff. A least price applies only where
+  every tariff has one, and then the lowest of them. Of the most prices, the
+  lowest applies. The page shows the tariff now in force.
+
+A station that refuses the tariff, or does not answer, keeps the charge at its
+price, and the log says why. Stations of OCPP 1.6 have no ChangeTransactionTariff.
+
 ### Stations, local controllers and gateways the CSMS connects to
 
 A charging station, a local controller or a gateway that cannot connect to the CSMS - behind a

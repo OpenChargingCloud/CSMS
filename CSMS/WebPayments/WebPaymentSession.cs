@@ -222,6 +222,13 @@ namespace cloud.charging.open.CSMS.WebPayments
         /// </summary>
         public List<ChargeSample>  Samples          { get; } = [];
 
+        /// <summary>
+        /// The tariffs the CSMS gave the charge while it ran, in the order it
+        /// asked the station - each from when the station took it, those it did
+        /// not take left out (see <see cref="WebPaymentTariffChange"/>).
+        /// </summary>
+        public List<WebPaymentTariffChange>  TariffChanges  { get; } = [];
+
         /// <summary>What it cost, by the frozen tariff.</summary>
         public Decimal?         Cost                { get; set; }
 
@@ -386,9 +393,7 @@ namespace cloud.charging.open.CSMS.WebPayments
                 parsedTariff = tariff;
             }
 
-            var timeZone = TimeZone is not null && TimeZoneInfo.TryFindSystemTimeZoneById(TimeZone, out var zone)
-                               ? zone
-                               : TimeZoneInfo.Utc;
+            var timeZone = TimeZoneOrUTC;
 
             // What the meter signed, where its document verified: the readings
             // the energy is cut at (see WebPaymentSettlement).
@@ -396,9 +401,43 @@ namespace cloud.charging.open.CSMS.WebPayments
                                ? CSMS.SignedReadingsOf(document, MeterPublicKey)
                                : [];
 
-            return WebPaymentSettlement.Settle(parsedTariff, timeZone, Started.Value, Until, Samples.Concat(signed));
+            // The tariff it was paid for at, and each the station took since,
+            // from when it took it.
+            var tariffs  = new List<(DateTimeOffset From, V.Tariff Tariff)> { (Started.Value, parsedTariff) };
+
+            foreach (var change in TariffChanges)
+                if (change.From is DateTimeOffset from && change.Parsed is V.Tariff changed)
+                    tariffs.Add((from, changed));
+
+            return WebPaymentSettlement.Settle(tariffs, timeZone, Started.Value, Until, Samples.Concat(signed));
 
         }
+
+        /// <summary>
+        /// The time zone of its location, as the page was opened; UTC where
+        /// none is known.
+        /// </summary>
+        public TimeZoneInfo TimeZoneOrUTC
+
+            => TimeZone is not null && TimeZoneInfo.TryFindSystemTimeZoneById(TimeZone, out var zone)
+                   ? zone
+                   : TimeZoneInfo.Utc;
+
+        /// <summary>
+        /// The tariff of OCPI it is under now: the last the station took, or
+        /// the one it was paid for at.
+        /// </summary>
+        public JObject? TariffOCPINow
+
+            => TariffChanges.LastOrDefault(change => change.From.HasValue)?.TariffOCPI ?? TariffOCPI;
+
+        /// <summary>
+        /// The tariff as the page shows it now: the last the station took, or
+        /// the one it was paid for at.
+        /// </summary>
+        public JObject? TariffNow
+
+            => TariffChanges.LastOrDefault(change => change.From.HasValue)?.Tariff ?? Tariff;
 
         #endregion
 
@@ -482,6 +521,9 @@ namespace cloud.charging.open.CSMS.WebPayments
             if (CaptureState    is not null) json.Add("captureState",    CaptureState);
             if (CaptureAttempts > 0)         json.Add("captureAttempts", CaptureAttempts);
             if (NextCaptureAt   is not null) json.Add("nextCaptureAt",   NextCaptureAt.Value.ToString("o"));
+
+            if (TariffChanges.Count > 0)
+                json.Add("tariffChanges", new JArray(TariffChanges.Select(change => change.ToJSON())));
 
             if (Samples.Count > 0)
                 json.Add("samples", new JArray(Samples.Select(sample => {
@@ -567,6 +609,11 @@ namespace cloud.charging.open.CSMS.WebPayments
                                                          entry[1].Value<Decimal>(),
                                                          entry.Count >= 3 && entry[2].Type == JTokenType.Boolean ? entry[2].Value<Boolean>() : null));
                 }
+
+            // A change that cannot be read is left out, not the session.
+            foreach (var entry in (JSON["tariffChanges"] as JArray ?? []).OfType<JObject>())
+                if (WebPaymentTariffChange.TryParse(entry, out var change))
+                    Session.TariffChanges.Add(change!);
 
             Session.PaymentDeadline  = Timestamp(JSON, "paymentDeadline", out var deadline)  ? deadline  : null;
             Session.StartRequested   = Timestamp(JSON, "startRequested",  out var requested) ? requested : null;

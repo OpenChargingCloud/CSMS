@@ -321,6 +321,7 @@ namespace cloud.charging.open.CSMS
 
             BuildWebPaymentTransactions();
             BuildDefaultTariffs();
+            BuildTransactionTariffs();
 
             var server = new HTTPServer(
                              IPAddress:       address,

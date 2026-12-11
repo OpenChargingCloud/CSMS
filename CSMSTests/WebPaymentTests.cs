@@ -787,14 +787,17 @@ namespace cloud.charging.open.CSMS.Tests
         /// <summary>
         /// The station says how its transaction goes, with the meter in Wh -
         /// and, where given, the signed value of its meter: the JSON of a
-        /// SignedMeterValue of OCPP 2.1.
+        /// SignedMeterValue of OCPP 2.1 -, the tariff it is under, and when,
+        /// where given.
         /// </summary>
-        protected Task TransactionEvent(String    EventType,
-                                      Int32     SequenceNumber,
-                                      Decimal   MeterWh,
-                                      UInt64?   RemoteStartId      = null,
-                                      String    TriggerReason      = "RemoteStart",
-                                      JObject?  SignedMeterValue   = null)
+        protected Task TransactionEvent(String           EventType,
+                                      Int32            SequenceNumber,
+                                      Decimal          MeterWh,
+                                      UInt64?          RemoteStartId      = null,
+                                      String           TriggerReason      = "RemoteStart",
+                                      JObject?         SignedMeterValue   = null,
+                                      String?          TariffId           = null,
+                                      DateTimeOffset?  At                 = null)
         {
 
             var sampledValue = new JObject(
@@ -817,15 +820,18 @@ namespace cloud.charging.open.CSMS.Tests
             if (EventType == "Ended")
                 transactionInfo.Add("stoppedReason", "Remote");
 
+            if (TariffId is not null)
+                transactionInfo.Add("tariffId", TariffId);
+
             return SendToTheCSMS(new JArray(2, Guid.NewGuid().ToString(), "TransactionEvent", new JObject(
                                      new JProperty("eventType",        EventType),
-                                     new JProperty("timestamp",        DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")),
+                                     new JProperty("timestamp",        (At ?? DateTimeOffset.UtcNow).ToString("yyyy-MM-ddTHH:mm:ss.fffZ")),
                                      new JProperty("triggerReason",    TriggerReason),
                                      new JProperty("seqNo",            SequenceNumber),
                                      new JProperty("transactionInfo",  transactionInfo),
                                      new JProperty("evse",             new JObject(new JProperty("id", 1), new JProperty("connectorId", 1))),
                                      new JProperty("meterValue",       new JArray(new JObject(
-                                         new JProperty("timestamp",     DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")),
+                                         new JProperty("timestamp",     (At ?? DateTimeOffset.UtcNow).ToString("yyyy-MM-ddTHH:mm:ss.fffZ")),
                                          new JProperty("sampledValue",  new JArray(sampledValue))
                                      )))
                                  )));

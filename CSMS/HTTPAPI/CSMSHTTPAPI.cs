@@ -101,6 +101,7 @@ namespace cloud.charging.open.CSMS
             RegisterStationRootRoutes();
             RegisterKeyPinRoutes();
             RegisterChargingTicketRoutes();
+            RegisterTransactionTariffRoutes();
 
         }
 
