@@ -1575,6 +1575,19 @@ namespace cloud.charging.open.CSMS.OCPI
         /// </summary>
         /// <param name="VersionsURL">The versions URL of OCPI the EMSP handed out.</param>
         public static Uri? TicketReportURLOf(String VersionsURL)
+
+            => TicketAPIURLOf(VersionsURL, "doubleUses");
+
+        /// <summary>
+        /// Where a route of the tickets is on the own HTTP API of an EMSP, by
+        /// its versions URL: {its base}/api/v1/tickets/{route}, the base as
+        /// for <see cref="TicketReportURLOf"/>. Null for no absolute URL of
+        /// HTTP.
+        /// </summary>
+        /// <param name="VersionsURL">The versions URL of OCPI the EMSP handed out.</param>
+        /// <param name="Route">The route below /api/v1/tickets: "doubleUses", "issuers" or "status".</param>
+        public static Uri? TicketAPIURLOf(String VersionsURL,
+                                          String Route)
         {
 
             if (!Uri.TryCreate(VersionsURL, UriKind.Absolute, out var versions) ||
@@ -1589,7 +1602,42 @@ namespace cloud.charging.open.CSMS.OCPI
                                ? path[..^"/ext/versions".Length]
                                : "";
 
-            return new Uri($"{versions.Scheme}://{versions.Authority}{basePath}/api/v1/tickets/doubleUses");
+            return new Uri($"{versions.Scheme}://{versions.Authority}{basePath}/api/v1/tickets/{Route}");
+
+        }
+
+        /// <summary>
+        /// The EMSPs among the roaming partners of this operator that its
+        /// stations are given the ticket issuers and the status list of (white
+        /// paper "Charging Tickets", sections 10.2 and 10.11): each that handed
+        /// out a versions URL and is not banned - once, as its party of OCPI -,
+        /// with where it gives them, on its own HTTP API beside OCPI.
+        /// </summary>
+        public IReadOnlyList<(Party_Idv3 EMSP, Uri Issuers, Uri Status)> TicketKeySources()
+        {
+
+            var sources = new List<(Party_Idv3 EMSP, Uri Issuers, Uri Status)>();
+
+            foreach (var remote in commonAPI.RemoteParties)
+                foreach (var role in remote.Roles.Where(role => role.Role == Role.EMSP))
+                {
+
+                    if (sources.Any(source => source.EMSP.Equals(role.PartyId)))
+                        continue;
+
+                    var access = remote.RemoteAccessInfos.FirstOrDefault(info => info.VersionsURL is not null &&
+                                                                                 info.Status != RemoteAccessStatus.BANNED);
+
+                    if (access is not null                                                         &&
+                        TicketAPIURLOf(access.VersionsURL!.Value.ToString(), "issuers") is Uri issuers &&
+                        TicketAPIURLOf(access.VersionsURL!.Value.ToString(), "status")  is Uri status)
+                    {
+                        sources.Add((role.PartyId, issuers, status));
+                    }
+
+                }
+
+            return sources;
 
         }
 

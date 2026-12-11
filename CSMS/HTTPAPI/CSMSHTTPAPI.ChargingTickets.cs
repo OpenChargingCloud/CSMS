@@ -35,6 +35,7 @@ namespace cloud.charging.open.CSMS
     /// |---|---|
     /// | <c>GET v1/charging-tickets/uses</c> | every transaction started with a ticket, without its evidence, and how many tickets were started on twice; <c>?twice=true</c>: the tickets started on twice, each with its transactions |
     /// | <c>GET v1/charging-tickets/uses/{station}/{transactionId}</c> | one of them, with its evidence - the ticket and the start request - and its charge detail record; 404 where it is not known |
+    /// | <c>GET v1/charging-tickets/issuers</c> | the ticket issuers and status lists of the EMSPs, as this CSMS took them and gives them to its stations - without the certificates and the lists -, and the stations that took them (section 10.11) |
     /// <para>
     /// At the permission to read the roaming: what an EMSP owes for, and is
     /// sent.
@@ -52,6 +53,7 @@ namespace cloud.charging.open.CSMS
 
             AddHandler(root + "/uses",                            GetTicketUses,  HTTPMethod.GET);
             AddHandler(root + "/uses/{station}/{transactionId}",  GetTicketUse,   HTTPMethod.GET);
+            AddHandler(root + "/issuers",                         GetTicketIssuers, HTTPMethod.GET);
 
         }
 
@@ -91,6 +93,23 @@ namespace cloud.charging.open.CSMS
                            ? JSONResponse(Request, HTTPStatusCode.OK,       use.ToJSON())
                            : ErrorJSON   (Request, HTTPStatusCode.NotFound, $"No transaction '{transactionId}' of '{station}' was started with a charging ticket this CSMS knows of.")
                    );
+
+        }
+
+        #endregion
+
+        #region (private) GetTicketIssuers(Request)
+
+        /// <summary>
+        /// GET /api/v1/charging-tickets/issuers.
+        /// </summary>
+        private Task<HTTPResponse> GetTicketIssuers(HTTPRequest Request)
+        {
+
+            if (!TryAuthorize(Request, Permission.Read(CSMSAccess.Roaming), false, out _, out var refused))
+                return Task.FromResult(refused);
+
+            return Task.FromResult(JSONResponse(Request, HTTPStatusCode.OK, CSMS.TicketIssuersJSON()));
 
         }
 

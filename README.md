@@ -610,7 +610,8 @@ the EMSP in its `additionalInfo` (`{"additionalIdToken": "DE*GDF", "type":
 "EMSP"}`), the ticket and the start request in its `customData`; in OCPP 1.6
 from the `StartTransaction`, whose idTag names the EMSP and the ticket in full,
 `DE*GDF*` and the 32 characters of its id, or is the first 20 characters of
-the id. Every such transaction is kept in `charging-tickets/ticket-uses.json`
+the id - and the same evidence in its `customData`, which OCPP 1.6 does not
+know either. Every such transaction is kept in `charging-tickets/ticket-uses.json`
 beside the configuration file, with its evidence, for 90 days after it ended.
 
 - **The idTag of OCPP 1.6 that names the ticket in full** is 39 characters
@@ -657,6 +658,23 @@ beside the configuration file, with its evidence, for 90 days after it ended.
   without an EVSE ID of eMI3, is no CDR, and the use says why. The CDR is kept
   once in the store of the OCPI library, as a CPO's CDR is, under the party of
   its token: the EMSP is given it when it asks for its own.
+- **What a station checks a ticket by** (section 10.11). Every EMSP peered over
+  OCPI 2.3.0 is asked for its ticket issuers and its status list on its own
+  HTTP API, beside OCPI, as for the report above: `GET /api/v1/tickets/issuers`
+  and `GET /api/v1/tickets/status`. It is asked again within a quarter of the
+  status lifetime it names - between 5 minutes and 6 hours, an hour where it
+  names none -, and, where it is not reached, as a CDR is sent again. Its
+  issuers are taken only where they name the EMSP as its party of OCPI: whose
+  they are, the peering says; an issuer whose certificate is over is left out.
+  The list goes on as the bytes the EMSP signed - its signature is the
+  station's to check. Every station of OCPP 2.1 or 1.6 is given them with
+  `SetTicketIssuers` and then `SetTicketStatus` when it registers, every
+  station connected whenever they change, and one that did not take them the
+  next time the EMSP is asked. An EMSP that is no longer a roaming partner is
+  taken away: the stations it was given to are told it has no issuers left.
+  What was taken is kept in `charging-tickets/ticket-issuers.json`, so that a
+  station that registers after a restart is given it, though the EMSP is not
+  reached.
 
 Behind it, `/api/v1/charging-tickets`, at the permission to read the roaming:
 
@@ -665,6 +683,7 @@ Behind it, `/api/v1/charging-tickets`, at the permission to read the roaming:
 | `GET .../uses` | every transaction of a ticket, without its evidence, and how many tickets were started on twice |
 | `GET .../uses?twice=true` | the tickets started on twice, each with its transactions |
 | `GET .../uses/{station}/{transactionId}` | one transaction, with its evidence and its CDR; 404 where it is not known |
+| `GET .../issuers` | the ticket issuers and status lists of the EMSPs - without the certificates and the lists -, when each was asked and is asked again, why not where it was not reached, and the stations that took them |
 
 ### Another tariff for a charge under way
 

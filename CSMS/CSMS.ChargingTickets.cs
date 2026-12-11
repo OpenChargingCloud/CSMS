@@ -81,7 +81,8 @@ namespace cloud.charging.open.CSMS
     /// customData - or from the StartTransaction of OCPP 1.6, whose idTag
     /// names the EMSP and the ticket in full, "DE*GDF*" and the 32 characters
     /// of its id - longer than OCPP 1.6 allows, on purpose -, or is the first
-    /// 20 characters of the ticket's id.
+    /// 20 characters of the ticket's id; the evidence in its customData, which
+    /// OCPP 1.6 does not know either.
     /// </para>
     /// <para>
     /// A station of OCPP 1.6 asks this CSMS of the idTag that names a ticket in
@@ -217,6 +218,9 @@ namespace cloud.charging.open.CSMS
             csms16.OCPP.OUT.OnStopTransactionResponseSent   += (timestamp, sender, connection, request, response, runtime, sentMessageResult, cancellationToken)
                 => TicketStopTransaction16(request);
 
+            // What the stations check a ticket by: see CSMS.TicketIssuers.cs.
+            BuildTicketIssuers();
+
         }
 
         #endregion
@@ -229,6 +233,7 @@ namespace cloud.charging.open.CSMS
         private void StartChargingTickets()
         {
             ticketSweep ??= TimeProvider.CreateTimer(_ => _ = SweepTicketUses(), null, TicketSweepPeriod, TicketSweepPeriod);
+            StartTicketIssuers();
         }
 
         /// <summary>
@@ -245,6 +250,8 @@ namespace cloud.charging.open.CSMS
 
             lock (ticketLock)
                 SaveTicketUses();
+
+            await StopTicketIssuers();
 
         }
 
@@ -659,6 +666,12 @@ namespace cloud.charging.open.CSMS
                               MeterStartWh  = Request.MeterStart.Value,
                               MeterStopWh   = Request.MeterStart.Value
                           };
+
+                // The evidence - the ticket, the start request, the limits -
+                // where OCPP 2.1 has it: in the customData of the start, which
+                // OCPP 1.6 does not know (section 10.11).
+                if (Request.CustomData is { Count: > 0 } customData)
+                    use.Evidence = (JObject) customData.DeepClone();
 
                 if (Request.ConnectorId.Value is > 0 and <= UInt16.MaxValue)
                 {

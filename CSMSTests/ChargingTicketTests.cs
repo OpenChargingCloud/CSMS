@@ -169,6 +169,51 @@ namespace cloud.charging.open.CSMS.Tests
                    ));
 
         /// <summary>
+        /// The key id of the EMSP's ticket issuer: a stand-in of the SHA-256 of
+        /// its certificate.
+        /// </summary>
+        public const String  IssuerKeyId  = "9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08";
+
+        /// <summary>
+        /// A stand-in of the certificate of the EMSP's ticket issuer: the CSMS
+        /// passes it on, the station checks it.
+        /// </summary>
+        public const String  IssuerPEM    = "-----BEGIN CERTIFICATE-----\nTWFkZSB1cCBmb3IgdGhlIHRlc3Rz\n-----END CERTIFICATE-----\n";
+
+        /// <summary>
+        /// What an EMSP gives at GET /api/v1/tickets/issuers: one issuer, and a
+        /// status lifetime of a day.
+        /// </summary>
+        public static JObject Issuers(String EMSP = EMSP, params JObject[] More)
+
+            => new (
+                   new JProperty("emsp",            EMSP),
+                   new JProperty("statusLifetime",  86400),
+                   new JProperty("issuers",         new JArray(new[] { Issuer(IssuerKeyId, DateTimeOffset.UtcNow.AddYears(1)) }.Concat(More)))
+               );
+
+        /// <summary>
+        /// One ticket issuer, as the EMSP gives it.
+        /// </summary>
+        public static JObject Issuer(String KeyId, DateTimeOffset NotAfter)
+
+            => new (
+                   new JProperty("algorithm",  "ML-DSA-44-Ed25519"),
+                   new JProperty("kid",        KeyId),
+                   new JProperty("signs",      true),
+                   new JProperty("subject",    "CN=Ticket issuer"),
+                   new JProperty("notAfter",   NotAfter.ToString("o")),
+                   new JProperty("pem",        IssuerPEM)
+               );
+
+        /// <summary>
+        /// A stand-in of a status list: the bytes the EMSP signed, which the
+        /// CSMS passes on unchanged.
+        /// </summary>
+        public static Byte[] StatusList(Byte Version = 1)
+            => [ 0xD8, 0x62, 0x84, 0x43, 0xA1, 0x03, 0x18, Version, 0xA0, 0x40, 0x80 ];
+
+        /// <summary>
         /// The EMSP DE*GDF as a roaming partner of OCPI 2.3.0, at the stub.
         /// </summary>
         public static async Task AddTheEMSP(CSMS CSMS, StubEMSP EMSP)
@@ -225,6 +270,12 @@ namespace cloud.charging.open.CSMS.Tests
 
         /// <summary>The HTTP status codes to answer the next reports with, before one is taken.</summary>
         public Queue<HTTPStatusCode>  RefuseDoubleUses  { get; } = new();
+
+        /// <summary>What it gives at GET /api/v1/tickets/issuers; null: 404.</summary>
+        public JObject?               Issuers           { get; set; } = ChargingTickets.Issuers();
+
+        /// <summary>The status list it gives at GET /api/v1/tickets/status; null: 404.</summary>
+        public Byte[]?                Status            { get; set; } = ChargingTickets.StatusList();
 
 
         private StubEMSP(HTTPServer Server, ClosedPort Port, String VersionsURL)
@@ -330,6 +381,39 @@ namespace cloud.charging.open.CSMS.Tests
 
                 },
                 HTTPMethod.POST
+            );
+
+            // The ticket issuers and the status list, for anybody.
+            api.AddHandler(
+                HTTPPath.Parse("/api/v1/tickets/issuers"),
+                request => Task.FromResult(stub.Issuers is JObject issuers
+                                               ? new HTTPResponse.Builder(request) {
+                                                     HTTPStatusCode  = HTTPStatusCode.OK,
+                                                     ContentType     = HTTPContentType.Application.JSON_UTF8,
+                                                     Content         = Encoding.UTF8.GetBytes(issuers.ToString()),
+                                                     Connection      = ConnectionType.Close
+                                                 }.AsImmutable
+                                               : new HTTPResponse.Builder(request) {
+                                                     HTTPStatusCode  = HTTPStatusCode.NotFound,
+                                                     Connection      = ConnectionType.Close
+                                                 }.AsImmutable),
+                HTTPMethod.GET
+            );
+
+            api.AddHandler(
+                HTTPPath.Parse("/api/v1/tickets/status"),
+                request => Task.FromResult(stub.Status is Byte[] status
+                                               ? new HTTPResponse.Builder(request) {
+                                                     HTTPStatusCode  = HTTPStatusCode.OK,
+                                                     ContentType     = HTTPContentType.Application.OCTETSTREAM,
+                                                     Content         = status,
+                                                     Connection      = ConnectionType.Close
+                                                 }.AsImmutable
+                                               : new HTTPResponse.Builder(request) {
+                                                     HTTPStatusCode  = HTTPStatusCode.NotFound,
+                                                     Connection      = ConnectionType.Close
+                                                 }.AsImmutable),
+                HTTPMethod.GET
             );
 
             await server.Start();
@@ -679,6 +763,205 @@ namespace cloud.charging.open.CSMS.Tests
 
             Assert.That(emsp.DoubleUses[1].Report["uses"]?.Select(use => use.Value<String>("transactionId")),
                         Is.EqualTo(new[] { "T1", "T7", "T8" }));
+
+        }
+
+        #endregion
+
+
+        #region (private) TakeTicketIssuers() / TicketCalls()
+
+        /// <summary>
+        /// The station takes what it is given of the EMSPs' tickets.
+        /// </summary>
+        private void TakeTicketIssuers()
+        {
+            OnCall = (action, payload, n) => action is "SetTicketIssuers" or "SetTicketStatus"
+                                                 ? [ new JArray(3, "{id}", new JObject(new JProperty("status", "Accepted"))) ]
+                                                 : [];
+        }
+
+        /// <summary>
+        /// The SetTicketIssuers and SetTicketStatus the station got, in order.
+        /// </summary>
+        private List<JArray> TicketCalls()
+            => [.. Calls.Where(call => call[2]?.Value<String>() is "SetTicketIssuers" or "SetTicketStatus")];
+
+        #endregion
+
+        #region TheStationIsGivenTheTicketIssuersAndTheStatusListOfTheEMSP()
+
+        /// <summary>
+        /// The EMSP peered over OCPI gives its ticket issuers and its status
+        /// list: the station is given the issuers, and then the list as the
+        /// EMSP signed it (section 10.11) - once; asked again, only what
+        /// changed.
+        /// </summary>
+        [Test]
+        public async Task TheStationIsGivenTheTicketIssuersAndTheStatusListOfTheEMSP()
+        {
+
+            TakeTicketIssuers();
+
+            await using var emsp = await StubEMSP.Start();
+
+            await ChargingTickets.AddTheEMSP(CSMS, emsp);
+            await CSMS.FetchTicketIssuersNow();
+
+            await StationsAtLocations.Until(() => TicketCalls().Count == 2,
+                                            "The station was not given the issuers and the status list.");
+
+            var calls = TicketCalls();
+            var held  = CSMS.TicketIssuers.Single();
+            var shown = CSMS.TicketIssuersJSON()["emsps"]?[0] as JObject;
+
+            Assert.Multiple(() => {
+
+                Assert.That(calls[0][2]!.Value<String>(),                          Is.EqualTo("SetTicketIssuers"), "The issuers come first: the list is checked by them.");
+                Assert.That(calls[0][3]!["emsp"]?.Value<String>(),                 Is.EqualTo(ChargingTickets.EMSP));
+                Assert.That(calls[0][3]!["issuers"]?.Count(),                      Is.EqualTo(1));
+                Assert.That(calls[0][3]!["issuers"]?[0]?["algorithm"]?.Value<String>(), Is.EqualTo("ML-DSA-44-Ed25519"));
+                Assert.That(calls[0][3]!["issuers"]?[0]?["kid"]?.      Value<String>(), Is.EqualTo(ChargingTickets.IssuerKeyId));
+                Assert.That(calls[0][3]!["issuers"]?[0]?["pem"]?.      Value<String>(), Is.EqualTo(ChargingTickets.IssuerPEM));
+
+                Assert.That(calls[1][2]!.Value<String>(),                          Is.EqualTo("SetTicketStatus"));
+                Assert.That(calls[1][3]!["emsp"]?.Value<String>(),                 Is.EqualTo(ChargingTickets.EMSP));
+                Assert.That(calls[1][3]!["status"]?.Value<String>(),               Is.EqualTo(Convert.ToBase64String(ChargingTickets.StatusList())), "The list is not passed on as the EMSP signed it.");
+
+                Assert.That(held.EMSP,                                             Is.EqualTo(ChargingTickets.EMSP));
+                Assert.That(held.StatusLifetime,                                   Is.EqualTo(TimeSpan.FromDays(1)));
+                Assert.That(held.Problem,                                          Is.Null);
+                Assert.That(held.NextFetch,                                        Is.GreaterThan(DateTimeOffset.UtcNow.AddHours(5)), "A quarter of a day, at most six hours.");
+
+                Assert.That(shown?["issuers"]?[0]?["pem"],                         Is.Null, "The page shows no certificates.");
+                Assert.That(shown?["stations"]?[0]?["station"]?.Value<String>(),   Is.EqualTo("cs001"));
+                Assert.That(shown?["stations"]?[0]?["status"]?.Value<Boolean>(),   Is.True);
+
+            });
+
+            // Asked again, nothing changed: nothing given again.
+            await CSMS.FetchTicketIssuersNow();
+            await Task.Delay(500);
+
+            Assert.That(TicketCalls().Count, Is.EqualTo(2), "The station was given again what it has.");
+
+            // A new list: only it.
+            emsp.Status = ChargingTickets.StatusList(2);
+
+            await CSMS.FetchTicketIssuersNow();
+
+            await StationsAtLocations.Until(() => TicketCalls().Count == 3,
+                                            "The station was not given the new status list.");
+
+            Assert.Multiple(() => {
+                Assert.That(TicketCalls()[2][2]!.Value<String>(),            Is.EqualTo("SetTicketStatus"));
+                Assert.That(TicketCalls()[2][3]!["status"]?.Value<String>(), Is.EqualTo(Convert.ToBase64String(ChargingTickets.StatusList(2))));
+            });
+
+        }
+
+        #endregion
+
+        #region AStationThatRegistersIsGivenThemAgain()
+
+        /// <summary>
+        /// A station that registers may have forgotten what it was given: it is
+        /// given the issuers and the list again.
+        /// </summary>
+        [Test]
+        public async Task AStationThatRegistersIsGivenThemAgain()
+        {
+
+            TakeTicketIssuers();
+
+            await using var emsp = await StubEMSP.Start();
+
+            await ChargingTickets.AddTheEMSP(CSMS, emsp);
+            await CSMS.FetchTicketIssuersNow();
+
+            await StationsAtLocations.Until(() => TicketCalls().Count == 2,
+                                            "The station was not given the issuers and the status list.");
+
+            var booted = await AskTheCSMS(new JArray(2, Guid.NewGuid().ToString(), "BootNotification", new JObject(
+                                              new JProperty("reason",           "PowerUp"),
+                                              new JProperty("chargingStation",  new JObject(
+                                                  new JProperty("model",       "Test"),
+                                                  new JProperty("vendorName",  "OpenChargingCloud")
+                                              ))
+                                          )));
+
+            Assert.That(booted[2]?["status"]?.Value<String>(), Is.EqualTo("Accepted"), booted.ToString());
+
+            await StationsAtLocations.Until(() => TicketCalls().Count == 4,
+                                            "The station that registered was not given them again.");
+
+            Assert.That(TicketCalls().Skip(2).Select(call => call[2]!.Value<String>()),
+                        Is.EqualTo(new[] { "SetTicketIssuers", "SetTicketStatus" }));
+
+        }
+
+        #endregion
+
+        #region AnEMSPThatNamesAnotherPartyIsNotBelieved()
+
+        /// <summary>
+        /// An EMSP whose issuers name another party than its own of OCPI: they
+        /// are not taken - whose they are, the peering says -, and nothing is
+        /// given; why is shown.
+        /// </summary>
+        [Test]
+        public async Task AnEMSPThatNamesAnotherPartyIsNotBelieved()
+        {
+
+            TakeTicketIssuers();
+
+            await using var emsp = await StubEMSP.Start();
+
+            emsp.Issuers = ChargingTickets.Issuers("DE*XYZ");
+
+            await ChargingTickets.AddTheEMSP(CSMS, emsp);
+            await CSMS.FetchTicketIssuersNow();
+            await Task.Delay(500);
+
+            var held = CSMS.TicketIssuers.Single();
+
+            Assert.Multiple(() => {
+                Assert.That(TicketCalls(),   Is.Empty, "The station was given issuers of another party.");
+                Assert.That(held.EMSP,       Is.EqualTo(ChargingTickets.EMSP));
+                Assert.That(held.Issuers,    Is.Empty);
+                Assert.That(held.Fetched,    Is.Null);
+                Assert.That(held.Problem,    Does.Contain("DE*XYZ"));
+                Assert.That(held.NextFetch,  Is.LessThan(DateTimeOffset.UtcNow.AddMinutes(2)), "It is asked again as a charge detail record is sent again.");
+            });
+
+        }
+
+        #endregion
+
+        #region AnIssuerThatIsOverIsLeftOut()
+
+        /// <summary>
+        /// An issuer whose certificate is over is not given: a station believes
+        /// one until its notAfter, and not after.
+        /// </summary>
+        [Test]
+        public async Task AnIssuerThatIsOverIsLeftOut()
+        {
+
+            TakeTicketIssuers();
+
+            await using var emsp = await StubEMSP.Start();
+
+            emsp.Issuers = ChargingTickets.Issuers(ChargingTickets.EMSP, ChargingTickets.Issuer("00FF", DateTimeOffset.UtcNow.AddDays(-1)));
+
+            await ChargingTickets.AddTheEMSP(CSMS, emsp);
+            await CSMS.FetchTicketIssuersNow();
+
+            await StationsAtLocations.Until(() => TicketCalls().Count == 2,
+                                            "The station was not given the issuers and the status list.");
+
+            Assert.That(TicketCalls()[0][3]!["issuers"]?.Select(issuer => issuer["kid"]?.Value<String>()),
+                        Is.EqualTo(new[] { ChargingTickets.IssuerKeyId }));
 
         }
 
@@ -1052,6 +1335,41 @@ namespace cloud.charging.open.CSMS.Tests
 
         #endregion
 
+        #region AStationOfOCPP16IsGivenTheTicketIssuersAndTheStatusList()
+
+        /// <summary>
+        /// A station of OCPP 1.6 is given the issuers and the status list with
+        /// the same two messages as one of OCPP 2.1 (section 10.11).
+        /// </summary>
+        [Test]
+        public async Task AStationOfOCPP16IsGivenTheTicketIssuersAndTheStatusList()
+        {
+
+            OnCall = (action, payload, n) => action is "SetTicketIssuers" or "SetTicketStatus"
+                                                 ? [ new JArray(3, "{id}", new JObject(new JProperty("status", "Accepted"))) ]
+                                                 : [];
+
+            await using var emsp = await StubEMSP.Start();
+
+            await ChargingTickets.AddTheEMSP(CSMS, emsp);
+            await CSMS.FetchTicketIssuersNow();
+
+            List<JArray> calls() => [.. Calls.Where(call => call[2]?.Value<String>() is "SetTicketIssuers" or "SetTicketStatus")];
+
+            await StationsAtLocations.Until(() => calls().Count == 2,
+                                            "The station of OCPP 1.6 was not given the issuers and the status list.");
+
+            Assert.Multiple(() => {
+                Assert.That(calls()[0][2]!.Value<String>(),                           Is.EqualTo("SetTicketIssuers"));
+                Assert.That(calls()[0][3]!["issuers"]?[0]?["kid"]?.Value<String>(),   Is.EqualTo(ChargingTickets.IssuerKeyId));
+                Assert.That(calls()[1][2]!.Value<String>(),                           Is.EqualTo("SetTicketStatus"));
+                Assert.That(calls()[1][3]!["status"]?.Value<String>(),                Is.EqualTo(Convert.ToBase64String(ChargingTickets.StatusList())));
+            });
+
+        }
+
+        #endregion
+
 
         #region (private) Ask16(Action, Payload) / Authorize16(IdTag) / Started16(IdTag) / ExpiryOf(Answer) / AtLOC1()
 
@@ -1075,14 +1393,22 @@ namespace cloud.charging.open.CSMS.Tests
                          new JProperty("idTag",  IdTag)
                      ));
 
-        private Task<JObject> Started16(String IdTag)
+        private Task<JObject> Started16(String IdTag, JObject? CustomData = null)
+        {
 
-            => Ask16("StartTransaction", new JObject(
-                         new JProperty("connectorId",  1),
-                         new JProperty("idTag",        IdTag),
-                         new JProperty("meterStart",   2_000),
-                         new JProperty("timestamp",    DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"))
-                     ));
+            var payload = new JObject(
+                              new JProperty("connectorId",  1),
+                              new JProperty("idTag",        IdTag),
+                              new JProperty("meterStart",   2_000),
+                              new JProperty("timestamp",    DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"))
+                          );
+
+            if (CustomData is not null)
+                payload.Add("customData", CustomData);
+
+            return Ask16("StartTransaction", payload);
+
+        }
 
         private static String? StatusOf(JObject Answer)
             => Answer["idTagInfo"]?.Value<String>("status");
@@ -1183,6 +1509,39 @@ namespace cloud.charging.open.CSMS.Tests
                 Assert.That(cdr["cdr_token"]?.Value<String>("uid"),          Is.EqualTo(ChargingTickets.TicketId));
                 Assert.That(cdr["cdr_token"]?.Value<String>("contract_id"),  Is.EqualTo(ChargingTickets.TicketId));
                 Assert.That(cdr.Value<Decimal>("total_energy"),              Is.EqualTo(7m));
+            });
+
+        }
+
+        #endregion
+
+        #region TheEvidenceOfAStartOfOCPP16IsKept()
+
+        /// <summary>
+        /// A station of OCPP 1.6 carries the evidence - the ticket, the start
+        /// request, the limits - in the customData of its StartTransaction, as
+        /// one of OCPP 2.1 does in its TransactionEvent (section 10.11): it is
+        /// kept with the use, and goes to the EMSP with a report of the ticket
+        /// started on twice.
+        /// </summary>
+        [Test]
+        public async Task TheEvidenceOfAStartOfOCPP16IsKept()
+        {
+
+            await AtLOC1();
+
+            var started        = await Started16(ChargingTickets.IdTag16, ChargingTickets.Evidence());
+            var transactionId  = started.Value<Int64>("transactionId").ToString();
+
+            await StationsAtLocations.Until(() => CSMS.TicketUseOf("cs001", transactionId) is not null,
+                                            "The transaction was not kept as one of the ticket.");
+
+            var evidence = CSMS.TicketUseOf("cs001", transactionId)!.Evidence;
+
+            Assert.Multiple(() => {
+                Assert.That(evidence,                                    Is.Not.Null, "The evidence of the start was not kept.");
+                Assert.That(evidence?["ticket"]?.      Value<String>(),  Is.EqualTo(ChargingTickets.Evidence()["ticket"]?.      Value<String>()));
+                Assert.That(evidence?["startRequest"]?.Value<String>(),  Is.EqualTo(ChargingTickets.Evidence()["startRequest"]?.Value<String>()));
             });
 
         }
