@@ -115,7 +115,10 @@ describe('the charges under way', () => {
         assert.deepEqual(asked.find(one => one.method === 'POST')!.body, { tariffId: 'KULANZ' });
 
         const changed = root.querySelector('#charges tr[data-station="cs001"]')!;
-        assert.match(changed.textContent!, /KULANZ@1765000100 by hand/);
+        assert.match(changed.textContent!, /KULANZ by hand/);
+        assert.equal(changed.querySelector<HTMLElement>('.charge-changes code')!.title, 'KULANZ@1765000100', 'the version the station was given is behind the name');
+        assert.doesNotMatch(changed.querySelector('.charge-changes .chip')!.textContent!, /2026/, 'the day the charge started is said again');
+        assert.match(changed.querySelector<HTMLElement>('.charge-changes .chip span')!.title, /2026/, 'the whole moment is not behind the time');
 
     });
 

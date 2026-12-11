@@ -14,6 +14,9 @@ import { html, nothing, render, repeat, type TemplateResult } from '@node/view';
  * them - as stopping a charge is. A cheaper tariff of the EVSE reaches a
  * charge by itself; this page is for anything else, a dearer one too.
  */
+/** The time of day of a moment, for one on the day its charge started. */
+const timeOfDay = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
 export const chargesPage: Page = {
 
     title: 'Charges under way',
@@ -51,12 +54,23 @@ export const chargesPage: Page = {
                                                   tariff.version !== charge.tariffVersion);
         }
 
-        function change(one: ChargeTariffChange): TemplateResult {
+        /**
+         * A moment of a charge: the time of day where it is the day the charge
+         * started - most of them are -, the whole moment where not. The whole
+         * moment is behind it either way.
+         */
+        function moment(iso: string, started: string | null): TemplateResult {
+            const sameDay = started !== null && new Date(iso).toDateString() === new Date(started).toDateString();
+            return html`<span title=${formatTimestamp(iso)}>${sameDay ? formatTimestamp(iso, timeOfDay) : formatTimestamp(iso)}</span>`;
+        }
+
+        function change(one: ChargeTariffChange, started: string | null): TemplateResult {
             const by     = one.why === 'cheaper' ? 'cheaper, by itself' : one.why === 'operator' ? 'by hand' : one.why;
-            const state  = one.readAt   ? html`<span class="chip ok">from ${formatTimestamp(one.readAt)}</span>`
-                         : one.accepted ? html`<span class="chip ok">taken ${formatTimestamp(one.accepted)}</span>`
-                         :                html`<span class="chip warn">asked ${formatTimestamp(one.asked)}</span>`;
-            return html`<li><code>${one.tariffId}</code> ${by} ${state}</li>`;
+            const state  = one.readAt   ? html`<span class="chip ok">from ${moment(one.readAt, started)}</span>`
+                         : one.accepted ? html`<span class="chip ok">taken ${moment(one.accepted, started)}</span>`
+                         :                html`<span class="chip warn">asked ${moment(one.asked, started)}</span>`;
+            // The id of OCPI, the version behind it: as the station was given it.
+            return html`<li><code title=${one.tariffId}>${one.tariffId.split('@')[0]}</code> ${by} ${state}</li>`;
         }
 
         function chargeRow(charge: ChargeUnderWay): TemplateResult {
@@ -84,7 +98,7 @@ export const chargesPage: Page = {
                     <td>${charge.energyKWh} kWh</td>
                     <td>${charge.costSoFar.toFixed(2)} ${charge.currency ?? ''}</td>
                     <td>${charge.tariffId === null ? html`<span class="muted">none of OCPI</span>` : html`<code title=${charge.tariffVersion ?? ''}>${charge.tariffId}</code>`}</td>
-                    <td>${charge.changes.length === 0 ? '' : html`<ul class="charge-changes">${charge.changes.map(change)}</ul>`}</td>
+                    <td class="charge-changed">${charge.changes.length === 0 ? '' : html`<ul class="charge-changes">${charge.changes.map(one => change(one, charge.started))}</ul>`}</td>
                 </tr>`;
 
         }

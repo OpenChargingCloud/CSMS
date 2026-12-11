@@ -284,3 +284,9 @@ fieldset.checks {
     margin:      0;
     padding:     0;
 }
+
+// A tariff given, by whom and from when, wraps rather than widening the
+// table: the moment is a chip, which stays in one piece.
+table.records td.charge-changed {
+    white-space:  normal;
+}
