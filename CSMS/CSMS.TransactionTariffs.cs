@@ -17,6 +17,8 @@
 
 #region Usings
 
+using System.Globalization;
+
 using Newtonsoft.Json.Linq;
 
 using cloud.charging.open.protocols.OCPI;
@@ -323,6 +325,112 @@ namespace cloud.charging.open.CSMS
             return outcome;
 
         }
+
+        #endregion
+
+        #region (internal) ChargesUnderWayJSON()
+
+        /// <summary>
+        /// The charges paid for on the page that run, each with the tariff it
+        /// is under and the tariffs it was given, and the tariffs of OCPI that
+        /// may be given to one: what the page of the charges under way shows.
+        /// </summary>
+        internal JObject ChargesUnderWayJSON()
+        {
+
+            var now      = TimeProvider.GetUtcNow();
+            var charges  = new JArray();
+
+            lock (payLock)
+            {
+
+                foreach (var session in paySessions.Values.Where(session => session.State is WebPaymentState.Starting
+                                                                                            or WebPaymentState.Charging
+                                                                                            or WebPaymentState.Stopping).
+                                                           OrderBy(session => session.Started ?? session.Opened))
+                {
+
+                    var tariff     = TariffOf(session);
+                    var ocpp16     = NetworkingNode_Id.TryParse(session.Station, out var station) && SpeaksOCPP16(station);
+                    var connected  = IsConnected(session.Station);
+
+                    var json = new JObject(
+                                   new JProperty("station",        session.Station),
+                                   new JProperty("evseId",         session.EVSEId),
+                                   new JProperty("transactionId",  session.TransactionId),
+                                   new JProperty("state",          WebPaymentSession.StateName(session.State)),
+                                   new JProperty("started",        session.Started?.ToString("o")),
+                                   new JProperty("energyKWh",      Math.Round(session.EnergyWh / 1000m, 3)),
+                                   new JProperty("costSoFar",      CostSoFar(session, now)),
+                                   new JProperty("currency",       session.Currency),
+                                   new JProperty("tariffId",       tariff?.Id.ToString()),
+                                   new JProperty("tariffVersion",  tariff is null ? null : DefaultTariff.IdOf(tariff)),
+                                   new JProperty("ocppVersion",    ocpp16 ? "1.6" : "2.1"),
+                                   new JProperty("connected",      connected),
+                                   new JProperty("changes",        new JArray(session.TariffChanges.Select(change => {
+
+                                       var entry = new JObject(
+                                                       new JProperty("asked",     change.Asked.ToString("o")),
+                                                       new JProperty("why",       change.Why),
+                                                       new JProperty("tariffId",  change.TariffId)
+                                                   );
+
+                                       if (change.Accepted is DateTimeOffset accepted) entry.Add("accepted", accepted.ToString("o"));
+                                       if (change.ReadAt   is DateTimeOffset readAt)   entry.Add("readAt",   readAt.  ToString("o"));
+
+                                       return entry;
+
+                                   })))
+                               );
+
+                    // Whether it can be given another tariff at all - which
+                    // one, the CSMS says when asked.
+                    json.Add("canChange", session.State == WebPaymentState.Charging &&
+                                          session.TransactionId is not null         &&
+                                          tariff is not null                        &&
+                                          !ocpp16                                   &&
+                                          connected);
+
+                    charges.Add(json);
+
+                }
+
+            }
+
+            var tariffs = OCPIVersions.OfType<OCPIv2_3_0>().FirstOrDefault() is OCPIv2_3_0 version
+                              ? version.CommonAPI.GetTariffs(PartyId).
+                                                  OrderBy(tariff => tariff.Id.ToString(), StringComparer.Ordinal).
+                                                  Select (tariff => new JObject(
+                                                                        new JProperty("id",           tariff.Id.ToString()),
+                                                                        new JProperty("version",      DefaultTariff.IdOf(tariff)),
+                                                                        new JProperty("currency",     tariff.Currency.ISOCode),
+                                                                        new JProperty("adHoc",        AdHocTariff.IsAdHoc(tariff)),
+                                                                        new JProperty("prices",       PricesOf(tariff))
+                                                                    )).
+                                                  ToArray()
+                              : [];
+
+            return new JObject(
+                       new JProperty("charges",  charges),
+                       new JProperty("tariffs",  new JArray(tariffs))
+                   );
+
+        }
+
+        /// <summary>
+        /// The prices of a tariff in a few words, element by element: "0.49
+        /// EUR/kWh, 1.20 EUR/h; 0.39 EUR/kWh".
+        /// </summary>
+        private static String PricesOf(V.Tariff Tariff)
+
+            => String.Join("; ", Tariff.TariffElements.Select(element =>
+                   String.Join(", ", element.PriceComponents.Select(price => price.Type.ToString() switch {
+                       "ENERGY"        => $"{price.Price.ToString(CultureInfo.InvariantCulture)} {Tariff.Currency.ISOCode}/kWh",
+                       "TIME"          => $"{price.Price.ToString(CultureInfo.InvariantCulture)} {Tariff.Currency.ISOCode}/h",
+                       "PARKING_TIME"  => $"{price.Price.ToString(CultureInfo.InvariantCulture)} {Tariff.Currency.ISOCode}/h parking",
+                       "FLAT"          => $"{price.Price.ToString(CultureInfo.InvariantCulture)} {Tariff.Currency.ISOCode} once",
+                       var other       => $"{price.Price.ToString(CultureInfo.InvariantCulture)} {Tariff.Currency.ISOCode} {other}"
+                   })) + (element.TariffRestrictions is null ? "" : " (restricted)")));
 
         #endregion
 

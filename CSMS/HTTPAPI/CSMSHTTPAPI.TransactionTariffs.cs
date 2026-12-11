@@ -35,10 +35,11 @@ namespace cloud.charging.open.CSMS
     /// <remarks>
     /// | | |
     /// |---|---|
+    /// | <c>GET v1/transactions</c> | the charges paid for on the payment page that run - each with the tariff it is under, the tariffs it was given and whether it can be given another -, and the tariffs of OCPI of this CSMS that may be given, at the permission to read the stations |
     /// | <c>POST v1/transactions/{station}/{transactionId}/tariff</c> | <c>{"tariffId": "..."}</c>, a tariff of OCPI 2.3.0 of this CSMS: the charge is given it, answered once the station said whether it took it - 200 where it did, 409 where not, with why (see <see cref="TransactionTariffChange"/>); 404 where no such charge runs or there is no such tariff |
     /// <para>
-    /// At the permission to run the stations: it is operating a charge, as
-    /// stopping one is.
+    /// A tariff is given at the permission to run the stations: it is
+    /// operating a charge, as stopping one is.
     /// </para>
     /// </remarks>
     public partial class CSMSHTTPAPI
@@ -49,7 +50,25 @@ namespace cloud.charging.open.CSMS
         private void RegisterTransactionTariffRoutes()
         {
 
+            AddHandler(HTTPPath.Root + "v1/transactions",                                   GetTransactions,        HTTPMethod.GET);
             AddHandler(HTTPPath.Root + "v1/transactions/{station}/{transactionId}/tariff",  PostTransactionTariff,  HTTPMethod.POST);
+
+        }
+
+        #endregion
+
+        #region (private) GetTransactions(Request)
+
+        /// <summary>
+        /// GET /api/v1/transactions.
+        /// </summary>
+        private Task<HTTPResponse> GetTransactions(HTTPRequest Request)
+        {
+
+            if (!TryAuthorize(Request, Permission.Read(CSMSAccess.Stations), false, out _, out var refused))
+                return Task.FromResult(refused);
+
+            return Task.FromResult(JSONResponse(Request, HTTPStatusCode.OK, CSMS.ChargesUnderWayJSON()));
 
         }
 

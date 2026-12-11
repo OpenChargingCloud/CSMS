@@ -645,6 +645,58 @@ namespace cloud.charging.open.CSMS.Tests
 
         #endregion
 
+        #region TheChargesUnderWay_AndTheTariffsThatMayBeGiven()
+
+        /// <summary>
+        /// What the page of the charges under way shows: the charge, the
+        /// tariff it is under and that it can be given another - after it was
+        /// given one, that one too -, and the tariffs of this CSMS.
+        /// </summary>
+        [Test]
+        public async Task TheChargesUnderWay_AndTheTariffsThatMayBeGiven()
+        {
+
+            using var phone  = Phone();
+            await Charging(phone);
+
+            TheStationTakesTariffs();
+
+            await AnotherTariff("OTHER", 0.59m);
+
+            using var admin = await SignedIn();
+
+            var before  = await GetJSON(admin, "/api/v1/transactions");
+            var charge  = (JObject) before["charges"]!.Single();
+
+            Assert.Multiple(() => {
+                Assert.That(charge.Value<String>("station"),        Is.EqualTo("cs001"));
+                Assert.That(charge.Value<Int32>("evseId"),          Is.EqualTo(1));
+                Assert.That(charge.Value<String>("transactionId"),  Is.EqualTo(TransactionId));
+                Assert.That(charge.Value<String>("state"),          Is.EqualTo("charging"));
+                Assert.That(charge.Value<String>("tariffId"),       Is.EqualTo(TariffId));
+                Assert.That(charge.Value<String>("ocppVersion"),    Is.EqualTo("2.1"));
+                Assert.That(charge.Value<Boolean>("canChange"),     Is.True);
+                Assert.That(charge["changes"]!.Count(),             Is.EqualTo(0));
+                Assert.That(before["tariffs"]!.Select(tariff => tariff.Value<String>("id")), Is.EquivalentTo(new[] { TariffId, "OTHER" }));
+                Assert.That(before["tariffs"]!.Single(tariff => tariff.Value<String>("id") == "OTHER").Value<String>("prices"), Is.EqualTo("0.59 EUR/kWh"));
+            });
+
+            Assert.That((await ByHand(admin, "OTHER")).Status, Is.EqualTo(HttpStatusCode.OK));
+
+            var after   = (JObject) (await GetJSON(admin, "/api/v1/transactions"))["charges"]!.Single();
+            var change  = (JObject) after["changes"]!.Single();
+
+            Assert.Multiple(() => {
+                Assert.That(after.Value<String>("tariffId"),   Is.EqualTo("OTHER"));
+                Assert.That(change.Value<String>("why"),       Is.EqualTo("operator"));
+                Assert.That(change.Value<String>("tariffId"),  Does.StartWith("OTHER@"));
+                Assert.That(change["accepted"],                Is.Not.Null);
+            });
+
+        }
+
+        #endregion
+
         #region ByHand_ARefusedTariff_ChangesNothing()
 
         [Test]

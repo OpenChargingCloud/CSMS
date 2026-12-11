@@ -677,10 +677,15 @@ another tariff while it runs, with ChangeTransactionTariff:
   dimensions and VAT, no price or step size higher and at least one lower, or a
   lower or dropped least price, or a lower or new most price. A dearer tariff,
   or one built differently, waits for the next charge.
-- **By hand.** `POST /api/v1/transactions/{station}/{transactionId}/tariff`
-  with `{"tariffId": "..."}`, a tariff of OCPI 2.3.0 of this CSMS, at the
-  permission to run the stations. It answers once the station has said whether
-  it took the tariff:
+- **By hand.** On the page *Charges under way*: each charge with its tariff,
+  energy and cost so far, the tariffs it was given, and, for whoever may run
+  the stations, a choice of the other tariffs in its currency and a *Change
+  tariff* button. Behind it, `GET /api/v1/transactions` lists the charges and
+  the tariffs, at the permission to read the stations, and
+  `POST /api/v1/transactions/{station}/{transactionId}/tariff` with
+  `{"tariffId": "..."}`, a tariff of OCPI 2.3.0 of this CSMS, gives one, at
+  the permission to run the stations. It answers once the station has said
+  whether it took the tariff:
   - 200 with `{"taken": true, "status": "Accepted"}` where it did;
   - 409 with why where it did not: the station's status, or `Unchanged`,
     `AlreadyAsked`, `OtherCurrency`, `OtherTaxes`, `NotOCPP21`, `NotConnected`

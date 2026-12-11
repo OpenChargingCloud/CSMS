@@ -19,6 +19,7 @@ import { ocpiServerPage }         from './pages/ocpiServer';
 import { partnersPage }           from './pages/partners';
 import { locationsPage }          from './pages/locations';
 import { roamingDataPages }       from './pages/roamingData';
+import { chargesPage }            from './pages/charges';
 
 import { connectionsPage }        from '@ocpp/pages/connections';
 import { ocppServerPage }         from '@ocpp/pages/ocppServer';
@@ -70,6 +71,9 @@ startNode({
             { path: '/configuration/ocpi/partners',             label: 'Roaming partners',    icon: 'fa-handshake',         permission: [ 'roaming:read' ]      },
             { path: '/configuration/ocpi/locations',            label: 'Locations',           icon: 'fa-map-location-dot',  permission: [ 'locations:read' ]    }
         ]),
+        // The charges paid for on the payment page that run, and another
+        // tariff for one of them.
+        { path: '/charges',  label: 'Charges under way',  icon: 'fa-bolt',  permission: [ 'stations:read' ] },
         {
             path:        '/roaming',
             label:       'Roaming data',
@@ -146,6 +150,8 @@ startNode({
         '/configuration/ocpi-server':               ocpiServerPage,
         '/configuration/ocpi/partners':             partnersPage,
         '/configuration/ocpi/locations':            locationsPage,
+
+        '/charges':                                 chargesPage,
 
         '/roaming':                                 roamingDataPages.tokens,
         '/roaming/tokens':                          roamingDataPages.tokens,

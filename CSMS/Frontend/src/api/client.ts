@@ -360,6 +360,61 @@ export function fingerprintInURL(fingerprint: string): string {
     return fingerprint.replace(/^SHA256:/, '').replace(/\+/g, '-').replace(/\//g, '_');
 }
 
+/** Another tariff a charge was given while it ran. */
+export interface ChargeTariffChange {
+    asked:      string;
+    /** "operator" where somebody gave it by hand, "cheaper" where the CSMS did. */
+    why:        string;
+    /** The tariff as the station was given it: its id of OCPI and when it was updated. */
+    tariffId:   string;
+    /** When the station took it; missing while it was not answered. */
+    accepted?:  string;
+    /** When the station said its meter read at it: from then on it holds. */
+    readAt?:    string;
+}
+
+/** A charge paid for on the payment page that runs. */
+export interface ChargeUnderWay {
+    station:        string;
+    evseId:         number;
+    transactionId:  string | null;
+    state:          'starting' | 'charging' | 'stopping';
+    started:        string | null;
+    energyKWh:      number;
+    costSoFar:      number;
+    currency:       string | null;
+    /** The tariff of OCPI it is under now. */
+    tariffId:       string | null;
+    tariffVersion:  string | null;
+    ocppVersion:    '1.6' | '2.1';
+    connected:      boolean;
+    /** Whether it can be given another tariff at all. */
+    canChange:      boolean;
+    changes:        ChargeTariffChange[];
+}
+
+/** A tariff of OCPI of this CSMS that a charge may be given. */
+export interface TariffOffer {
+    id:        string;
+    version:   string;
+    currency:  string;
+    adHoc:     boolean;
+    /** Its prices in a few words. */
+    prices:    string;
+}
+
+export interface ChargesUnderWay {
+    charges:  ChargeUnderWay[];
+    tariffs:  TariffOffer[];
+}
+
+/** What came of giving a charge another tariff. */
+export interface TariffChangeOutcome {
+    taken:        boolean;
+    status:       string;
+    description:  string;
+}
+
 /**
  * The routes every node has, typed with what a CSMS says its own of them are.
  * The certificate store is typed as every node's: the node's page is the only
@@ -581,9 +636,33 @@ export const api = {
 
         }
 
+    },
+
+    /**
+     * The charges paid for on the payment page that run, and another tariff
+     * for one of them (ChangeTransactionTariff).
+     */
+    transactions: {
+
+        get:          () => request<ChargesUnderWay>('GET', '/transactions'),
+
+        /**
+         * Answered once the station said whether it took it - which takes the
+         * CSMS up to 30 seconds itself, so the page waits longer than for
+         * anything else it changes. Refused, it throws with why.
+         */
+        changeTariff: (charge: ChargeUnderWay, tariffId: string) =>
+                          request<TariffChangeOutcome>('POST',
+                              `/transactions/${encodeURIComponent(charge.station)}/${encodeURIComponent(charge.transactionId ?? '')}/tariff`,
+                              { tariffId },
+                              changeTariffWithin)
+
     }
 
 };
+
+/** How long the page waits for a station to take another tariff: the CSMS waits 30 seconds for it. */
+export const changeTariffWithin = 45_000;
 
 
 /** What became of one SignCertificate request of a charging station. */
