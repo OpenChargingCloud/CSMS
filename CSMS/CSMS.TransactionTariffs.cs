@@ -295,9 +295,7 @@ namespace cloud.charging.open.CSMS
                               ? new (false, "NoAnswer", WhyNot(response.Result))
                               : response.Status == OCPPv2_1.TariffChangeStatus.Accepted
                                     ? new (true, "Accepted", $"The station took the tariff '{tariffId}'.")
-                                    : new (false, response.Status.ToString(), response.StatusInfo?.ReasonCode is String reason
-                                                                                    ? $"The station did not take the tariff '{tariffId}': {reason}."
-                                                                                    : $"The station did not take the tariff '{tariffId}'.");
+                                    : new (false, response.Status.ToString(), $"The station did not take the tariff '{tariffId}'" + WhyRefused(response.StatusInfo));
 
             }
             catch (Exception e)
@@ -327,6 +325,32 @@ namespace cloud.charging.open.CSMS
         }
 
         #endregion
+
+        #region (private static) WhyRefused(StatusInfo)
+
+        /// <summary>
+        /// The end of the sentence saying a tariff was not taken: the reason
+        /// code of the station and its own words, as far as it gave them.
+        /// </summary>
+        private static String WhyRefused(OCPPv2_1.StatusInfo? StatusInfo)
+        {
+
+            var reason = StatusInfo?.ReasonCode?.Trim();
+            var words  = StatusInfo?.AdditionalInfo?.Trim();
+
+            var end    = String.IsNullOrEmpty(reason) ? "." : $": {reason}.";
+
+            if (String.IsNullOrEmpty(words))
+                return end;
+
+            return words[^1] is '.' or '!' or '?'
+                       ? $"{end} {words}"
+                       : $"{end} {words}.";
+
+        }
+
+        #endregion
+
 
         #region (internal) ChargesUnderWayJSON()
 

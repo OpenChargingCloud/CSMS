@@ -426,19 +426,23 @@ namespace cloud.charging.open.CSMS.Tests
     public class TransactionTariffOverOCPPTests : AWebPaymentChargingTests
     {
 
-        #region (private) TheStationTakesTariffs(Status)
+        #region (private) TheStationTakesTariffs(Status, StatusInfo = null)
 
         /// <summary>
         /// The station goes along with a charge, and answers a new tariff for
-        /// it as said.
+        /// it as said, with why, if given.
         /// </summary>
-        private void TheStationTakesTariffs(String Status = "Accepted")
+        private void TheStationTakesTariffs(String Status = "Accepted", JObject? StatusInfo = null)
         {
 
-            var along = OnCall;
+            var along  = OnCall;
+            var answer = new JObject(new JProperty("status", Status));
+
+            if (StatusInfo is not null)
+                answer.Add("statusInfo", StatusInfo);
 
             OnCall = (action, payload, n) => action == "ChangeTransactionTariff"
-                                                 ? [ new JArray(3, "{id}", new JObject(new JProperty("status", Status))) ]
+                                                 ? [ new JArray(3, "{id}", answer.DeepClone()) ]
                                                  : along(action, payload, n);
 
         }
@@ -718,6 +722,39 @@ namespace cloud.charging.open.CSMS.Tests
                 Assert.That(status,                                                   Is.EqualTo(HttpStatusCode.Conflict), body.ToString());
                 Assert.That(body.Value<String>("status"),                             Is.EqualTo("Rejected"));
                 Assert.That(CSMS.WebPaymentSessionById(session)!.TariffChanges,       Is.Empty);
+            });
+
+        }
+
+        #endregion
+
+        #region ByHand_ARefusal_SaysWhyInTheStationsWords()
+
+        /// <summary>
+        /// The reason code of the station, and its own words after it: what
+        /// the admin reads on the page.
+        /// </summary>
+        [Test]
+        public async Task ByHand_ARefusal_SaysWhyInTheStationsWords()
+        {
+
+            using var phone  = Phone();
+            await Charging(phone);
+
+            TheStationTakesTariffs("Rejected", new JObject(
+                                                   new JProperty("reasonCode",      "NoCurrencyChange"),
+                                                   new JProperty("additionalInfo",  "The transaction is charged in USD, not in EUR")
+                                               ));
+
+            await AnotherTariff("OTHER", 0.59m);
+
+            using var admin = await SignedIn();
+
+            var (status, body) = await ByHand(admin, "OTHER");
+
+            Assert.Multiple(() => {
+                Assert.That(status,                                Is.EqualTo(HttpStatusCode.Conflict), body.ToString());
+                Assert.That(body.Value<String>("description"),     Does.Match(@"^The station did not take the tariff 'OTHER@[^']+': NoCurrencyChange\. The transaction is charged in USD, not in EUR\.$"));
             });
 
         }
