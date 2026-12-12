@@ -254,9 +254,11 @@ namespace cloud.charging.open.CSMS
         #region FetchTicketIssuersNow()
 
         /// <summary>
-        /// Ask every EMSP now, whenever it is due - for the tests.
+        /// Ask every EMSP now, whenever it is due: after an EMSP changed its
+        /// issuers or its list, and in the tests - of this library and the
+        /// interop tests beside it, which would wait for the timer otherwise.
         /// </summary>
-        internal Task FetchTicketIssuersNow()
+        public Task FetchTicketIssuersNow()
         {
 
             lock (ticketKeysLock)
