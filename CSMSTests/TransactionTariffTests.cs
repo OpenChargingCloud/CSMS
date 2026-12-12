@@ -274,6 +274,108 @@ namespace cloud.charging.open.CSMS.Tests
 
         #endregion
 
+        #region TheReadingAtTheChange_IsTheFirstAtOrAfterTheMomentTheStationSays()
+
+        /// <summary>
+        /// As a real station and its meter had it, a change by hand within the
+        /// first second of a charge: the meter signed its start 0.178 s in, its
+        /// reading at the change 0.963 s in, its end 1.347 s in - and the
+        /// station said the change was read 0.418 s in, the reading's moment to
+        /// the second. Nearer to that moment is the start's reading; at the
+        /// change is the one after it.
+        /// </summary>
+        [Test]
+        public void TheReadingAtTheChange_IsTheFirstAtOrAfterTheMomentTheStationSays()
+        {
+
+            var first   = Tariffs.PerKWh(0.50m);
+            var second  = Tariffs.PerKWh(0.30m, Version: 2);
+
+            var began   = start + TimeSpan.FromMilliseconds(582);
+
+            var settlement = WebPaymentSettlement.Settle([ (began, first), (began + TimeSpan.FromMilliseconds(418), second) ],
+                                                         TimeZoneInfo.Utc,
+                                                         began,
+                                                         began + TimeSpan.FromMilliseconds(1350),
+                                                         [
+                                                             new ChargeSample(began + TimeSpan.FromMilliseconds( 178),      0, null, Signed: true),
+                                                             new ChargeSample(began + TimeSpan.FromMilliseconds( 963),  2_500, null, Signed: true),
+                                                             new ChargeSample(began + TimeSpan.FromMilliseconds(1347), 12_500, null, Signed: true)
+                                                         ]);
+
+            Assert.Multiple(() => {
+
+                Assert.That(settlement.BillingErrors,        Is.Empty);
+                Assert.That(settlement.Lines,                Has.Count.EqualTo(2));
+
+                Assert.That(settlement.Lines[0].Tariff,      Is.EqualTo(0));
+                Assert.That(settlement.Lines[0].Quantity,    Is.EqualTo(2.5m));
+                Assert.That(settlement.Lines[0].UnitPrice,   Is.EqualTo(0.50m));
+
+                Assert.That(settlement.Lines[1].Tariff,      Is.EqualTo(1));
+                Assert.That(settlement.Lines[1].Quantity,    Is.EqualTo(10m));
+                Assert.That(settlement.Lines[1].UnitPrice,   Is.EqualTo(0.30m));
+
+                Assert.That(settlement.Tariffs![1].From,     Is.EqualTo(began + TimeSpan.FromMilliseconds(963)), "not at the reading at the change");
+
+            });
+
+        }
+
+        #endregion
+
+        #region TheReadingTheMeterSignedAtTheChange_EvenWhereTheStationSaysAMomentBeforeTheStart()
+
+        /// <summary>
+        /// As a real station and its meter had it, the whole charge within one
+        /// second: the station said the change was read at the second before
+        /// the start - and the start's reading, the one at the change and the
+        /// end's all lie within two seconds after that. The tariff it was paid
+        /// for at is still the first, and the change is at the reading the
+        /// meter signed as its reading at a change (OCMF "T").
+        /// </summary>
+        [Test]
+        public void TheReadingTheMeterSignedAtTheChange_EvenWhereTheStationSaysAMomentBeforeTheStart()
+        {
+
+            var first   = Tariffs.PerKWh(0.50m);
+            var second  = Tariffs.PerKWh(0.30m, Version: 2);
+
+            var began   = start + TimeSpan.FromMilliseconds(370);
+
+            var settlement = WebPaymentSettlement.Settle([ (began, first), (start, second) ],
+                                                         TimeZoneInfo.Utc,
+                                                         began,
+                                                         began + TimeSpan.FromMilliseconds(473),
+                                                         [
+                                                             new ChargeSample(began + TimeSpan.FromMilliseconds(103),      0, null, Signed: true),
+                                                             new ChargeSample(began + TimeSpan.FromMilliseconds(250),  2_500, null, Signed: true, AtAChange: true),
+                                                             new ChargeSample(began + TimeSpan.FromMilliseconds(450), 12_500, null, Signed: true)
+                                                         ]);
+
+            Assert.Multiple(() => {
+
+                Assert.That(settlement.BillingErrors,        Is.Empty);
+                Assert.That(settlement.Lines,                Has.Count.EqualTo(2));
+
+                Assert.That(settlement.Lines[0].Tariff,      Is.EqualTo(0));
+                Assert.That(settlement.Lines[0].Quantity,    Is.EqualTo(2.5m));
+                Assert.That(settlement.Lines[0].UnitPrice,   Is.EqualTo(0.50m));
+
+                Assert.That(settlement.Lines[1].Tariff,      Is.EqualTo(1));
+                Assert.That(settlement.Lines[1].Quantity,    Is.EqualTo(10m));
+                Assert.That(settlement.Lines[1].UnitPrice,   Is.EqualTo(0.30m));
+
+                Assert.That(settlement.Tariffs![0].Id,       Is.EqualTo(DefaultTariff.IdOf(first)),  "the tariff it was paid for at is not the first");
+                Assert.That(settlement.Tariffs[0].From,      Is.EqualTo(began));
+                Assert.That(settlement.Tariffs[1].From,      Is.EqualTo(began + TimeSpan.FromMilliseconds(250)), "not at the reading at the change");
+
+            });
+
+        }
+
+        #endregion
+
         #region WithoutASignedReadingAtTheChange_TheLowerPrice_AndABillingError()
 
         /// <summary>

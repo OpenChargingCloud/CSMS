@@ -223,8 +223,9 @@ namespace cloud.charging.open.CSMS
 
         /// <summary>
         /// The readings of a signed document whose signature verified, in Wh
-        /// since its first one, and when they were taken: what a settlement
-        /// may cut the energy at. None where it did not verify.
+        /// since its first one, and when they were taken - and which of them
+        /// the meter took at a change of the tariff (OCMF "T"): what a
+        /// settlement may cut the energy at. None where it did not verify.
         /// </summary>
         internal static IReadOnlyList<WebPayments.ChargeSample> SignedReadingsOf(String   Document,
                                                                                  String?  PublicKey)
@@ -259,7 +260,7 @@ namespace cloud.charging.open.CSMS
 
                     first ??= wh;
 
-                    result.Add(new WebPayments.ChargeSample(at, wh - first.Value, null, Signed: true));
+                    result.Add(new WebPayments.ChargeSample(at, wh - first.Value, null, Signed: true, AtAChange: reading["TX"]?.Value<String>() == "T"));
 
                 }
 

@@ -38,10 +38,12 @@ namespace cloud.charging.open.CSMS.WebPayments
     /// <param name="EnergyWh">What was charged since the start, in Wh.</param>
     /// <param name="Charging">Whether the car took energy from then on; null where the station did not say.</param>
     /// <param name="Signed">Whether the meter signed it: a reading of the OCMF document of the charge that verified.</param>
+    /// <param name="AtAChange">Whether the meter signed it as its reading at a change of the tariff: OCMF "T".</param>
     public sealed record ChargeSample(DateTimeOffset  At,
                                       Decimal         EnergyWh,
                                       Boolean?        Charging,
-                                      Boolean         Signed   = false);
+                                      Boolean         Signed     = false,
+                                      Boolean         AtAChange  = false);
 
 
     /// <summary>
@@ -251,8 +253,12 @@ namespace cloud.charging.open.CSMS.WebPayments
     /// in between, the meter should have signed a reading at the change (OCMF
     /// "T"). Where it did not, the part is billed at the lowest of the prices
     /// that held in it, and that is a billing error the settlement says (see
-    /// <see cref="BillingError"/>). A signed reading within
-    /// <see cref="AtTheChange"/> of a change is the reading at it.
+    /// <see cref="BillingError"/>). The reading at a change is one the meter
+    /// signed as its reading at a change (OCMF "T") where there is one within
+    /// <see cref="AtTheChange"/> of it, else any it signed: the first at it or
+    /// within that after it - a meter reads at the change or a moment after,
+    /// and a station says when to the second only -, else the last within
+    /// that before it. The start of the charge is no reading at a change.
     /// </para>
     /// <para>
     /// <b>Step sizes</b> round up the whole of a dimension, by the step size of
@@ -289,7 +295,8 @@ namespace cloud.charging.open.CSMS.WebPayments
         /// <summary>
         /// How far from a change of the price a signed reading may be and still
         /// be the reading at it: a meter told to read at the change reads a
-        /// moment after it.
+        /// moment after it, and a station that says when its meter read says
+        /// it to the second, so a moment before it.
         /// </summary>
         public static readonly TimeSpan AtTheChange = TimeSpan.FromSeconds(2);
 
@@ -354,9 +361,14 @@ namespace cloud.charging.open.CSMS.WebPayments
                                     ToArray();
 
             // The tariffs in the order they held, each from the signed reading
-            // at its change, where the meter signed one there.
-            var signedAt  = readings.Where(reading => reading.Signed).Select(reading => reading.At).ToArray();
-            var ordered   = Tariffs.OrderBy(tariff => tariff.From).ToArray();
+            // at its change, where the meter signed one there - never from the
+            // start, which is the first of the readings and no reading of the
+            // meter's at a change.
+            // The first is the one it was paid for at, and holds from the
+            // start, even where a change is said to have been read a moment
+            // before it - to the second.
+            var signedAt  = readings.Skip(1).Where(reading => reading.Signed).ToArray();
+            var ordered   = Tariffs.Take(1).Concat(Tariffs.Skip(1).OrderBy(tariff => tariff.From)).ToArray();
             var tariffs   = ordered.Select(tariff => tariff.Tariff).ToArray();
             var from      = ordered.Select((tariff, index) => index == 0
                                                                   ? Start
@@ -655,9 +667,9 @@ namespace cloud.charging.open.CSMS.WebPayments
                 // but the start is nothing charged, whatever a meter whose clock
                 // is behind says at it.
                 if (readings.Count > 1 && readings[^1].At == at)
-                    readings[^1] = new ChargeSample(at, most, null, true);
+                    readings[^1] = new ChargeSample(at, most, null, true, readings[^1].AtAChange || sample.AtAChange);
                 else
-                    readings.Add(new ChargeSample(at, most, null, true));
+                    readings.Add(new ChargeSample(at, most, null, true, sample.AtAChange));
 
             }
 
@@ -667,7 +679,7 @@ namespace cloud.charging.open.CSMS.WebPayments
             if (readings[^1].At < End)
                 readings.Add(new ChargeSample(End, most, null, signed.Length > 0));
             else
-                readings[^1] = new ChargeSample(End, most, null, readings[^1].Signed);
+                readings[^1] = new ChargeSample(End, most, null, readings[^1].Signed, readings[^1].AtAChange);
 
             return readings;
 
@@ -785,8 +797,9 @@ namespace cloud.charging.open.CSMS.WebPayments
                 if (restrictions.MaxDuration is TimeSpan maxDuration) changes.Add(Start + maxDuration);
             }
 
-            // A change right at a signed reading is at that reading.
-            var signed = Readings.Where(reading => reading.Signed).Select(reading => reading.At).ToArray();
+            // A change right at a signed reading is at that reading - the start
+            // is none.
+            var signed = Readings.Skip(1).Where(reading => reading.Signed).ToArray();
 
             var cuts   = new SortedSet<DateTimeOffset> { Start, End };
 
@@ -811,16 +824,39 @@ namespace cloud.charging.open.CSMS.WebPayments
         #region (private static) AtASignedReading(Change, Signed)
 
         /// <summary>
-        /// A change of the price: at the signed reading nearest to it within
-        /// <see cref="AtTheChange"/>, where there is one, else where it is.
+        /// A change of the price: at the reading the meter signed at a change
+        /// (OCMF "T") within <see cref="AtTheChange"/> of it, where there is
+        /// one, else at another signed reading within that, else where it is.
+        /// Not the nearest: the moment a station says its meter read is to the
+        /// second, so it may lie before the reading - and the start's or the
+        /// end's reading may be nearer to it than the one at the change.
         /// </summary>
-        private static DateTimeOffset AtASignedReading(DateTimeOffset    Change,
-                                                       DateTimeOffset[]  Signed)
+        private static DateTimeOffset AtASignedReading(DateTimeOffset  Change,
+                                                       ChargeSample[]  Signed)
 
-            => Signed.Where  (reading => (reading - Change).Duration() <= AtTheChange).
-                      OrderBy(reading => (reading - Change).Duration()).
-                      Select (reading => (DateTimeOffset?) reading).
-                      FirstOrDefault() ?? Change;
+            => Near(Change, Signed.Where(reading => reading.AtAChange)) ??
+               Near(Change, Signed) ??
+               Change;
+
+        /// <summary>
+        /// Of the given readings, the first at the change or within
+        /// <see cref="AtTheChange"/> after it - the meter reads at the change or
+        /// a moment after -, else the last within that before it.
+        /// </summary>
+        private static DateTimeOffset? Near(DateTimeOffset             Change,
+                                            IEnumerable<ChargeSample>  Readings)
+        {
+
+            var at = Readings.Select(reading => reading.At).ToArray();
+
+            return at.Where (reading => reading >= Change && reading - Change <= AtTheChange).
+                      Select(reading => (DateTimeOffset?) reading).
+                      Min()
+                ?? at.Where (reading => reading <  Change && Change - reading <= AtTheChange).
+                      Select(reading => (DateTimeOffset?) reading).
+                      Max();
+
+        }
 
         #endregion
 
