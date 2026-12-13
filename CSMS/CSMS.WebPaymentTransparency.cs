@@ -67,9 +67,13 @@ namespace cloud.charging.open.CSMS
     /// </para>
     /// <para>
     /// <b>The key.</b> OCPP 2.1 sends the public key of the meter with the
-    /// signed value; OCPP 1.6 has no place for it, and its document is checked
-    /// without one - "PublicKeyNotFound", which the transparency software
-    /// settles with the key on the meter's label.
+    /// signed value. OCPP 1.6 sends it as the OCA paper "Signed Meter Values in
+    /// OCPP" (v1.0, 2025-02-10) has it: the value of the format SignedData is
+    /// the SignedMeterValueType of OCPP 2.x as JSON, its publicKey
+    /// "oca:base16:asn1:..." in base64 - taken in OCPP 2.1 as well, and a
+    /// plain OCMF document as before. A document sent without a key is
+    /// checked without one - "PublicKeyNotFound", which the transparency
+    /// software settles with the key on the meter's label.
     /// </para>
     /// </remarks>
     public partial class CSMS
@@ -115,8 +119,11 @@ namespace cloud.charging.open.CSMS
         private static void KeepSigned(WebPaymentSession                  Session,
                                        IEnumerable<OCPPv1_6.MeterValue>?  MeterValues)
         {
-            if (SignedOf(MeterValues) is String document)
+            if (SignedOf(MeterValues) is (String document, var key))
+            {
                 Session.SignedMeterData = document;
+                if (key is not null) Session.MeterPublicKey = key;
+            }
         }
 
         /// <summary>
@@ -126,8 +133,11 @@ namespace cloud.charging.open.CSMS
         private static void KeepSigned(ChargingTickets.TicketUse           Use,
                                        IEnumerable<OCPPv1_6.MeterValue>?  MeterValues)
         {
-            if (SignedOf(MeterValues) is String document)
+            if (SignedOf(MeterValues) is (String document, var key))
+            {
                 Use.SignedMeterData = document;
+                if (key is not null) Use.MeterPublicKey = key;
+            }
         }
 
         /// <summary>
@@ -144,7 +154,7 @@ namespace cloud.charging.open.CSMS
                                                        OfType<OCPPv2_1.SignedMeterValue>())
             {
                 if (OCMFOf(signed.SignedMeterData) is String document)
-                    last = (document, String.IsNullOrWhiteSpace(signed.PublicKey) ? last?.Item2 : signed.PublicKey.Trim());
+                    last = (document, MeterKeyOf(signed.PublicKey) ?? last?.Item2);
             }
 
             return last;
@@ -152,14 +162,46 @@ namespace cloud.charging.open.CSMS
         }
 
         /// <summary>
-        /// The last signed document of OCPP 1.6 meter values.
+        /// The last signed document of OCPP 1.6 meter values, with its public
+        /// key, where one was sent: the SignedMeterValueType of OCPP 2.x as
+        /// JSON, after the OCA paper, or a plain OCMF document.
         /// </summary>
-        private static String? SignedOf(IEnumerable<OCPPv1_6.MeterValue>? MeterValues)
+        private static (String Document, String? PublicKey)? SignedOf(IEnumerable<OCPPv1_6.MeterValue>? MeterValues)
+        {
 
-            => (MeterValues ?? []).SelectMany(meterValue => meterValue.SampledValues).
-                                   Where     (sampled    => sampled.Format == OCPPv1_6.ValueFormats.SignedData).
-                                   Select    (sampled    => OCMFOf(sampled.Value)).
-                                   LastOrDefault(document => document is not null);
+            (String, String?)? last = null;
+
+            foreach (var sampled in (MeterValues ?? []).SelectMany(meterValue => meterValue.SampledValues).
+                                                        Where     (sampled    => sampled.Format == OCPPv1_6.ValueFormats.SignedData))
+            {
+
+                if (OCPPv1_6.SignedMeterValue.TryParseValue(sampled.Value, out var signed) && signed is not null)
+                {
+                    if (OCMFOf(signed.SignedMeterData) is String document)
+                        last = (document, MeterKeyOf(signed.PublicKey) ?? last?.Item2);
+                }
+
+                else if (OCMFOf(sampled.Value) is String document)
+                    last = (document, last?.Item2);
+
+            }
+
+            return last;
+
+        }
+
+        /// <summary>
+        /// The public key of a meter as hex, as ChargyCore takes it: of the form
+        /// of the OCA paper - "oca:base16:asn1:..." in base64 -, or as it was
+        /// sent; null for none.
+        /// </summary>
+        internal static String? MeterKeyOf(String? PublicKey)
+
+            => String.IsNullOrWhiteSpace(PublicKey)
+                   ? null
+                   : OCPPv1_6.OCAPublicKey.TryDecode(PublicKey.Trim(), out var hex) && hex is not null
+                         ? hex
+                         : PublicKey.Trim();
 
         #endregion
 

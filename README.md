@@ -734,7 +734,15 @@ A station that refuses the tariff, or does not answer, keeps the charge at its
 price, and the log says why. A station of OCPP 1.6 says no TransactionEvent
 with the trigger `TariffChanged`: there the tariff holds from when it took
 it, and the reading its meter signed at the change (OCMF `T`), within two
-seconds of that, is where the energy is cut.
+seconds of that, is where the energy is cut. Its signed value is read as the
+OCA paper "Signed Meter Values in OCPP" (v1.0, 2025-02-10) has it for OCPP 1.6
+- the `SignedMeterValueType` of OCPP 2.x as JSON, with the meter's public key
+as `oca:base16:asn1:<hex>` in base64 (also taken over OCPP 2.1) -, so the
+reading at the change is checked as over OCPP 2.1; a plain OCMF document
+without its key is taken as before, and then billed at the lower price. The
+display of each EVSE of a station of OCPP 1.6 is given its ad hoc tariff with
+the `SetDefaultTariff` of OCPP 2.1 as a message of its own, by connector id, as
+over OCPP 2.1 by EVSE: the meter signs a session with its tariff text (`TT`).
 
 ### Stations, local controllers and gateways the CSMS connects to
 

@@ -24,6 +24,7 @@ using NUnit.Framework;
 using org.GraphDefined.Vanaheimr.Illias;
 
 using cloud.charging.open.protocols.OCPI;
+using cloud.charging.open.protocols.WWCP.NetworkingNode;
 
 using V = cloud.charging.open.protocols.OCPIv2_3_0;
 
@@ -85,6 +86,7 @@ namespace cloud.charging.open.CSMS.Tests
                          "DataTransfer"            => [ new JArray(3, "{id}", new JObject(new JProperty("status", "Accepted"))) ],
                          "RemoteStartTransaction"  => [ new JArray(3, "{id}", new JObject(new JProperty("status", Start))) ],
                          "RemoteStopTransaction"   => [ new JArray(3, "{id}", new JObject(new JProperty("status", "Accepted"))) ],
+                         "SetDefaultTariff"        => [ new JArray(3, "{id}", new JObject(new JProperty("status", "Accepted"))) ],
                          _                         => []
                      };
 
@@ -295,12 +297,93 @@ namespace cloud.charging.open.CSMS.Tests
 
         #endregion
 
+        #region ASignedChargeAfterTheOCAPaper_IsCheckedWithItsKey()
+
+        /// <summary>
+        /// OCPP 1.6 after the OCA paper "Signed Meter Values in OCPP" (v1.0,
+        /// 2025-02-10): the value of the format SignedData is the
+        /// SignedMeterValueType of OCPP 2.x as JSON - the document in base64,
+        /// the meter's public key as "oca:base16:asn1:..." in base64. The
+        /// receipt checks the document with that key.
+        /// </summary>
+        [Test]
+        public async Task ASignedChargeAfterTheOCAPaper_IsCheckedWithItsKey()
+        {
+
+            using var phone = Phone();
+
+            var (session, key, _, _, transactionId) = await Charging16(phone);
+
+            await Post(phone, $"api/sessions/{session}/stop", new JObject(new JProperty("key", key)));
+
+            // Signed as a meter of today signs it, its key the
+            // SubjectPublicKeyInfo printed on it.
+            var (document, spki) = SignedOCMF.OfECDSA(1, 21);
+
+            var value  = new JObject(
+                             new JProperty("signedMeterData",  Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(document))),
+                             new JProperty("signingMethod",    ""),
+                             new JProperty("encodingMethod",   "OCMF"),
+                             new JProperty("publicKey",        Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("oca:base16:asn1:" + spki.ToLowerInvariant())))
+                         ).ToString(Newtonsoft.Json.Formatting.None);
+
+            await StopTransaction(transactionId, 21_000, SignedData: value);
+            await Until(phone, session, "ended");
+
+            var transparency = (await Receipt(phone, session))["transparency"] as JObject;
+
+            Assert.That(transparency,                                       Is.Not.Null);
+            Assert.That(transparency!.Value<String>("verification"),        Is.EqualTo("ValidSignature"));
+            Assert.That(transparency.Value<String>("publicKey"),            Is.EqualTo(spki));
+
+            // The document as the meter signed it, not its base64.
+            using var ocmf = await phone.GetAsync($"api/sessions/{session}/receipt/ocmf");
+
+            Assert.That(await ocmf.Content.ReadAsStringAsync(),  Is.EqualTo(document));
+
+        }
+
+        #endregion
+
+        #region AnEVSEOfOCPP16_IsGivenItsTariff_ByItsConnector()
+
+        /// <summary>
+        /// A station of OCPP 1.6 is given the ad hoc tariff of each EVSE as the
+        /// SetDefaultTariff of OCPP 2.1, a message of its own: the EVSE by its
+        /// connector id, the tariff as in OCPP 2.1 - and once.
+        /// </summary>
+        [Test]
+        public async Task AnEVSEOfOCPP16_IsGivenItsTariff_ByItsConnector()
+        {
+
+            TheStationGoesAlong16();
+            await AtTheLocation();
+            await WithAPrice();
+
+            await StationsAtLocations.Until(() => CallsOf("SetDefaultTariff").Length >= 1,
+                                            $"the station was never given its tariff: {String.Join(", ", Calls.Select(call => call[2]))}");
+
+            var given = CallsOf("SetDefaultTariff").Single();
+
+            Assert.That(given.Value<Int32>("connectorId"),                                Is.EqualTo(1));
+            Assert.That(given["evseId"],                                                  Is.Null);
+            Assert.That(given["tariff"]?.Value<String>("tariffId"),                       Does.StartWith(TariffId + "@"));
+            Assert.That(given["tariff"]?["energy"]?["prices"]?[0]?.Value<Decimal>("priceKwh"), Is.GreaterThan(0m));
+
+            Assert.That(await CSMS.GiveDefaultTariff(NetworkingNode_Id.Parse("cs001"), 1), Is.True);
+            Assert.That(CallsOf("SetDefaultTariff"), Has.Length.EqualTo(1));
+
+        }
+
+        #endregion
+
         #region ASignedChargeIsCheckedWithoutAKey()
 
         /// <summary>
-        /// OCPP 1.6 sends the document the meter signed with StopTransaction,
-        /// but has no place for its public key: the receipt says it is signed,
-        /// to be checked with the key on the meter, and offers both files.
+        /// A station of OCPP 1.6 that sends the document the meter signed with
+        /// StopTransaction as it stands, without its public key: the receipt
+        /// says it is signed, to be checked with the key on the meter, and
+        /// offers both files.
         /// </summary>
         [Test]
         public async Task ASignedChargeIsCheckedWithoutAKey()

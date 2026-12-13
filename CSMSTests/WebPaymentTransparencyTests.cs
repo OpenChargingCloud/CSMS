@@ -76,6 +76,35 @@ namespace cloud.charging.open.CSMS.Tests
         }
 
         /// <summary>
+        /// The document of a charge from StartKWh to StopKWh signed as a meter
+        /// of today signs it - ECDSA on secp256r1 -, and the meter's public key
+        /// as the SubjectPublicKeyInfo printed on it, as hex.
+        /// </summary>
+        public static (String Document, String PublicKey) OfECDSA(Decimal StartKWh,
+                                                                  Decimal StopKWh)
+        {
+
+            using var key = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+
+            static String ReadingOf(String Time, String Type, Decimal KWh)
+                => $"{{\"TM\":\"{Time},000+0000 S\",\"TX\":\"{Type}\",\"RV\":{KWh.ToString(System.Globalization.CultureInfo.InvariantCulture)},\"RI\":\"1-b:1.8.0\",\"RU\":\"kWh\",\"ST\":\"G\"}}";
+
+            var payload   = "{\"FV\":\"1.0\",\"GI\":\"CSMS-TEST\",\"GS\":\"GW1\",\"GV\":\"1.0\",\"PG\":\"T1\",\"MV\":\"ACME\",\"MM\":\"M1\",\"MS\":\"MS-4711\",\"MF\":\"1.0\"," +
+                            "\"IS\":false,\"IT\":\"NONE\",\"ID\":\"\",\"RD\":[" +
+                            ReadingOf("2026-12-07T10:00:00", "B", StartKWh) + "," +
+                            ReadingOf("2026-12-07T11:00:00", "E", StopKWh) +
+                            "]}";
+
+            var signature = Convert.ToHexString(key.SignData(Encoding.UTF8.GetBytes(payload),
+                                                             System.Security.Cryptography.HashAlgorithmName.SHA256,
+                                                             System.Security.Cryptography.DSASignatureFormat.Rfc3279DerSequence));
+
+            return ($"OCMF|{payload}|{{\"SA\":\"ECDSA-secp256r1-SHA256\",\"SD\":\"{signature}\"}}",
+                    Convert.ToHexString(key.ExportSubjectPublicKeyInfo()));
+
+        }
+
+        /// <summary>
         /// The same document, with its last reading changed after it was
         /// signed.
         /// </summary>

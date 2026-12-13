@@ -25,6 +25,8 @@ using cloud.charging.open.CSMS.OCPI;
 using cloud.charging.open.CSMS.WebPayments;
 
 using V              = cloud.charging.open.protocols.OCPIv2_3_0;
+using OCPPv1_6       = cloud.charging.open.protocols.OCPPv1_6;
+using OCPPv1_6_CS    = cloud.charging.open.protocols.OCPPv1_6.CS;
 using OCPPv2_1       = cloud.charging.open.protocols.OCPPv2_1;
 using OCPPv2_1_CSMS  = cloud.charging.open.protocols.OCPPv2_1.CSMS;
 using OCPPResultCode = cloud.charging.open.protocols.OCPP.ResultCode;
@@ -35,10 +37,11 @@ namespace cloud.charging.open.CSMS
 {
 
     /// <summary>
-    /// The price on the display of a station of OCPP 2.1 that sells through the
-    /// payment page: its ad hoc tariff of OCPI 2.3.0, given to each EVSE with
+    /// The price on the display of a station that sells through the payment
+    /// page: its ad hoc tariff of OCPI 2.3.0, given to each EVSE with
     /// SetDefaultTariff (phase 4 of docs/WebPayment-Concept.md in CSMSCLI).
-    /// The display and the phone then show the same price.
+    /// The display and the phone then show the same price, and the meter
+    /// signs a session with the tariff text of it.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -49,8 +52,11 @@ namespace cloud.charging.open.CSMS
     /// given since the station registered is not given again.
     /// </para>
     /// <para>
-    /// <b>Only OCPP 2.1.</b> OCPP 1.6 has no SetDefaultTariff. A station that
-    /// refuses the tariff - or does not answer - sells all the same: the payment
+    /// <b>OCPP 1.6 too.</b> OCPP 1.6 has no SetDefaultTariff of its own: it is
+    /// given that of OCPP 2.1 as a message of its own, as ChangeTransactionTariff
+    /// is - the EVSE by its connector id, the status info as
+    /// NetworkTimeStatusInfo. A station that refuses the tariff - or does not
+    /// answer, or does not know the message - sells all the same: the payment
     /// page shows the price, and the refusal is a line in the log.
     /// </para>
     /// </remarks>
@@ -83,14 +89,16 @@ namespace cloud.charging.open.CSMS
             csms01.OCPP.OUT.OnBootNotificationResponseSent += (timestamp, sender, connection, request, response, runtime, sentMessageResult, cancellationToken) => {
 
                 if (response.Status == OCPPv2_1.RegistrationStatus.Accepted)
-                {
+                    ForgetTheDefaultTariffsOf(request.NetworkPath.Source.ToString());
 
-                    var station = request.NetworkPath.Source.ToString();
+                return Task.CompletedTask;
 
-                    foreach (var key in defaultTariffsGiven.Keys.Where(key => key.Station == station).ToArray())
-                        defaultTariffsGiven.TryRemove(key, out _);
+            };
 
-                }
+            csms16.OCPP.OUT.OnBootNotificationResponseSent += (timestamp, sender, connection, request, response, runtime, sentMessageResult, cancellationToken) => {
+
+                if (response.Status == OCPPv1_6.RegistrationStatus.Accepted)
+                    ForgetTheDefaultTariffsOf(request.NetworkPath.Source.ToString());
 
                 return Task.CompletedTask;
 
@@ -102,6 +110,16 @@ namespace cloud.charging.open.CSMS
                 version.CommonAPI.OnTariffChanged += tariff => GiveDefaultTariffsOf(tariff);
             }
 
+        }
+
+        #endregion
+
+        #region (private) ForgetTheDefaultTariffsOf(Station)
+
+        private void ForgetTheDefaultTariffsOf(String Station)
+        {
+            foreach (var key in defaultTariffsGiven.Keys.Where(key => key.Station == Station).ToArray())
+                defaultTariffsGiven.TryRemove(key, out _);
         }
 
         #endregion
@@ -164,14 +182,14 @@ namespace cloud.charging.open.CSMS
         #region (private) GiveDefaultTariff(Station, EVSEId)
 
         /// <summary>
-        /// Give an EVSE of a station of OCPP 2.1 its ad hoc tariff, where it was
-        /// not given it since its station registered - and whether it took it.
+        /// Give an EVSE of a station its ad hoc tariff, where it was not given it
+        /// since its station registered - and whether it took it.
         /// </summary>
         internal async Task<Boolean> GiveDefaultTariff(NetworkingNode_Id  Station,
                                                        UInt16             EVSEId)
         {
 
-            if (SpeaksOCPP16(Station) || !IsConnected(Station.ToString()))
+            if (!IsConnected(Station.ToString()))
                 return false;
 
             var webPaymentStation = webPayments.StationsOrNone.FirstOrDefault(candidate => candidate.Station == Station);
@@ -197,28 +215,58 @@ namespace cloud.charging.open.CSMS
             try
             {
 
-                var response = await csms01.OCPP.OUT.SetDefaultTariff(
-                                         new OCPPv2_1_CSMS.SetDefaultTariffRequest(
-                                             SourceRouting.To(Station),
-                                             OCPPv2_1.EVSE_Id.Parse(EVSEId),
-                                             DefaultTariff.ToOCPP(tariff),
-                                             RequestTimeout:  WebPaymentRequestTimeout,
-                                             NetworkPath:     FromThisCSMS
-                                         )
-                                     );
+                // The reason code and the station's own words (AdditionalInfo),
+                // as with a tariff refused for a transaction.
+                String? why;
 
-                if (response.Result.ResultCode == OCPPResultCode.OK &&
-                    response.Status == OCPPv2_1.TariffSetStatus.Accepted)
+                if (SpeaksOCPP16(Station))
+                {
+
+                    // OCPP 1.6 has it as a message of its own, the same as that
+                    // of OCPP 2.1 but for the connector id and the status info.
+                    var response = await csms16.OCPP.OUT.SetDefaultTariff(
+                                             new OCPPv1_6_CS.SetDefaultTariffRequest(
+                                                 SourceRouting.To(Station),
+                                                 OCPPv1_6.Connector_Id.Parse(EVSEId),
+                                                 DefaultTariff.ToOCPP16(tariff),
+                                                 RequestTimeout:  WebPaymentRequestTimeout,
+                                                 NetworkPath:     FromThisCSMS
+                                             )
+                                         );
+
+                    why = response.Result.ResultCode != OCPPResultCode.OK
+                              ? WhyNot(response.Result) + "."
+                              : response.Status == OCPPv1_6.TariffSetStatus.Accepted
+                                    ? null
+                                    : response.Status + WhyRefused(response.StatusInfo?.ReasonCode, response.StatusInfo?.AdditionalInfo);
+
+                }
+                else
+                {
+
+                    var response = await csms01.OCPP.OUT.SetDefaultTariff(
+                                             new OCPPv2_1_CSMS.SetDefaultTariffRequest(
+                                                 SourceRouting.To(Station),
+                                                 OCPPv2_1.EVSE_Id.Parse(EVSEId),
+                                                 DefaultTariff.ToOCPP(tariff),
+                                                 RequestTimeout:  WebPaymentRequestTimeout,
+                                                 NetworkPath:     FromThisCSMS
+                                             )
+                                         );
+
+                    why = response.Result.ResultCode != OCPPResultCode.OK
+                              ? WhyNot(response.Result) + "."
+                              : response.Status == OCPPv2_1.TariffSetStatus.Accepted
+                                    ? null
+                                    : response.Status + WhyRefused(response.StatusInfo);
+
+                }
+
+                if (why is null)
                 {
                     Log.Info($"The EVSE {EVSEId} of '{Station}' shows the tariff '{tariffId}' of the payment page.", "webpayment", "tariffs", "ocpp");
                     return true;
                 }
-
-                // The reason code and the station's own words (AdditionalInfo),
-                // as with a tariff refused for a transaction.
-                var why = response.Result.ResultCode != OCPPResultCode.OK
-                              ? WhyNot(response.Result) + "."
-                              : response.Status + WhyRefused(response.StatusInfo);
 
                 Log.Notice($"The EVSE {EVSEId} of '{Station}' did not take the tariff '{tariffId}' of the payment page: {why} " +
                            "The payment page shows the price all the same.",
