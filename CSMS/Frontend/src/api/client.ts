@@ -378,6 +378,8 @@ export interface ChargeUnderWay {
     station:        string;
     evseId:         number;
     transactionId:  string | null;
+    /** Who pays: the driver on the payment page, or the EMSP of a charging ticket. */
+    paidBy:         'page' | 'ticket';
     state:          'starting' | 'charging' | 'stopping';
     started:        string | null;
     energyKWh:      number;

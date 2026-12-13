@@ -215,6 +215,15 @@ namespace cloud.charging.open.CSMS.ChargingTickets
         /// <summary>What the meter said, since the start, and whether the car took energy.</summary>
         public List<ChargeSample>  Samples          { get; } = [];
 
+        /// <summary>The signed document of the meter (OCMF), the last one the station sent: the readings a tariff change is cut at.</summary>
+        public String?             SignedMeterData  { get; set; }
+
+        /// <summary>The public key of the meter, where the station sent it with its document.</summary>
+        public String?             MeterPublicKey   { get; set; }
+
+        /// <summary>The tariffs the CSMS gave it while it ran (ChangeTransactionTariff), asked or taken: each from when it held, a charging period of its own in the charge detail record.</summary>
+        public List<WebPaymentTariffChange>  TariffChanges  { get; } = [];
+
         /// <summary>The charge detail record of OCPI it is, once it ended and one could be made.</summary>
         public JObject?            CDR              { get; set; }
 
@@ -360,6 +369,12 @@ namespace cloud.charging.open.CSMS.ChargingTickets
             if (WithEvidence && Evidence is not null)
                 json.Add("evidence", Evidence.DeepClone());
 
+            if (SignedMeterData is not null) json.Add("signedMeterData", SignedMeterData);
+            if (MeterPublicKey  is not null) json.Add("meterPublicKey",  MeterPublicKey);
+
+            if (TariffChanges.Count > 0)
+                json.Add("tariffChanges", new JArray(TariffChanges.Select(change => change.ToJSON())));
+
             if (Samples.Count > 0)
                 json.Add("samples", new JArray(Samples.Select(sample => {
                                         var entry = new JArray(sample.At.ToString("o"), sample.EnergyWh);
@@ -414,8 +429,16 @@ namespace cloud.charging.open.CSMS.ChargingTickets
                       CDRAttempts    = JSON.Value<Int32?>("cdrAttempts") ?? 0,
 
                       TwiceReportProblem   = JSON.Value<String>("twiceReportProblem"),
-                      TwiceReportAttempts  = JSON.Value<Int32?>("twiceReportAttempts") ?? 0
+                      TwiceReportAttempts  = JSON.Value<Int32?>("twiceReportAttempts") ?? 0,
+
+                      SignedMeterData      = JSON.Value<String>("signedMeterData"),
+                      MeterPublicKey       = JSON.Value<String>("meterPublicKey")
                   };
+
+            // A change that cannot be read is left out, not the use.
+            foreach (var entry in (JSON["tariffChanges"] as JArray ?? []).OfType<JObject>())
+                if (WebPaymentTariffChange.TryParse(entry, out var change))
+                    Use.TariffChanges.Add(change!);
 
             if (JSON["evse"]?.Type == JTokenType.Integer && JSON.Value<Int64>("evse") is >= 1 and <= UInt16.MaxValue)
                 Use.EVSEId = (UInt16) JSON.Value<Int64>("evse");

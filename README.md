@@ -652,7 +652,10 @@ beside the configuration file, with its evidence, for 90 days after it ended.
   (also for a transaction of OCPP 1.6), `auth_method` `WHITELIST`, the location
   the station stands at and the EVSE `{station}-{evse}` there, the cost by the
   tariff the connector names, settled as a charge on the payment page is - and
-  none, said in its remark, where the connector names no tariff. One the EMSP
+  none, said in its remark, where the connector names no tariff. A charge given
+  another tariff while it ran (see below) has a charging period for each
+  tariff, from the signed reading at its change, with its energy and time, and
+  the CDR lists every tariff. One the EMSP
   does not take is sent again after 1, 5 and 30 minutes, 2 hours and then every
   6 hours, while it is kept. A station at no location of OCPI 2.3.0, or an EVSE
   without an EVSE ID of eMI3, is no CDR, and the use says why. The CDR is kept
@@ -687,17 +690,21 @@ Behind it, `/api/v1/charging-tickets`, at the permission to read the roaming:
 
 ### Another tariff for a charge under way
 
-A charge paid for on the payment page at a station of OCPP 2.1 can be given
-another tariff while it runs, with ChangeTransactionTariff:
+A charge paid for on the payment page, or started with a charging ticket, can
+be given another tariff while it runs, with ChangeTransactionTariff - of OCPP
+2.1, or the message of the same name and content that OCPP 1.6 has here, its
+status info as OCPP 1.6 has it (NetworkTimeStatusInfo):
 
 - **By itself, only cheaper.** When a tariff of OCPI is added or changed, each
-  charge under way whose EVSE now has a cheaper tariff is given it. Cheaper
+  charge under way whose EVSE now has a cheaper tariff is given it - a charge
+  of a ticket, where its connector names a cheaper one. Cheaper
   means the same tariff at lower prices: the same elements, restrictions,
   dimensions and VAT, no price or step size higher and at least one lower, or a
   lower or dropped least price, or a lower or new most price. A dearer tariff,
   or one built differently, waits for the next charge.
 - **By hand.** On the page *Charges under way*: each charge with its tariff,
-  energy and cost so far, the tariffs it was given, and, for whoever may run
+  energy and cost so far, the tariffs it was given, those of a ticket marked
+  as such (`paidBy` `ticket`, not `page`), and, for whoever may run
   the stations, a choice of the other tariffs in its currency and a *Change
   tariff* button. Behind it, `GET /api/v1/transactions` lists the charges and
   the tariffs, at the permission to read the stations, and
@@ -707,7 +714,7 @@ another tariff while it runs, with ChangeTransactionTariff:
   whether it took the tariff:
   - 200 with `{"taken": true, "status": "Accepted"}` where it did;
   - 409 with why where it did not: the station's status, or `Unchanged`,
-    `AlreadyAsked`, `OtherCurrency`, `OtherTaxes`, `NotOCPP21`, `NotConnected`
+    `AlreadyAsked`, `OtherCurrency`, `OtherTaxes`, `NotConnected`
     or `NoAnswer`;
   - 404 where no such charge runs or there is no such tariff.
 - **From the reading at the change.** The station has its meter sign a reading
@@ -720,10 +727,14 @@ another tariff while it runs, with ChangeTransactionTariff:
   priced it, and `tariffs` lists each with the moment it took over. The flat
   price is charged once, by the first tariff. A least price applies only where
   every tariff has one, and then the lowest of them. Of the most prices, the
-  lowest applies. The page shows the tariff now in force.
+  lowest applies. The page shows the tariff now in force. The CDR of a charge
+  of a ticket has a charging period for each tariff, in the same order.
 
 A station that refuses the tariff, or does not answer, keeps the charge at its
-price, and the log says why. Stations of OCPP 1.6 have no ChangeTransactionTariff.
+price, and the log says why. A station of OCPP 1.6 says no TransactionEvent
+with the trigger `TariffChanged`: there the tariff holds from when it took
+it, and the reading its meter signed at the change (OCMF `T`), within two
+seconds of that, is where the energy is cut.
 
 ### Stations, local controllers and gateways the CSMS connects to
 

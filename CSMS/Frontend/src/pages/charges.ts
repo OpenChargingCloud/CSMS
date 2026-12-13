@@ -42,7 +42,6 @@ export const chargesPage: Page = {
         /** Why a charge cannot be given another tariff, where it cannot. */
         function whyNot(charge: ChargeUnderWay): string | null {
             if (charge.canChange)                 return null;
-            if (charge.ocppVersion === '1.6')     return 'OCPP 1.6 has no ChangeTransactionTariff';
             if (!charge.connected)                return 'The station is not connected';
             if (charge.state !== 'charging')      return 'The charge does not run yet, or any more';
             return 'It was paid for without a tariff of OCPI';
@@ -93,7 +92,7 @@ export const chargesPage: Page = {
                         </td>` : nothing}
                     <td>${charge.station}</td>
                     <td>${charge.evseId}</td>
-                    <td><code>${charge.transactionId ?? ''}</code></td>
+                    <td><code>${charge.transactionId ?? ''}</code>${charge.paidBy === 'ticket' ? html` <span class="chip" title="Started with a charging ticket: its EMSP pays, by the charge detail record">ticket</span>` : nothing}</td>
                     <td>${charge.started ? formatTimestamp(charge.started) : ''}</td>
                     <td>${charge.energyKWh} kWh</td>
                     <td>${charge.costSoFar.toFixed(2)} ${charge.currency ?? ''}</td>

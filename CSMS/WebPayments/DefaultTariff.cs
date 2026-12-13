@@ -22,6 +22,7 @@ using org.GraphDefined.Vanaheimr.Illias;
 using cloud.charging.open.protocols.OCPI;
 
 using V        = cloud.charging.open.protocols.OCPIv2_3_0;
+using OCPPv1_6 = cloud.charging.open.protocols.OCPPv1_6;
 using OCPPv2_1 = cloud.charging.open.protocols.OCPPv2_1;
 
 #endregion
@@ -153,6 +154,20 @@ namespace cloud.charging.open.CSMS.WebPayments
                    );
 
         }
+
+        #endregion
+
+        #region (static) ToOCPP16(Tariff)
+
+        /// <summary>
+        /// The tariff of OCPP 1.6 of the ChangeTransactionTariff of OCPP 1.6:
+        /// the same as that of OCPP 2.1, a type ported to OCPP 1.6 as it is.
+        /// </summary>
+        public static OCPPv1_6.Tariff ToOCPP16(V.Tariff Tariff)
+
+            => OCPPv1_6.Tariff.TryParse(ToOCPP(Tariff).ToJSON(), out var tariff, out var problem)
+                   ? tariff
+                   : throw new ArgumentException($"The tariff '{IdOf(Tariff)}' is no tariff of OCPP 1.6: {problem}", nameof(Tariff));
 
         #endregion
 

@@ -38,6 +38,8 @@ using cloud.charging.open.CSMS.ChargingTickets;
 using cloud.charging.open.CSMS.OCPI;
 using cloud.charging.open.CSMS.WebPayments;
 
+using V = cloud.charging.open.protocols.OCPIv2_3_0;
+
 #endregion
 
 namespace cloud.charging.open.CSMS.Tests
@@ -634,6 +636,197 @@ namespace cloud.charging.open.CSMS.Tests
                 // The page reads it as one of the operator's.
                 Assert.That(StationsAtLocations.Of(CSMS).CDRs.Select(json => json.Value<String>("id")),
                             Does.Contain(OCPIv2_3_0.TicketCDRIdOf(use)));
+
+            });
+
+        }
+
+        #endregion
+
+        #region (private) TariffsAtLOC1()
+
+        /// <summary>
+        /// Two tariffs of this CSMS, VAT included: TICKET of 49 cents a kWh,
+        /// named by the connector of the EVSE cs001-1, and CHEAP of 39 cents,
+        /// named by none.
+        /// </summary>
+        private async Task TariffsAtLOC1()
+        {
+
+            var common = StationsAtLocations.Of(CSMS).CommonAPI;
+
+            foreach (var (id, price) in new[] { ("TICKET", 0.49m), ("CHEAP", 0.39m) })
+            {
+
+                var added = await common.AddTariff(
+                                      new V.Tariff(
+                                          CSMS.PartyId.CountryCode,
+                                          CSMS.PartyId.PartyId,
+                                          Tariff_Id.Parse(id),
+                                          Currency.EUR,
+                                          [ new V.TariffElement(new V.PriceComponent(TariffDimension.ENERGY, price, 19m)) ],
+                                          V.TaxIncluded.Yes,
+                                          TariffType.REGULAR
+                                      )
+                                  );
+
+                Assert.That(added.IsSuccess, Is.True, added.ErrorResponse);
+
+            }
+
+            Assert.That(common.TryGetLocation(CSMS.PartyId, Location_Id.Parse("LOC1"), out var location), Is.True);
+            Assert.That(location!.TryGetEVSE(EVSE_UId.Parse("cs001-1"), out var evse),                     Is.True);
+
+            var now        = DateTimeOffset.UtcNow;
+            var connector  = evse!.Connectors.First();
+            var builder    = evse.ToBuilder();
+
+            builder.Connectors.Clear();
+            builder.Connectors.Add(new V.Connector(connector.Id,
+                                                   connector.Standard,
+                                                   connector.Format,
+                                                   connector.PowerType,
+                                                   connector.MaxVoltage,
+                                                   connector.MaxAmperage,
+                                                   connector.MaxElectricPower,
+                                                   TariffIds:    [ Tariff_Id.Parse("TICKET") ],
+                                                   Created:      connector.Created,
+                                                   LastUpdated:  now));
+            builder.LastUpdated = now;
+
+            var changed = await common.AddOrUpdateEVSE(location, builder.ToImmutable(out _)!);
+
+            Assert.That(changed.IsSuccess, Is.True, changed.ErrorResponse);
+
+        }
+
+        #endregion
+
+        #region (private static) At(Message, Timestamp, TriggerReason = null, TariffId = null, Signed = null)
+
+        /// <summary>
+        /// A TransactionEvent of OCPP 2.1 at the given moment - its meter read
+        /// then -, with another trigger reason, the tariff the station says it
+        /// changed to and the document its meter signed, where given.
+        /// </summary>
+        private static JArray At(JArray          Message,
+                                 DateTimeOffset  Timestamp,
+                                 String?         TriggerReason  = null,
+                                 String?         TariffId       = null,
+                                 String?         Signed         = null,
+                                 Byte[]?         PublicKey      = null)
+        {
+
+            var payload   = (JObject) Message[3]!;
+            var at        = Timestamp.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+
+            payload["timestamp"]                  = at;
+            payload["meterValue"]![0]!["timestamp"] = at;
+
+            if (TriggerReason is not null)
+                payload["triggerReason"] = TriggerReason;
+
+            if (TariffId is not null)
+                ((JObject) payload["transactionInfo"]!).Add("tariffId", TariffId);
+
+            if (Signed is not null)
+                ((JObject) payload["meterValue"]![0]!["sampledValue"]![0]!).Add("signedMeterValue", new JObject(
+                    new JProperty("signedMeterData",  Convert.ToBase64String(Encoding.UTF8.GetBytes(Signed))),
+                    new JProperty("encodingMethod",   "OCMF"),
+                    new JProperty("publicKey",        Convert.ToBase64String(PublicKey!))
+                ));
+
+            return Message;
+
+        }
+
+        #endregion
+
+        #region ATicketCharge_GivenAnotherTariff_HasAChargingPeriodForEach()
+
+        /// <summary>
+        /// A charge started with a ticket is given a cheaper tariff by hand
+        /// half way: the station takes it, its meter signs a reading at the
+        /// change ("T"), and the charge detail record has a charging period
+        /// for each tariff, cut at that reading - 5 kWh at 49 cents, 5 kWh at
+        /// 39 cents. The charges under way show it as one of a ticket.
+        /// </summary>
+        [Test]
+        public async Task ATicketCharge_GivenAnotherTariff_HasAChargingPeriodForEach()
+        {
+
+            await using var emsp = await StubEMSP.Start();
+
+            await ChargingTickets.AddTheEMSP(CSMS, emsp);
+            await AtLOC1(1);
+            await TariffsAtLOC1();
+
+            var start   = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 7200);
+            var change  = start + TimeSpan.FromMinutes(30);
+            var end     = start + TimeSpan.FromHours(1);
+
+            static String OCMFTime(DateTimeOffset At) => At.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss");
+
+            var (document, publicKey) = SignedOCMF.Of((OCMFTime(start),  "B",  1m),
+                                                      (OCMFTime(change), "T",  6m),
+                                                      (OCMFTime(end),    "E", 11m));
+
+            OnCall = (action, payload, n) => action == "ChangeTransactionTariff"
+                                                 ? [ new JArray(3, "{id}", new JObject(new JProperty("status", "Accepted"))) ]
+                                                 : [];
+
+            await SendToTheCSMS(At(ChargingTickets.TransactionEvent("Started", "T1", 0, 1_000), start));
+
+            await StationsAtLocations.Until(() => CSMS.TicketUseOf("cs001", "T1") is not null,
+                                            "The transaction of the ticket was not kept.");
+
+            var use     = CSMS.TicketUseOf("cs001", "T1")!;
+            var byHand  = await CSMS.ChangeTransactionTariff("cs001", "T1", "CHEAP", "test");
+
+            Assert.That(byHand.Taken, Is.True, byHand.Description);
+
+            var underWay = CSMS.ChargesUnderWayJSON()["charges"]!.Single(charge => charge.Value<String>("transactionId") == "T1");
+
+            Assert.Multiple(() => {
+                Assert.That(underWay.Value<String>("paidBy"),    Is.EqualTo("ticket"));
+                Assert.That(underWay.Value<String>("tariffId"),  Is.EqualTo("CHEAP"));
+                Assert.That(underWay["changes"]?.Count(),        Is.EqualTo(1));
+            });
+
+            await SendToTheCSMS(At(ChargingTickets.TransactionEvent("Updated", "T1", 1,  6_000), change, TriggerReason: "TariffChanged", TariffId: use.TariffChanges.Single().TariffId));
+
+            await StationsAtLocations.Until(() => use.TariffChanges.Single().ReadAt.HasValue,
+                                            "The reading at the change was never kept.");
+
+            await SendToTheCSMS(At(ChargingTickets.TransactionEvent("Ended",   "T1", 2, 11_000), end, Signed: document, PublicKey: publicKey));
+
+            await StationsAtLocations.Until(() => use.CDRState == TicketCDRStates.Sent,
+                                            $"The charge detail record was not taken by the EMSP: {use.CDRState} {use.CDRProblem}");
+
+            JObject cdr;
+
+            lock (emsp.CDRs)
+                cdr = emsp.CDRs.Single();
+
+            var periods = cdr["charging_periods"]!.ToArray();
+
+            Assert.Multiple(() => {
+
+                Assert.That(use.SignedMeterData,                                              Is.EqualTo(document));
+
+                Assert.That(periods,                                                          Has.Length.EqualTo(2), cdr.ToString());
+                Assert.That(periods[0].Value<DateTime>("start_date_time"),                    Is.EqualTo(start. UtcDateTime));
+                Assert.That(periods[0].Value<String>("tariff_id"),                            Is.EqualTo("TICKET"));
+                Assert.That(periods[0]["dimensions"]!.Single(d => d.Value<String>("type") == "ENERGY").Value<Decimal>("volume"), Is.EqualTo(5m));
+                Assert.That(periods[1].Value<DateTime>("start_date_time"),                    Is.EqualTo(change.UtcDateTime));
+                Assert.That(periods[1].Value<String>("tariff_id"),                            Is.EqualTo("CHEAP"));
+                Assert.That(periods[1]["dimensions"]!.Single(d => d.Value<String>("type") == "ENERGY").Value<Decimal>("volume"), Is.EqualTo(5m));
+                Assert.That(periods[1]["dimensions"]!.Single(d => d.Value<String>("type") == "TIME").  Value<Decimal>("volume"), Is.EqualTo(0.5m));
+
+                Assert.That(cdr["tariffs"]!.Select(tariff => tariff.Value<String>("id")),     Is.EquivalentTo(new[] { "TICKET", "CHEAP" }));
+                Assert.That(cdr["total_cost"]!.Value<Decimal>("before_taxes") +
+                            (cdr["total_cost"]!["taxes"]?.Sum(tax => tax.Value<Decimal>("amount")) ?? 0m), Is.EqualTo(4.40m).Within(0.000001m), cdr["total_cost"]!.ToString());
+                Assert.That(cdr.Value<String>("remark"),                                      Is.Null);
 
             });
 

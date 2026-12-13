@@ -656,7 +656,7 @@ namespace cloud.charging.open.CSMS
 
                 KeepSigned(session, Request.MeterValues);
 
-                TariffChangedAt(session, Request);
+                TariffChangedAt(session.TariffChanges, Request);
 
                 if (ending)
                 {

@@ -214,11 +214,14 @@ namespace cloud.charging.open.CSMS
                     return true;
                 }
 
-                Log.Notice($"The EVSE {EVSEId} of '{Station}' did not take the tariff '{tariffId}' of the payment page: " +
-                           (response.Result.ResultCode != OCPPResultCode.OK
-                                ? WhyNot(response.Result)
-                                : response.Status + (response.StatusInfo?.ReasonCode is String reason ? $" ({reason})" : "")) +
-                           ". The payment page shows the price all the same.",
+                // The reason code and the station's own words (AdditionalInfo),
+                // as with a tariff refused for a transaction.
+                var why = response.Result.ResultCode != OCPPResultCode.OK
+                              ? WhyNot(response.Result) + "."
+                              : response.Status + WhyRefused(response.StatusInfo);
+
+                Log.Notice($"The EVSE {EVSEId} of '{Station}' did not take the tariff '{tariffId}' of the payment page: {why} " +
+                           "The payment page shows the price all the same.",
                            "webpayment", "tariffs", "ocpp");
 
             }

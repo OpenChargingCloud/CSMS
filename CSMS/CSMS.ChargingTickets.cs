@@ -505,6 +505,11 @@ namespace cloud.charging.open.CSMS
                 if (ChargingOf(Request) is Boolean charging)
                     use.AddSample(new ChargeSample(Request.Timestamp, use.EnergyWh, charging));
 
+                // What its meter signed, and where it read at a change of the
+                // tariff: the cuts of the charging periods of its record.
+                KeepSigned     (use,               Request.MeterValues);
+                TariffChangedAt(use.TariffChanges, Request);
+
                 if (Request.EventType == OCPPv2_1.TransactionEvents.Ended && use.Ended is null)
                 {
 
@@ -729,6 +734,8 @@ namespace cloud.charging.open.CSMS
                     use.MeterStopWh = Request.MeterStop.Value;
 
                 use.AddSample(new ChargeSample(Request.StopTimestamp, use.EnergyWh, null));
+
+                KeepSigned(use, Request.TransactionData);
 
                 SaveTicketUses();
 

@@ -264,8 +264,15 @@ namespace cloud.charging.open.CSMS.Tests
                 Assert.That(settlement.Tariffs[1].From,      Is.EqualTo(start + TimeSpan.FromHours(1)), "at the signed reading");
                 Assert.That(settlement.Tariffs[1].Id,        Is.EqualTo(DefaultTariff.IdOf(second)));
 
+                // What each held for: the charging periods of a record.
+                Assert.That(settlement.Tariffs[0].EnergyWh,  Is.EqualTo(11_000m));
+                Assert.That(settlement.Tariffs[0].Duration,  Is.EqualTo(TimeSpan.FromHours(1)));
+                Assert.That(settlement.Tariffs[1].EnergyWh,  Is.EqualTo(11_000m));
+                Assert.That(settlement.Tariffs[1].Duration,  Is.EqualTo(TimeSpan.FromHours(1)));
+
                 var json = settlement.ToJSON();
                 Assert.That(json["tariffs"]?.Count(),                 Is.EqualTo(2));
+                Assert.That(json["tariffs"]?[1]?.Value<Decimal>("energyWh"), Is.EqualTo(11_000m));
                 Assert.That(json["lines"]?[1]?.Value<Int32>("tariff"), Is.EqualTo(1));
 
             });
@@ -370,6 +377,29 @@ namespace cloud.charging.open.CSMS.Tests
                 Assert.That(settlement.Tariffs[0].From,      Is.EqualTo(began));
                 Assert.That(settlement.Tariffs[1].From,      Is.EqualTo(began + TimeSpan.FromMilliseconds(250)), "not at the reading at the change");
 
+            });
+
+        }
+
+        #endregion
+
+        #region ThePayloadOfASignedDocument_HoldsTheBarsOfItsTariffText()
+
+        /// <summary>
+        /// The tariff text of a charge whose tariff changed holds the tariffs
+        /// of its periods, separated by a bar (OCMF "TT"): the payload of the
+        /// document is read by the depth of its braces, not split at its bars.
+        /// </summary>
+        [Test]
+        public void ThePayloadOfASignedDocument_HoldsTheBarsOfItsTariffText()
+        {
+
+            var payload   = "{\"FV\":\"1.1\",\"TT\":\"001;EUR;0;49;0;0|001;EUR;0;39;0;0\",\"ID\":\"a \\\"}\\\" b\",\"RD\":[{\"TX\":\"B\"},{\"TX\":\"T\"},{\"TX\":\"E\"}]}";
+            var document  = $"OCMF|{payload}|{{\"SA\":\"ECDSA-secp256r1-SHA256\",\"SD\":\"3045\"}}";
+
+            Assert.Multiple(() => {
+                Assert.That(CSMS.PayloadOf(document),  Is.EqualTo(payload));
+                Assert.That(CSMS.PayloadOf("OCMF|"),   Is.Null);
             });
 
         }

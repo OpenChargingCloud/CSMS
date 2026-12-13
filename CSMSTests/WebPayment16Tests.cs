@@ -21,6 +21,12 @@ using Newtonsoft.Json.Linq;
 
 using NUnit.Framework;
 
+using org.GraphDefined.Vanaheimr.Illias;
+
+using cloud.charging.open.protocols.OCPI;
+
+using V = cloud.charging.open.protocols.OCPIv2_3_0;
+
 #endregion
 
 namespace cloud.charging.open.CSMS.Tests
@@ -451,6 +457,79 @@ namespace cloud.charging.open.CSMS.Tests
             await StationsAtLocations.Until(() => Provider.Get(payment)?.State == "cancelled", "the money held was never let go of");
             await StationsAtLocations.Until(() => DataTransfersOf("NotifyWebPaymentFailed").Length == 1,
                                             "the station was never told the payment failed");
+
+        }
+
+        #endregion
+
+        #region ATariffByHand_IsTheMessageOfItsOwnOfOCPP16()
+
+        /// <summary>
+        /// OCPP 1.6 has a ChangeTransactionTariff of its own here: the same
+        /// tariff as in OCPP 2.1, of its transaction of OCPP 1.6. A refusal is
+        /// said in the station's own words, its status info as OCPP 1.6 has
+        /// it; a yes holds from when it was said - the station of OCPP 1.6
+        /// sends no TransactionEvent to say when its meter read.
+        /// </summary>
+        [Test]
+        public async Task ATariffByHand_IsTheMessageOfItsOwnOfOCPP16()
+        {
+
+            using var phone = Phone();
+
+            var (session, _, _, _, transactionId) = await Charging16(phone);
+
+            var added = await StationsAtLocations.Of(CSMS).CommonAPI.AddTariff(
+                                  new V.Tariff(
+                                      CSMS.PartyId.CountryCode,
+                                      CSMS.PartyId.PartyId,
+                                      Tariff_Id.Parse("KULANZ"),
+                                      Currency.EUR,
+                                      [ new V.TariffElement(new V.PriceComponent(TariffDimension.ENERGY, 0.29m, 19m)) ],
+                                      V.TaxIncluded.Yes,
+                                      TariffType.AD_HOC_PAYMENT
+                                  )
+                              );
+
+            Assert.That(added.IsSuccess, Is.True, added.ErrorResponse);
+
+            var answer  = new JObject(
+                              new JProperty("status",      "Rejected"),
+                              new JProperty("statusInfo",  new JObject(
+                                  new JProperty("reasonCode",      "NoDisplay"),
+                                  new JProperty("additionalInfo",  "No display for prices")
+                              ))
+                          );
+            var along   = OnCall;
+
+            OnCall = (action, payload, n) => action == "ChangeTransactionTariff"
+                                                 ? [ new JArray(3, "{id}", answer.DeepClone()) ]
+                                                 : along(action, payload, n);
+
+            var refused = await CSMS.ChangeTransactionTariff("cs001", transactionId.ToString(), "KULANZ", "test");
+
+            answer  = new JObject(new JProperty("status", "Accepted"));
+
+            var taken   = await CSMS.ChangeTransactionTariff("cs001", transactionId.ToString(), "KULANZ", "test");
+            var asked   = CallsOf("ChangeTransactionTariff");
+            var charge  = CSMS.WebPaymentSessionById(session)!;
+
+            Assert.Multiple(() => {
+
+                Assert.That(refused.Taken,                                                          Is.False);
+                Assert.That(refused.Status,                                                         Is.EqualTo("Rejected"));
+                Assert.That(refused.Description,                                                    Does.EndWith(": NoDisplay. No display for prices."));
+
+                Assert.That(taken.Taken,                                                            Is.True, taken.Description);
+                Assert.That(asked,                                                                  Has.Length.EqualTo(2));
+                Assert.That(asked[1].Value<Int64>("transactionId"),                                 Is.EqualTo(transactionId));
+                Assert.That(asked[1]["tariff"]!.Value<String>("tariffId"),                          Does.StartWith("KULANZ@"));
+                Assert.That(asked[1]["tariff"]?["energy"]?["prices"]?[0]?.Value<Decimal>("priceKwh"), Is.EqualTo(Math.Round(0.29m / 1.19m, 6)).Within(0.0000001m));
+
+                Assert.That(charge.TariffChanges,                                                   Has.Count.EqualTo(1));
+                Assert.That(charge.TariffChanges[0].From,                                           Is.EqualTo(charge.TariffChanges[0].Accepted));
+
+            });
 
         }
 

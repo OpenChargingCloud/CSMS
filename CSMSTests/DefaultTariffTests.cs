@@ -391,6 +391,58 @@ namespace cloud.charging.open.CSMS.Tests
 
         #endregion
 
+        #region ATariffNotTaken_IsLoggedWithTheStationsOwnWords()
+
+        /// <summary>
+        /// A station that does not take the tariff says why: its reason code
+        /// and its own words (AdditionalInfo) are both in the log, as with a
+        /// tariff refused for a transaction.
+        /// </summary>
+        [Test]
+        public async Task ATariffNotTaken_IsLoggedWithTheStationsOwnWords()
+        {
+
+            var said = new System.Collections.Concurrent.ConcurrentQueue<String>();
+            void Heard(cloud.charging.open.protocols.WWCP.Node.Logging.LogEntry Entry) => said.Enqueue(Entry.Message);
+
+            TheStationGoesAlong();
+
+            var goesAlong = OnCall;
+            OnCall = (action, payload, n) => action == "SetDefaultTariff"
+                                                 ? [ new JArray(3, "{id}", new JObject(
+                                                         new JProperty("status",      "Rejected"),
+                                                         new JProperty("statusInfo",  new JObject(
+                                                             new JProperty("reasonCode",      "NoDisplay"),
+                                                             new JProperty("additionalInfo",  "EVSE 1 has no display for prices")
+                                                         ))
+                                                     )) ]
+                                                 : goesAlong!(action, payload, n);
+
+            CSMS.Log.OnLogged += Heard;
+
+            try
+            {
+
+                await AtTheLocation();
+                await WithAPrice();
+                await Given(1);
+
+                await StationsAtLocations.Until(() => said.Any(line => line.Contains("did not take the tariff")),
+                                                "the CSMS never logged the tariff not taken");
+
+                Assert.That(said.First(line => line.Contains("did not take the tariff")),
+                            Does.Match(@": Rejected: NoDisplay\. EVSE 1 has no display for prices\. The payment page shows the price all the same\.$"));
+
+            }
+            finally
+            {
+                CSMS.Log.OnLogged -= Heard;
+            }
+
+        }
+
+        #endregion
+
     }
 
     #endregion

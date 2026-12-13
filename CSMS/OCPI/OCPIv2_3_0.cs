@@ -1323,28 +1323,58 @@ namespace cloud.charging.open.CSMS.OCPI
 
             #region What it cost
 
-            V.Tariff? tariff = null;
+            var tariff    = TariffOfTheConnector(connector, start);
 
-            foreach (var tariffId in connector.TariffIds)
-                if (commonAPI.TryGetTariff(CSMS.PartyId, tariffId, out var candidate) &&
-                    (!candidate.Start.HasValue || candidate.Start.Value <= start) &&
-                    (!candidate.End.  HasValue || candidate.End.  Value >  start) &&
-                    candidate.TariffElements.Any())
-                {
-                    tariff = candidate;
-                    break;
-                }
+            // Each tariff the CSMS gave it while it ran, from when it held: a
+            // charging period of its own (ChangeTransactionTariff).
+            var tariffs   = new List<(DateTimeOffset From, V.Tariff Tariff)>();
+
+            if (tariff is not null)
+            {
+                tariffs.Add((start, tariff));
+                foreach (var change in Use.TariffChanges)
+                    if (change.From is DateTimeOffset from && change.Parsed is V.Tariff changed)
+                        tariffs.Add((from, changed));
+            }
 
             V.Price   totalCost;
             Currency  currency;
-            String?   remark = null;
+            String?   remark   = null;
+            var       periods  = new List<V.ChargingPeriod>();
 
             if (tariff is not null)
             {
 
                 var timeZone    = TimeZoneInfo.TryFindSystemTimeZoneById(location.TimeZone ?? "", out var zone) ? zone : TimeZoneInfo.Local;
                 var samples     = Use.Samples.Count > 0 ? Use.Samples : [ new ChargeSample(start, 0, null), new ChargeSample(end, energyWh, null) ];
-                var settlement  = WebPaymentSettlement.Settle(tariff, timeZone, start, end, samples);
+
+                // What its meter signed, where its document verified: the
+                // readings a change of the tariff is cut at.
+                var signed      = Use.SignedMeterData is String document
+                                      ? CSMS.SignedReadingsOf(document, Use.MeterPublicKey)
+                                      : [];
+
+                var settlement  = WebPaymentSettlement.Settle(tariffs, timeZone, start, end, samples.Concat(signed));
+
+                // A charging period for each tariff, from the reading at its
+                // change, in the order they held: the tariff it started under
+                // first, the others by when they held - as settled.
+                var ordered     = tariffs.Take(1).Concat(tariffs.Skip(1).OrderBy(entry => entry.From)).ToArray();
+
+                var settled     = settlement.Tariffs ?? [];
+
+                for (var i = 0; i < settled.Count && i < ordered.Length; i++)
+                    periods.Add(V.ChargingPeriod.Create(
+                                    settled[i].From,
+                                    [
+                                        CDRDimension.ENERGY(WattHour.FromWh(settled[i].EnergyWh)),
+                                        CDRDimension.Create(CDRDimensionType.TIME, Math.Round((Decimal) settled[i].Duration.TotalHours, 4))
+                                    ],
+                                    ordered[i].Tariff.Id
+                                ));
+
+                if (settlement.BillingErrors.Count > 0)
+                    remark      = "A change of the tariff without a reading the meter signed at it: billed at the lower price.";
 
                 totalCost       = new V.Price(
                                       settlement.Net,
@@ -1397,21 +1427,25 @@ namespace cloud.charging.open.CSMS.OCPI
                                                  State:       location.State
                                              ),
                           Currency:          currency,
-                          ChargingPeriods:   [
-                                                 V.ChargingPeriod.Create(
-                                                     start,
-                                                     [
-                                                         CDRDimension.ENERGY(WattHour.FromWh(energyWh)),
-                                                         CDRDimension.Create(CDRDimensionType.TIME, Math.Round((Decimal) (end - start).TotalHours, 4))
-                                                     ],
-                                                     tariff?.Id
-                                                 )
-                                             ],
+                          ChargingPeriods:   periods.Count > 0
+                                                 ? periods
+                                                 : [
+                                                       V.ChargingPeriod.Create(
+                                                           start,
+                                                           [
+                                                               CDRDimension.ENERGY(WattHour.FromWh(energyWh)),
+                                                               CDRDimension.Create(CDRDimensionType.TIME, Math.Round((Decimal) (end - start).TotalHours, 4))
+                                                           ],
+                                                           tariff?.Id
+                                                       )
+                                                   ],
                           TotalCosts:        totalCost,
                           TotalEnergy:       WattHour.FromWh(energyWh),
                           TotalTime:         end - start,
 
-                          Tariffs:           tariff is not null ? [ tariff ] : null,
+                          Tariffs:           tariffs.Count > 0
+                                                 ? tariffs.Select(entry => entry.Tariff).DistinctBy(DefaultTariff.IdOf).ToArray()
+                                                 : null,
                           Remark:            remark,
 
                           Created:           now,
@@ -1423,6 +1457,67 @@ namespace cloud.charging.open.CSMS.OCPI
             Why  = null;
 
             return true;
+
+        }
+
+        #endregion
+
+        #region (internal) TariffOfTheConnector(Connector, At) / TicketTariffAt(Use, At)
+
+        /// <summary>
+        /// The tariff a connector names that holds at the given moment and
+        /// prices something: the first of them.
+        /// </summary>
+        internal V.Tariff? TariffOfTheConnector(V.Connector     Connector,
+                                                DateTimeOffset  At)
+        {
+
+            foreach (var tariffId in Connector.TariffIds)
+                if (commonAPI.TryGetTariff(CSMS.PartyId, tariffId, out var candidate) &&
+                    (!candidate.Start.HasValue || candidate.Start.Value <= At) &&
+                    (!candidate.End.  HasValue || candidate.End.  Value >  At) &&
+                    candidate.TariffElements.Any())
+                {
+                    return candidate;
+                }
+
+            return null;
+
+        }
+
+        /// <summary>
+        /// The tariff the connector of a use of a ticket names at the given
+        /// moment, and the time zone of its location: what it was charged by
+        /// at its start - or would be now. No tariff where the station stands
+        /// at no location, or the EVSE or connector is not known there.
+        /// </summary>
+        internal (V.Tariff? Tariff, TimeZoneInfo TimeZone) TicketTariffAt(TicketUse       Use,
+                                                                          DateTimeOffset  At)
+        {
+
+            if (Use.EVSEId is not UInt16 evseId ||
+                !NetworkingNode_Id.TryParse(Use.Station, out var station))
+                return (null, TimeZoneInfo.Utc);
+
+            foreach (var locationId in stations.LocationsOf(station))
+                if (commonAPI.TryGetLocation(CSMS.PartyId, locationId, out var location))
+                {
+
+                    var timeZone = TimeZoneInfo.TryFindSystemTimeZoneById(location.TimeZone ?? "", out var zone) ? zone : TimeZoneInfo.Local;
+
+                    if (!EVSE_UId.TryParse(EVSEUIdOf(station, evseId), out var uid) ||
+                        !location.TryGetEVSE(uid, out var evse))
+                        return (null, timeZone);
+
+                    var connector = evse.TryGetConnector(Connector_Id.Parse((Use.ConnectorId ?? 1).ToString()), out var named)
+                                        ? named
+                                        : evse.Connectors.FirstOrDefault();
+
+                    return (connector is null ? null : TariffOfTheConnector(connector, At), timeZone);
+
+                }
+
+            return (null, TimeZoneInfo.Utc);
 
         }
 

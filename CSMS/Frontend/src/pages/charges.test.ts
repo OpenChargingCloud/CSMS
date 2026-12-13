@@ -22,6 +22,7 @@ const aCharge: ChargeUnderWay = {
     station:        'cs001',
     evseId:         1,
     transactionId:  'T-1',
+    paidBy:         'page',
     state:          'charging',
     started:        '2026-12-11T10:00:00Z',
     energyKWh:      4.2,
@@ -38,7 +39,8 @@ const aCharge: ChargeUnderWay = {
 function aCSMS(): ChargesUnderWay {
     return {
         charges:  [ { ...aCharge },
-                    { ...aCharge, station: 'cs016', transactionId: 'T-16', ocppVersion: '1.6', canChange: false } ],
+                    { ...aCharge, station: 'cs016', transactionId: 'T-16', ocppVersion: '1.6', connected: false, canChange: false },
+                    { ...aCharge, station: 'cs002', transactionId: 'T-2',  paidBy: 'ticket' } ],
         tariffs:  [ { id: 'ADHOC',   version: 'ADHOC@1765000000',  currency: 'EUR', adHoc: true,  prices: '0.49 EUR/kWh' },
                     { id: 'KULANZ',  version: 'KULANZ@1765000100', currency: 'EUR', adHoc: true,  prices: '0.29 EUR/kWh' },
                     { id: 'DOLLARS', version: 'DOLLARS@1765000200', currency: 'USD', adHoc: true, prices: '0.39 USD/kWh' } ]
@@ -132,8 +134,8 @@ describe('the charges under way', () => {
 
         const old = root.querySelector('#charges tr[data-station="cs016"] .charge-change') as HTMLButtonElement;
 
-        assert.ok(old.disabled, 'a station of OCPP 1.6 is offered a tariff');
-        assert.match(old.title, /OCPP 1\.6/);
+        assert.ok(old.disabled, 'a station that is not connected is offered a tariff');
+        assert.match(old.title, /not connected/);
 
         const yes = window.confirm;
 
@@ -162,6 +164,18 @@ describe('the charges under way', () => {
         assert.equal(root.querySelector('.charge-change'), null);
         assert.equal(root.querySelector('.charge-tariff'), null);
         assert.match(root.textContent!, /may look at the charges under way but not give one another tariff/);
+
+    });
+
+    it('says which charges were started with a charging ticket', async () => {
+
+        held = aCSMS();
+
+        const root = await open(chargesPage, '/charges', [ 'stations:read' ],
+                                csms, root => root.querySelector('#charges tr[data-station="cs002"]') !== null);
+
+        assert.match(root.querySelector('#charges tr[data-station="cs002"]')!.textContent!, /ticket/);
+        assert.doesNotMatch(root.querySelector('#charges tr[data-station="cs001"]')!.textContent!, /ticket/);
 
     });
 

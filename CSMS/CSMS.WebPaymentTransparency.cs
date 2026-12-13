@@ -75,7 +75,7 @@ namespace cloud.charging.open.CSMS
     public partial class CSMS
     {
 
-        #region (private static) KeepSigned(Session, MeterValues)
+        #region (private static) KeepSigned(Charge, MeterValues)
 
         /// <summary>
         /// The signed document of the meter, where a TransactionEvent of OCPP
@@ -86,22 +86,25 @@ namespace cloud.charging.open.CSMS
         private static void KeepSigned(WebPaymentSession                  Session,
                                        IEnumerable<OCPPv2_1.MeterValue>?  MeterValues)
         {
-
-            foreach (var signed in (MeterValues ?? []).SelectMany(meterValue => meterValue.SampledValues).
-                                                       Select    (sampled    => sampled.SignedMeterValue).
-                                                       OfType<OCPPv2_1.SignedMeterValue>())
+            if (SignedOf(MeterValues) is (String document, var key))
             {
-                if (OCMFOf(signed.SignedMeterData) is String document)
-                {
-
-                    Session.SignedMeterData = document;
-
-                    if (!String.IsNullOrWhiteSpace(signed.PublicKey))
-                        Session.MeterPublicKey = signed.PublicKey.Trim();
-
-                }
+                Session.SignedMeterData = document;
+                if (key is not null) Session.MeterPublicKey = key;
             }
+        }
 
+        /// <summary>
+        /// The signed document of the meter of a transaction started with a
+        /// charging ticket, as of a charge paid for on the page.
+        /// </summary>
+        private static void KeepSigned(ChargingTickets.TicketUse           Use,
+                                       IEnumerable<OCPPv2_1.MeterValue>?  MeterValues)
+        {
+            if (SignedOf(MeterValues) is (String document, var key))
+            {
+                Use.SignedMeterData = document;
+                if (key is not null) Use.MeterPublicKey = key;
+            }
         }
 
         /// <summary>
@@ -112,15 +115,51 @@ namespace cloud.charging.open.CSMS
         private static void KeepSigned(WebPaymentSession                  Session,
                                        IEnumerable<OCPPv1_6.MeterValue>?  MeterValues)
         {
+            if (SignedOf(MeterValues) is String document)
+                Session.SignedMeterData = document;
+        }
 
-            foreach (var sampled in (MeterValues ?? []).SelectMany(meterValue => meterValue.SampledValues))
-                if (sampled.Format == OCPPv1_6.ValueFormats.SignedData &&
-                    OCMFOf(sampled.Value) is String document)
-                {
-                    Session.SignedMeterData = document;
-                }
+        /// <summary>
+        /// The signed document of the meter of a transaction of OCPP 1.6
+        /// started with a charging ticket.
+        /// </summary>
+        private static void KeepSigned(ChargingTickets.TicketUse           Use,
+                                       IEnumerable<OCPPv1_6.MeterValue>?  MeterValues)
+        {
+            if (SignedOf(MeterValues) is String document)
+                Use.SignedMeterData = document;
+        }
+
+        /// <summary>
+        /// The last signed document of OCPP 2.1 meter values, with its public
+        /// key, where one was sent.
+        /// </summary>
+        private static (String Document, String? PublicKey)? SignedOf(IEnumerable<OCPPv2_1.MeterValue>? MeterValues)
+        {
+
+            (String, String?)? last = null;
+
+            foreach (var signed in (MeterValues ?? []).SelectMany(meterValue => meterValue.SampledValues).
+                                                       Select    (sampled    => sampled.SignedMeterValue).
+                                                       OfType<OCPPv2_1.SignedMeterValue>())
+            {
+                if (OCMFOf(signed.SignedMeterData) is String document)
+                    last = (document, String.IsNullOrWhiteSpace(signed.PublicKey) ? last?.Item2 : signed.PublicKey.Trim());
+            }
+
+            return last;
 
         }
+
+        /// <summary>
+        /// The last signed document of OCPP 1.6 meter values.
+        /// </summary>
+        private static String? SignedOf(IEnumerable<OCPPv1_6.MeterValue>? MeterValues)
+
+            => (MeterValues ?? []).SelectMany(meterValue => meterValue.SampledValues).
+                                   Where     (sampled    => sampled.Format == OCPPv1_6.ValueFormats.SignedData).
+                                   Select    (sampled    => OCMFOf(sampled.Value)).
+                                   LastOrDefault(document => document is not null);
 
         #endregion
 
@@ -219,6 +258,55 @@ namespace cloud.charging.open.CSMS
 
         #endregion
 
+        #region (internal static) PayloadOf(Document)
+
+        /// <summary>
+        /// The payload of an OCMF document, "OCMF|{payload}|{signature}": read
+        /// by the depth of its braces, not split at the bars - the tariff
+        /// text of a charge whose tariff changed (OCMF "TT") holds the tariffs
+        /// of its periods, separated by a bar. Null where there is none.
+        /// </summary>
+        internal static String? PayloadOf(String Document)
+        {
+
+            var start = Document.IndexOf('{');
+
+            if (start < 0)
+                return null;
+
+            var depth     = 0;
+            var inString  = false;
+
+            for (var i = start; i < Document.Length; i++)
+            {
+
+                var c = Document[i];
+
+                if (inString)
+                {
+                    if      (c == '\\') i++;
+                    else if (c == '"')  inString = false;
+                    continue;
+                }
+
+                switch (c)
+                {
+                    case '"': inString = true; break;
+                    case '{': depth++;         break;
+                    case '}':
+                        if (--depth == 0)
+                            return Document[start..(i + 1)];
+                        break;
+                }
+
+            }
+
+            return null;
+
+        }
+
+        #endregion
+
         #region (internal static) SignedReadingsOf(Document, PublicKey)
 
         /// <summary>
@@ -237,9 +325,8 @@ namespace cloud.charging.open.CSMS
             try
             {
 
-                var parts     = Document.Split('|');
-
-                if (parts.Length < 3 || JObject.Parse(parts[1])["RD"] is not JArray readings)
+                if (PayloadOf(Document) is not String payload ||
+                    JObject.Parse(payload)["RD"] is not JArray readings)
                     return [];
 
                 var result    = new List<WebPayments.ChargeSample>();

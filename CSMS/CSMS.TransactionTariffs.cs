@@ -24,11 +24,14 @@ using Newtonsoft.Json.Linq;
 using cloud.charging.open.protocols.OCPI;
 using cloud.charging.open.protocols.WWCP.NetworkingNode;
 
+using cloud.charging.open.CSMS.ChargingTickets;
 using cloud.charging.open.CSMS.Configuration;
 using cloud.charging.open.CSMS.OCPI;
 using cloud.charging.open.CSMS.WebPayments;
 
 using V              = cloud.charging.open.protocols.OCPIv2_3_0;
+using OCPPv1_6       = cloud.charging.open.protocols.OCPPv1_6;
+using OCPPv1_6_CS    = cloud.charging.open.protocols.OCPPv1_6.CS;
 using OCPPv2_1       = cloud.charging.open.protocols.OCPPv2_1;
 using OCPPv2_1_CSMS  = cloud.charging.open.protocols.OCPPv2_1.CSMS;
 using OCPPResultCode = cloud.charging.open.protocols.OCPP.ResultCode;
@@ -42,7 +45,7 @@ namespace cloud.charging.open.CSMS
     /// What came of giving a charge another tariff.
     /// </summary>
     /// <param name="Taken">Whether the station took it: the charge is settled by it from the change on.</param>
-    /// <param name="Status">Accepted, or why not: the station's TariffChangeStatus, or Unchanged, AlreadyAsked, NotCharging, NotOCPP21, NotConnected, OtherCurrency, OtherTaxes, NoAnswer, UnknownTariff.</param>
+    /// <param name="Status">Accepted, or why not: the station's TariffChangeStatus, or Unchanged, AlreadyAsked, NotCharging, NotConnected, OtherCurrency, OtherTaxes, NoAnswer, UnknownTariff.</param>
     /// <param name="Description">What it means, in words.</param>
     public sealed record TransactionTariffChange(Boolean  Taken,
                                                  String   Status,
@@ -123,15 +126,48 @@ namespace cloud.charging.open.CSMS
         internal async Task<TransactionTariffChange[]> CheaperForTheChargesUnderWay()
         {
 
-            if (webPayments.Enabled != true)
-                return [];
+            WebPaymentSession[] underWay = [];
 
-            WebPaymentSession[] underWay;
+            if (webPayments.Enabled == true)
+                lock (payLock)
+                    underWay = paySessions.Values.Where(session => session.State == WebPaymentState.Charging &&
+                                                                   session.TransactionId is not null).
+                                                  ToArray();
 
-            lock (payLock)
-                underWay = paySessions.Values.Where(session => session.State == WebPaymentState.Charging &&
-                                                               session.TransactionId is not null).
-                                              ToArray();
+            TicketUse[] ticketsUnderWay;
+
+            lock (ticketLock)
+                ticketsUnderWay = ticketUses.Values.Where(use => use.Ended is null && IsATicket(use)).ToArray();
+
+            // A charge started with a charging ticket: the tariff its connector
+            // names now against the one it is under.
+            var askedForTickets = await Task.WhenAll(ticketsUnderWay.Select(async use => {
+
+                try
+                {
+
+                    V.Tariff? tariffOfTheCharge;
+
+                    lock (ticketLock)
+                        tariffOfTheCharge = TariffOf(use);
+
+                    if (TicketTariffOf(use, TimeProvider.GetUtcNow()).Tariff is not V.Tariff tariffNow ||
+                        tariffOfTheCharge is null                                                   ||
+                        !CheaperTariff.IsCheaper(tariffNow, tariffOfTheCharge))
+                    {
+                        return null;
+                    }
+
+                    return await ChangeTransactionTariff(ChargeOf(use), tariffNow, "cheaper");
+
+                }
+                catch (Exception e)
+                {
+                    Log.Warning($"A cheaper tariff could not be given to the charge at the EVSE {use.EVSEId} of '{use.Station}': {e.Message}", "tickets", "tariffs", "ocpp");
+                    return null;
+                }
+
+            }));
 
             var asked = await Task.WhenAll(underWay.Select(async session => {
 
@@ -170,17 +206,74 @@ namespace cloud.charging.open.CSMS
 
             }));
 
-            return asked.OfType<TransactionTariffChange>().ToArray();
+            return asked.Concat(askedForTickets).OfType<TransactionTariffChange>().ToArray();
 
         }
+
+        #endregion
+
+        #region (private) TariffedCharge
+
+        /// <summary>
+        /// A charge under way that may be given another tariff: paid for on the
+        /// page, or started with a charging ticket - what changing its tariff
+        /// needs of either.
+        /// </summary>
+        /// <param name="Station">Its station.</param>
+        /// <param name="TransactionId">Its transaction, once the station numbered it.</param>
+        /// <param name="EVSEId">Its EVSE.</param>
+        /// <param name="Topic">The topic of the log: "webpayment" or "tickets".</param>
+        /// <param name="Changes">The tariffs it was given, asked or taken.</param>
+        /// <param name="TimeZone">The time zone of its location.</param>
+        /// <param name="Lock">The lock it is kept under.</param>
+        /// <param name="Runs">Whether it runs, asked under the lock.</param>
+        /// <param name="Tariff">The tariff it is under now, asked under the lock.</param>
+        /// <param name="Save">Write it to disk, under the lock.</param>
+        private sealed record TariffedCharge(String                        Station,
+                                             String?                       TransactionId,
+                                             UInt16?                       EVSEId,
+                                             String                        Topic,
+                                             List<WebPaymentTariffChange>  Changes,
+                                             TimeZoneInfo                  TimeZone,
+                                             Object                        Lock,
+                                             Func<Boolean>                 Runs,
+                                             Func<V.Tariff?>               Tariff,
+                                             Action                        Save);
+
+        private TariffedCharge ChargeOf(WebPaymentSession Session)
+
+            => new (Session.Station,
+                    Session.TransactionId,
+                    Session.EVSEId,
+                    "webpayment",
+                    Session.TariffChanges,
+                    Session.TimeZoneOrUTC,
+                    payLock,
+                    () => Session.State == WebPaymentState.Charging && Session.TransactionId is not null,
+                    () => TariffOf(Session),
+                    SaveWebPayments);
+
+        private TariffedCharge ChargeOf(TicketUse Use)
+
+            => new (Use.Station,
+                    Use.TransactionId,
+                    Use.EVSEId,
+                    "tickets",
+                    Use.TariffChanges,
+                    TicketTariffOf(Use, Use.Started).TimeZone,
+                    ticketLock,
+                    () => Use.Ended is null && IsATicket(Use),
+                    () => TariffOf(Use),
+                    SaveTicketUses);
 
         #endregion
 
         #region (internal) ChangeTransactionTariff(Station, TransactionId, TariffId, By)
 
         /// <summary>
-        /// Give the charge paid for on the page that runs as the given
-        /// transaction of the station the given tariff of OCPI - by hand.
+        /// Give the charge that runs as the given transaction of the station -
+        /// paid for on the page, or started with a charging ticket - the given
+        /// tariff of OCPI, by hand.
         /// </summary>
         /// <param name="Station">The station.</param>
         /// <param name="TransactionId">The transaction of the charge at it.</param>
@@ -192,14 +285,20 @@ namespace cloud.charging.open.CSMS
                                                                        String  By)
         {
 
-            WebPaymentSession? session;
+            TariffedCharge? charge = null;
 
             lock (payLock)
-                session = paySessions.Values.FirstOrDefault(candidate => candidate.Station       == Station &&
-                                                                         candidate.TransactionId == TransactionId);
+                if (paySessions.Values.FirstOrDefault(candidate => candidate.Station       == Station &&
+                                                                   candidate.TransactionId == TransactionId) is WebPaymentSession session)
+                    charge = ChargeOf(session);
 
-            if (session is null)
-                return Task.FromResult(new TransactionTariffChange(false, "NotCharging", $"No charge paid for on the page runs as the transaction '{TransactionId}' of '{Station}'."));
+            if (charge is null)
+                lock (ticketLock)
+                    if (ticketUses.TryGetValue(TicketUse.KeyOf(Station, TransactionId), out var use) && use.Ended is null)
+                        charge = ChargeOf(use);
+
+            if (charge is null)
+                return Task.FromResult(new TransactionTariffChange(false, "NotCharging", $"No charge paid for on the page or started with a charging ticket runs as the transaction '{TransactionId}' of '{Station}'."));
 
             if (OCPIVersions.OfType<OCPIv2_3_0>().FirstOrDefault() is not OCPIv2_3_0 version ||
                 !Tariff_Id.TryParse(TariffId, out var tariffId)                               ||
@@ -208,9 +307,9 @@ namespace cloud.charging.open.CSMS
                 return Task.FromResult(new TransactionTariffChange(false, "UnknownTariff", $"This CSMS has no tariff '{TariffId}' of OCPI 2.3.0."));
             }
 
-            Log.Notice($"'{By}' gives the charge of the transaction '{TransactionId}' of '{Station}' the tariff '{DefaultTariff.IdOf(tariff)}'.", "webpayment", "tariffs", "ocpp", "web");
+            Log.Notice($"'{By}' gives the charge of the transaction '{TransactionId}' of '{Station}' the tariff '{DefaultTariff.IdOf(tariff)}'.", charge.Topic, "tariffs", "ocpp", "web");
 
-            return ChangeTransactionTariff(session, tariff, "operator");
+            return ChangeTransactionTariff(charge, tariff, "operator");
 
         }
 
@@ -224,40 +323,57 @@ namespace cloud.charging.open.CSMS
         /// <param name="Session">Its payment session.</param>
         /// <param name="Tariff">The tariff of OCPI.</param>
         /// <param name="Why">"operator" or "cheaper".</param>
-        internal async Task<TransactionTariffChange> ChangeTransactionTariff(WebPaymentSession  Session,
-                                                                            V.Tariff           Tariff,
-                                                                            String             Why)
+        internal Task<TransactionTariffChange> ChangeTransactionTariff(WebPaymentSession  Session,
+                                                                      V.Tariff           Tariff,
+                                                                      String             Why)
+
+            => ChangeTransactionTariff(ChargeOf(Session), Tariff, Why);
+
+        #endregion
+
+        #region (private) ChangeTransactionTariff(Charge, Tariff, Why)
+
+        /// <summary>
+        /// Give a charge under way another tariff while it runs: the station is
+        /// asked with a ChangeTransactionTariff, and from when its meter read at
+        /// the change, the tariff holds.
+        /// </summary>
+        /// <param name="Charge">The charge.</param>
+        /// <param name="Tariff">The tariff of OCPI.</param>
+        /// <param name="Why">"operator" or "cheaper".</param>
+        private async Task<TransactionTariffChange> ChangeTransactionTariff(TariffedCharge  Charge,
+                                                                           V.Tariff        Tariff,
+                                                                           String          Why)
         {
 
             var tariffId  = DefaultTariff.IdOf(Tariff);
             var now       = TimeProvider.GetUtcNow();
 
-            if (!NetworkingNode_Id.TryParse(Session.Station, out var station))
-                return new (false, "NotConnected", $"'{Session.Station}' is no station.");
+            if (!NetworkingNode_Id.TryParse(Charge.Station, out var station))
+                return new (false, "NotConnected", $"'{Charge.Station}' is no station.");
 
-            if (SpeaksOCPP16(station))
-                return new (false, "NotOCPP21", $"'{Session.Station}' speaks OCPP 1.6, which has no ChangeTransactionTariff.");
+            var ocpp16 = SpeaksOCPP16(station);
 
-            if (!IsConnected(Session.Station))
-                return new (false, "NotConnected", $"'{Session.Station}' is not connected.");
+            if (!IsConnected(Charge.Station))
+                return new (false, "NotConnected", $"'{Charge.Station}' is not connected.");
 
             WebPaymentTariffChange change;
 
-            lock (payLock)
+            lock (Charge.Lock)
             {
 
-                if (Session.State != WebPaymentState.Charging || Session.TransactionId is null)
-                    return new (false, "NotCharging", $"The charge at the EVSE {Session.EVSEId} of '{Session.Station}' does not run.");
+                if (!Charge.Runs() || Charge.TransactionId is null)
+                    return new (false, "NotCharging", $"The charge at the EVSE {Charge.EVSEId} of '{Charge.Station}' does not run.");
 
-                if (TariffOf(Session) is not V.Tariff tariffOfTheCharge)
-                    return new (false, "NotCharging", $"The charge at the EVSE {Session.EVSEId} of '{Session.Station}' was paid for without a tariff of OCPI to change.");
+                if (Charge.Tariff() is not V.Tariff tariffOfTheCharge)
+                    return new (false, "NotCharging", $"The charge at the EVSE {Charge.EVSEId} of '{Charge.Station}' runs without a tariff of OCPI to change.");
 
                 if (DefaultTariff.IdOf(tariffOfTheCharge) == tariffId)
-                    return new (false, "Unchanged", $"The charge at the EVSE {Session.EVSEId} of '{Session.Station}' is under the tariff '{tariffId}' already.");
+                    return new (false, "Unchanged", $"The charge at the EVSE {Charge.EVSEId} of '{Charge.Station}' is under the tariff '{tariffId}' already.");
 
                 // Asked already, and not answered yet: once is enough.
-                if (Session.TariffChanges.Any(asked => asked.TariffId == tariffId && asked.Accepted is null))
-                    return new (false, "AlreadyAsked", $"The station of the charge at the EVSE {Session.EVSEId} of '{Session.Station}' is being asked to take the tariff '{tariffId}' already.");
+                if (Charge.Changes.Any(asked => asked.TariffId == tariffId && asked.Accepted is null))
+                    return new (false, "AlreadyAsked", $"The station of the charge at the EVSE {Charge.EVSEId} of '{Charge.Station}' is being asked to take the tariff '{tariffId}' already.");
 
                 if (Tariff.Currency != tariffOfTheCharge.Currency)
                     return new (false, "OtherCurrency", $"The tariff '{tariffId}' is in {Tariff.Currency.ISOCode}, the charge in {tariffOfTheCharge.Currency.ISOCode}.");
@@ -268,11 +384,11 @@ namespace cloud.charging.open.CSMS
                 change = new WebPaymentTariffChange(now,
                                                     Why,
                                                     Tariff.ToJSON(),
-                                                    AdHocTariff.ToJSON(Tariff, Session.TimeZoneOrUTC, now),
+                                                    AdHocTariff.ToJSON(Tariff, Charge.TimeZone, now),
                                                     tariffId);
 
                 // Asked before the station may say it changed.
-                Session.TariffChanges.Add(change);
+                Charge.Changes.Add(change);
 
             }
 
@@ -281,21 +397,48 @@ namespace cloud.charging.open.CSMS
             try
             {
 
-                var response = await csms01.OCPP.OUT.ChangeTransactionTariff(
-                                         new OCPPv2_1_CSMS.ChangeTransactionTariffRequest(
-                                             SourceRouting.To(station),
-                                             OCPPv2_1.Transaction_Id.Parse(Session.TransactionId!),
-                                             DefaultTariff.ToOCPP(Tariff),
-                                             RequestTimeout:  WebPaymentRequestTimeout,
-                                             NetworkPath:     FromThisCSMS
-                                         )
-                                     );
+                if (ocpp16)
+                {
 
-                outcome = response.Result.ResultCode != OCPPResultCode.OK
-                              ? new (false, "NoAnswer", WhyNot(response.Result))
-                              : response.Status == OCPPv2_1.TariffChangeStatus.Accepted
-                                    ? new (true, "Accepted", $"The station took the tariff '{tariffId}'.")
-                                    : new (false, response.Status.ToString(), $"The station did not take the tariff '{tariffId}'" + WhyRefused(response.StatusInfo));
+                    // OCPP 1.6 has it as a message of its own, the same as
+                    // that of OCPP 2.1 but for its status info.
+                    var response = await csms16.OCPP.OUT.ChangeTransactionTariff(
+                                             new OCPPv1_6_CS.ChangeTransactionTariffRequest(
+                                                 SourceRouting.To(station),
+                                                 OCPPv1_6.Transaction_Id.Parse(Charge.TransactionId!),
+                                                 DefaultTariff.ToOCPP16(Tariff),
+                                                 RequestTimeout:  WebPaymentRequestTimeout,
+                                                 NetworkPath:     FromThisCSMS
+                                             )
+                                         );
+
+                    outcome = response.Result.ResultCode != OCPPResultCode.OK
+                                  ? new (false, "NoAnswer", WhyNot(response.Result))
+                                  : response.Status == OCPPv1_6.TariffChangeStatus.Accepted
+                                        ? new (true, "Accepted", $"The station took the tariff '{tariffId}'.")
+                                        : new (false, response.Status.ToString(), $"The station did not take the tariff '{tariffId}'" + WhyRefused(response.StatusInfo?.ReasonCode, response.StatusInfo?.AdditionalInfo));
+
+                }
+                else
+                {
+
+                    var response = await csms01.OCPP.OUT.ChangeTransactionTariff(
+                                             new OCPPv2_1_CSMS.ChangeTransactionTariffRequest(
+                                                 SourceRouting.To(station),
+                                                 OCPPv2_1.Transaction_Id.Parse(Charge.TransactionId!),
+                                                 DefaultTariff.ToOCPP(Tariff),
+                                                 RequestTimeout:  WebPaymentRequestTimeout,
+                                                 NetworkPath:     FromThisCSMS
+                                             )
+                                         );
+
+                    outcome = response.Result.ResultCode != OCPPResultCode.OK
+                                  ? new (false, "NoAnswer", WhyNot(response.Result))
+                                  : response.Status == OCPPv2_1.TariffChangeStatus.Accepted
+                                        ? new (true, "Accepted", $"The station took the tariff '{tariffId}'.")
+                                        : new (false, response.Status.ToString(), $"The station did not take the tariff '{tariffId}'" + WhyRefused(response.StatusInfo));
+
+                }
 
             }
             catch (Exception e)
@@ -303,22 +446,22 @@ namespace cloud.charging.open.CSMS
                 outcome = new (false, "NoAnswer", "it could not be asked: " + e.Message);
             }
 
-            lock (payLock)
+            lock (Charge.Lock)
             {
 
                 if (outcome.Taken)
                     change.Accepted = TimeProvider.GetUtcNow();
                 else
-                    Session.TariffChanges.Remove(change);
+                    Charge.Changes.Remove(change);
 
-                SaveWebPayments();
+                Charge.Save();
 
             }
 
             if (outcome.Taken)
-                Log.Info  ($"The charge at the EVSE {Session.EVSEId} of '{Session.Station}' is under the tariff '{tariffId}' from now on ({Why}).", "webpayment", "tariffs", "ocpp");
+                Log.Info  ($"The charge at the EVSE {Charge.EVSEId} of '{Charge.Station}' is under the tariff '{tariffId}' from now on ({Why}).", Charge.Topic, "tariffs", "ocpp");
             else
-                Log.Notice($"The charge at the EVSE {Session.EVSEId} of '{Session.Station}' keeps its tariff: {outcome.Status} - {outcome.Description}", "webpayment", "tariffs", "ocpp");
+                Log.Notice($"The charge at the EVSE {Charge.EVSEId} of '{Charge.Station}' keeps its tariff: {outcome.Status} - {outcome.Description}", Charge.Topic, "tariffs", "ocpp");
 
             return outcome;
 
@@ -333,10 +476,18 @@ namespace cloud.charging.open.CSMS
         /// code of the station and its own words, as far as it gave them.
         /// </summary>
         private static String WhyRefused(OCPPv2_1.StatusInfo? StatusInfo)
+
+            => WhyRefused(StatusInfo?.ReasonCode, StatusInfo?.AdditionalInfo);
+
+        /// <summary>
+        /// The end of the sentence saying a tariff was not taken, of a reason
+        /// code and the station's own words - as OCPP 1.6 has them too.
+        /// </summary>
+        private static String WhyRefused(String? ReasonCode, String? AdditionalInfo)
         {
 
-            var reason = StatusInfo?.ReasonCode?.Trim();
-            var words  = StatusInfo?.AdditionalInfo?.Trim();
+            var reason = ReasonCode?.Trim();
+            var words  = AdditionalInfo?.Trim();
 
             var end    = String.IsNullOrEmpty(reason) ? "." : $": {reason}.";
 
@@ -379,6 +530,7 @@ namespace cloud.charging.open.CSMS
                     var connected  = IsConnected(session.Station);
 
                     var json = new JObject(
+                                   new JProperty("paidBy",         "page"),
                                    new JProperty("station",        session.Station),
                                    new JProperty("evseId",         session.EVSEId),
                                    new JProperty("transactionId",  session.TransactionId),
@@ -391,20 +543,7 @@ namespace cloud.charging.open.CSMS
                                    new JProperty("tariffVersion",  tariff is null ? null : DefaultTariff.IdOf(tariff)),
                                    new JProperty("ocppVersion",    ocpp16 ? "1.6" : "2.1"),
                                    new JProperty("connected",      connected),
-                                   new JProperty("changes",        new JArray(session.TariffChanges.Select(change => {
-
-                                       var entry = new JObject(
-                                                       new JProperty("asked",     change.Asked.ToString("o")),
-                                                       new JProperty("why",       change.Why),
-                                                       new JProperty("tariffId",  change.TariffId)
-                                                   );
-
-                                       if (change.Accepted is DateTimeOffset accepted) entry.Add("accepted", accepted.ToString("o"));
-                                       if (change.ReadAt   is DateTimeOffset readAt)   entry.Add("readAt",   readAt.  ToString("o"));
-
-                                       return entry;
-
-                                   })))
+                                   new JProperty("changes",        ChangesJSON(session.TariffChanges))
                                );
 
                     // Whether it can be given another tariff at all - which
@@ -412,10 +551,44 @@ namespace cloud.charging.open.CSMS
                     json.Add("canChange", session.State == WebPaymentState.Charging &&
                                           session.TransactionId is not null         &&
                                           tariff is not null                        &&
-                                          !ocpp16                                   &&
                                           connected);
 
                     charges.Add(json);
+
+                }
+
+            }
+
+            // The charges started with a charging ticket, as the EMSP pays.
+            lock (ticketLock)
+            {
+
+                foreach (var use in ticketUses.Values.Where(use => use.Ended is null && IsATicket(use)).
+                                                     OrderBy(use => use.Started))
+                {
+
+                    var tariff      = TariffOf(use);
+                    var ocpp16      = NetworkingNode_Id.TryParse(use.Station, out var station) && SpeaksOCPP16(station);
+                    var connected   = IsConnected(use.Station);
+                    var settlement  = TicketSettlementOf(use, now);
+
+                    charges.Add(new JObject(
+                                    new JProperty("paidBy",         "ticket"),
+                                    new JProperty("station",        use.Station),
+                                    new JProperty("evseId",         use.EVSEId),
+                                    new JProperty("transactionId",  use.TransactionId),
+                                    new JProperty("state",          "charging"),
+                                    new JProperty("started",        use.Started.ToString("o")),
+                                    new JProperty("energyKWh",      Math.Round(use.EnergyWh / 1000m, 3)),
+                                    new JProperty("costSoFar",      settlement?.Gross ?? 0m),
+                                    new JProperty("currency",       tariff?.Currency.ISOCode),
+                                    new JProperty("tariffId",       tariff?.Id.ToString()),
+                                    new JProperty("tariffVersion",  tariff is null ? null : DefaultTariff.IdOf(tariff)),
+                                    new JProperty("ocppVersion",    ocpp16 ? "1.6" : "2.1"),
+                                    new JProperty("connected",      connected),
+                                    new JProperty("changes",        ChangesJSON(use.TariffChanges)),
+                                    new JProperty("canChange",      tariff is not null && connected)
+                                ));
 
                 }
 
@@ -442,6 +615,55 @@ namespace cloud.charging.open.CSMS
         }
 
         /// <summary>
+        /// The tariffs a charge was given, asked or taken, as the page shows them.
+        /// </summary>
+        private static JArray ChangesJSON(IEnumerable<WebPaymentTariffChange> Changes)
+
+            => new (Changes.Select(change => {
+
+                   var entry = new JObject(
+                                   new JProperty("asked",     change.Asked.ToString("o")),
+                                   new JProperty("why",       change.Why),
+                                   new JProperty("tariffId",  change.TariffId)
+                               );
+
+                   if (change.Accepted is DateTimeOffset accepted) entry.Add("accepted", accepted.ToString("o"));
+                   if (change.ReadAt   is DateTimeOffset readAt)   entry.Add("readAt",   readAt.  ToString("o"));
+
+                   return entry;
+
+               }));
+
+        /// <summary>
+        /// What a charge started with a charging ticket cost up to the given
+        /// moment, by each tariff it was under from the reading at its change
+        /// - as its charge detail record will say. Null without a tariff.
+        /// Called under the lock.
+        /// </summary>
+        private Settlement? TicketSettlementOf(TicketUse       Use,
+                                               DateTimeOffset  Until)
+        {
+
+            var (tariff, timeZone) = TicketTariffOf(Use, Use.Started);
+
+            if (tariff is null)
+                return null;
+
+            var tariffs = new List<(DateTimeOffset From, V.Tariff Tariff)> { (Use.Started, tariff) };
+
+            foreach (var change in Use.TariffChanges)
+                if (change.From is DateTimeOffset from && change.Parsed is V.Tariff changed)
+                    tariffs.Add((from, changed));
+
+            var signed  = Use.SignedMeterData is String document
+                              ? SignedReadingsOf(document, Use.MeterPublicKey)
+                              : [];
+
+            return WebPaymentSettlement.Settle(tariffs, timeZone, Use.Started, Use.Ended ?? Until, Use.Samples.Concat(signed));
+
+        }
+
+        /// <summary>
         /// The prices of a tariff in a few words, element by element: "0.49
         /// EUR/kWh, 1.20 EUR/h; 0.39 EUR/kWh".
         /// </summary>
@@ -458,13 +680,15 @@ namespace cloud.charging.open.CSMS
 
         #endregion
 
-        #region (private) TariffChangedAt(Session, Request)
+        #region (private) TariffChangedAt(Changes, Request)
 
         /// <summary>
         /// The station says its meter read at the change to a tariff it was
-        /// given: from then on the tariff holds. Called under the lock.
+        /// given: from then on the tariff holds - of a charge paid for on the
+        /// page, or of one started with a charging ticket. Called under the
+        /// lock.
         /// </summary>
-        private static void TariffChangedAt(WebPaymentSession                     Session,
+        private static void TariffChangedAt(List<WebPaymentTariffChange>          Changes,
                                             OCPPv2_1.CS.TransactionEventRequest   Request)
         {
 
@@ -474,7 +698,7 @@ namespace cloud.charging.open.CSMS
                 return;
             }
 
-            var change = Session.TariffChanges.LastOrDefault(candidate => candidate.TariffId == tariffId.ToString() &&
+            var change = Changes.LastOrDefault(candidate => candidate.TariffId == tariffId.ToString() &&
                                                                           candidate.ReadAt is null);
 
             if (change is not null)
@@ -495,6 +719,31 @@ namespace cloud.charging.open.CSMS
             => Session.TariffOCPINow is JObject json && V.Tariff.TryParse(json, out var tariff, out _)
                    ? tariff
                    : null;
+
+        #endregion
+
+        #region (private) TariffOf(Use) / TicketTariffOf(Use, At)
+
+        /// <summary>
+        /// The tariff of OCPI a charge started with a charging ticket is under
+        /// now: the last the station took while it ran, or else the one its
+        /// connector named at its start. Null where there is none.
+        /// </summary>
+        private V.Tariff? TariffOf(TicketUse Use)
+
+            => Use.TariffChanges.LastOrDefault(change => change.From.HasValue)?.Parsed ??
+               TicketTariffOf(Use, Use.Started).Tariff;
+
+        /// <summary>
+        /// The tariff the connector of a use of a ticket names at the given
+        /// moment, and the time zone of its location.
+        /// </summary>
+        private (V.Tariff? Tariff, TimeZoneInfo TimeZone) TicketTariffOf(TicketUse       Use,
+                                                                         DateTimeOffset  At)
+
+            => OCPIVersions.OfType<OCPIv2_3_0>().FirstOrDefault() is OCPIv2_3_0 version
+                   ? version.TicketTariffAt(Use, At)
+                   : (null, TimeZoneInfo.Utc);
 
         #endregion
 

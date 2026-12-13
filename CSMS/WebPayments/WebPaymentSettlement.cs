@@ -214,15 +214,20 @@ namespace cloud.charging.open.CSMS.WebPayments
     /// </summary>
     /// <param name="From">From when it held: the start, or the signed reading at the change - or the change itself, where the meter signed none at it.</param>
     /// <param name="Id">The tariff, as the station was given it: its id of OCPI and when it was last updated.</param>
+    /// <param name="EnergyWh">The energy charged while it held, in Wh: between the readings at its change and at the next - what a charging period of OCPI says.</param>
+    /// <param name="Duration">How long it held: up to the next change, or to the end.</param>
     public sealed record SettledTariff(DateTimeOffset  From,
-                                       String          Id)
+                                       String          Id,
+                                       Decimal         EnergyWh  = 0,
+                                       TimeSpan        Duration  = default)
     {
 
         public JObject ToJSON()
 
             => new (
-                   new JProperty("from",  From.ToString("o")),
-                   new JProperty("id",    Id)
+                   new JProperty("from",      From.ToString("o")),
+                   new JProperty("id",        Id),
+                   new JProperty("energyWh",  EnergyWh)
                );
 
     }
@@ -575,9 +580,21 @@ namespace cloud.charging.open.CSMS.WebPayments
                                                }).
                               ToArray(),
                        tariffs.Length > 1
-                           ? tariffs.Select((tariff, index) => new SettledTariff(from[index], DefaultTariff.IdOf(tariff))).ToArray()
+                           ? tariffs.Select((tariff, index) => {
+                                         var until = index + 1 < from.Length ? from[index + 1] : End;
+                                         return new SettledTariff(from[index],
+                                                                  DefaultTariff.IdOf(tariff),
+                                                                  Math.Max(0, EnergyAt(until) - EnergyAt(from[index])),
+                                                                  until > from[index] ? until - from[index] : TimeSpan.Zero);
+                                     }).ToArray()
                            : []
                    );
+
+
+            // The energy so far at a moment: that of the last reading at it or
+            // before it - at a change, the signed reading it is cut at.
+            Decimal EnergyAt(DateTimeOffset At)
+                => readings.LastOrDefault(reading => reading.At <= At)?.EnergyWh ?? 0;
 
 
             // The tariff that holds at a moment, and its price of the
