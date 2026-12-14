@@ -71,9 +71,11 @@ namespace cloud.charging.open.CSMS
     /// OCPP" (v1.0, 2025-02-10) has it: the value of the format SignedData is
     /// the SignedMeterValueType of OCPP 2.x as JSON, its publicKey
     /// "oca:base16:asn1:..." in base64 - taken in OCPP 2.1 as well, and a
-    /// plain OCMF document as before. A document sent without a key is
-    /// checked without one - "PublicKeyNotFound", which the transparency
-    /// software settles with the key on the meter's label.
+    /// plain OCMF document as before. For a document sent without a key the
+    /// station is asked for it before the charge is settled - see
+    /// CSMS.MeterKeys.cs. One it cannot say is checked without -
+    /// "PublicKeyNotFound", which the transparency software settles with the
+    /// key on the meter's label.
     /// </para>
     /// </remarks>
     public partial class CSMS

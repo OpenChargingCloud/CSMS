@@ -250,7 +250,8 @@ namespace cloud.charging.open.CSMS
             var station        = Request.NetworkPath.Source.ToString();
             var transactionId  = Request.TransactionId.ToString();
 
-            WebPaymentSession? ended = null;
+            WebPaymentSession? ended    = null;
+            WebPaymentSession? keyless  = null;
 
             lock (payLock)
             {
@@ -258,7 +259,8 @@ namespace cloud.charging.open.CSMS
                 var session = paySessions.Values.FirstOrDefault(candidate =>
                                   candidate.Station        == station        &&
                                   candidate.TransactionId  == transactionId  &&
-                                  candidate.State is WebPaymentState.Starting or WebPaymentState.Charging or WebPaymentState.Stopping);
+                                  candidate.State is WebPaymentState.Starting or WebPaymentState.Charging or WebPaymentState.Stopping &&
+                                  !endsAwaitingTheKey.Contains(candidate.Id));
 
                 if (session is null)
                     return Task.CompletedTask;
@@ -272,13 +274,28 @@ namespace cloud.charging.open.CSMS
 
                 KeepSigned(session, Request.TransactionData);
 
-                EndedAt(session, Request.StopTimestamp, Request.Reason?.ToString());
+                // Signed without its key: settled once it was asked for - see
+                // CSMS.MeterKeys.cs.
+                if (NeedsTheMetersKey(session))
+                {
+                    endsAwaitingTheKey.Add(session.Id);
+                    keyless = session;
+                }
 
-                ended = session;
+                else
+                {
+                    EndedAt(session, Request.StopTimestamp, Request.Reason?.ToString());
+                    ended = session;
+                }
 
                 SaveWebPayments();
 
             }
+
+            // Not awaited: the station's answer comes over the connection
+            // whose message is being handled here.
+            if (keyless is not null)
+                _ = Task.Run(() => EndWithTheMetersKey(keyless, Request.StopTimestamp, Request.Reason?.ToString(), OCPP16: true));
 
             return AfterwardsOf(null, ended);
 

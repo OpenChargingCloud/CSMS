@@ -636,6 +636,7 @@ namespace cloud.charging.open.CSMS
 
             WebPaymentSession? ended    = null;
             WebPaymentSession? tooMuch  = null;
+            WebPaymentSession? keyless  = null;
 
             lock (payLock)
             {
@@ -643,6 +644,7 @@ namespace cloud.charging.open.CSMS
                 var session = paySessions.Values.FirstOrDefault(candidate =>
                                   candidate.Station == station &&
                                   candidate.State is WebPaymentState.Starting or WebPaymentState.Charging or WebPaymentState.Stopping &&
+                                  !endsAwaitingTheKey.Contains(candidate.Id) &&
                                   (candidate.TransactionId == transactionId ||
                                    (remoteStartId.HasValue && candidate.RemoteStartId == remoteStartId.Value.Value)));
 
@@ -658,7 +660,15 @@ namespace cloud.charging.open.CSMS
 
                 TariffChangedAt(session.TariffChanges, Request);
 
-                if (ending)
+                // Signed without its key: settled once it was asked for - see
+                // CSMS.MeterKeys.cs.
+                if (ending && NeedsTheMetersKey(session))
+                {
+                    endsAwaitingTheKey.Add(session.Id);
+                    keyless = session;
+                }
+
+                else if (ending)
                 {
                     EndedAt(session, Request.Timestamp, Request.TransactionInfo.StoppedReason?.ToString());
                     ended = session;
@@ -670,6 +680,11 @@ namespace cloud.charging.open.CSMS
                 SaveWebPayments();
 
             }
+
+            // Not awaited: the station's answer comes over the connection
+            // whose message is being handled here.
+            if (keyless is not null)
+                _ = Task.Run(() => EndWithTheMetersKey(keyless, Request.Timestamp, Request.TransactionInfo.StoppedReason?.ToString(), OCPP16: false));
 
             return AfterwardsOf(tooMuch, ended);
 

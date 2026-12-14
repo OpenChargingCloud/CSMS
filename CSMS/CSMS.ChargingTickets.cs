@@ -424,8 +424,9 @@ namespace cloud.charging.open.CSMS
             var transactionId  = Request.TransactionInfo.Id.ToString();
             var key            = TicketUse.KeyOf(station, transactionId);
 
-            TicketUsedTwice?  twice  = null;
-            TicketUse?        ended  = null;
+            TicketUsedTwice?  twice    = null;
+            TicketUse?        ended    = null;
+            TicketUse?        keyless  = null;
 
             lock (ticketLock)
             {
@@ -516,7 +517,12 @@ namespace cloud.charging.open.CSMS
                     use.Ended          = Request.Timestamp;
                     use.StoppedReason  = Request.TransactionInfo.StoppedReason?.ToString();
 
-                    ended = use;
+                    // Signed without its key: its record made once it was
+                    // asked for - see CSMS.MeterKeys.cs.
+                    if (NeedsTheMetersKey(use))
+                        keyless = use;
+                    else
+                        ended = use;
 
                 }
 
@@ -526,6 +532,11 @@ namespace cloud.charging.open.CSMS
 
             if (twice is not null)
                 await SayUsedTwice(twice);
+
+            // Not awaited: the station's answer comes over the connection
+            // whose message is being handled here.
+            if (keyless is not null)
+                _ = Task.Run(() => EndWithTheMetersKey(keyless, IsATicket: true, OCPP16: false));
 
             if (ended is not null)
                 await EndOfATicketUse(ended);
@@ -719,7 +730,9 @@ namespace cloud.charging.open.CSMS
             var station  = Request.NetworkPath.Source.ToString();
             var key      = TicketUse.KeyOf(station, Request.TransactionId.ToString());
 
-            TicketUse? ended = null;
+            TicketUse? ended    = null;
+            TicketUse? keyless  = null;
+            var        ticket   = false;
 
             lock (ticketLock)
             {
@@ -739,10 +752,22 @@ namespace cloud.charging.open.CSMS
 
                 SaveTicketUses();
 
-                if (IsATicket(use))
+                ticket = IsATicket(use);
+
+                // Signed without its key: its record made once it was asked
+                // for - see CSMS.MeterKeys.cs.
+                if (NeedsTheMetersKey(use))
+                    keyless = use;
+
+                else if (ticket)
                     ended = use;
 
             }
+
+            // Not awaited: the station's answer comes over the connection
+            // whose message is being handled here.
+            if (keyless is not null)
+                _ = Task.Run(() => EndWithTheMetersKey(keyless, ticket, OCPP16: true));
 
             if (ended is not null)
                 await EndOfATicketUse(ended);

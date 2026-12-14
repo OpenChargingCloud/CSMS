@@ -77,7 +77,8 @@ namespace cloud.charging.open.CSMS.Tests
             => DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
 
         /// <summary>
-        /// The station takes every DataTransfer, every start and every stop on.
+        /// The station takes every DataTransfer, every start and every stop on
+        /// - and knows no configuration key it is asked for.
         /// </summary>
         private void TheStationGoesAlong16(String Start = "Accepted")
         {
@@ -87,6 +88,8 @@ namespace cloud.charging.open.CSMS.Tests
                          "RemoteStartTransaction"  => [ new JArray(3, "{id}", new JObject(new JProperty("status", Start))) ],
                          "RemoteStopTransaction"   => [ new JArray(3, "{id}", new JObject(new JProperty("status", "Accepted"))) ],
                          "SetDefaultTariff"        => [ new JArray(3, "{id}", new JObject(new JProperty("status", "Accepted"))) ],
+                         "GetConfiguration"        => [ new JArray(3, "{id}", new JObject(new JProperty("configurationKey", new JArray()),
+                                                                                         new JProperty("unknownKey",       payload["key"] ?? new JArray()))) ],
                          _                         => []
                      };
 
@@ -345,6 +348,59 @@ namespace cloud.charging.open.CSMS.Tests
 
         #endregion
 
+        #region ASignedChargeWithoutItsKey_IsCheckedWithTheKeyAskedFor()
+
+        /// <summary>
+        /// The OCA paper's value without its key - PublicKeyWithSignedMeterValue
+        /// Never: the CSMS asks the station for MeterPublicKey1, the connector
+        /// the EVSE, before it settles the charge, and checks the document
+        /// with the key it is told.
+        /// </summary>
+        [Test]
+        public async Task ASignedChargeWithoutItsKey_IsCheckedWithTheKeyAskedFor()
+        {
+
+            using var phone = Phone();
+
+            var (session, key, _, _, transactionId) = await Charging16(phone);
+
+            var (document, spki) = SignedOCMF.OfECDSA(1, 21);
+
+            var goesAlong = OnCall;
+
+            OnCall = (action, payload, n) => action == "GetConfiguration"
+                                                 ? [ new JArray(3, "{id}", new JObject(
+                                                         new JProperty("configurationKey", new JArray(new JObject(
+                                                             new JProperty("key",       "MeterPublicKey1"),
+                                                             new JProperty("readonly",  true),
+                                                             new JProperty("value",     Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("oca:base16:asn1:" + spki.ToLowerInvariant())))
+                                                         )))
+                                                     )) ]
+                                                 : goesAlong(action, payload, n);
+
+            await Post(phone, $"api/sessions/{session}/stop", new JObject(new JProperty("key", key)));
+
+            var value  = new JObject(
+                             new JProperty("signedMeterData",  Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(document))),
+                             new JProperty("signingMethod",    ""),
+                             new JProperty("encodingMethod",   "OCMF"),
+                             new JProperty("publicKey",        "")
+                         ).ToString(Newtonsoft.Json.Formatting.None);
+
+            await StopTransaction(transactionId, 21_000, SignedData: value);
+            await Until(phone, session, "ended");
+
+            var transparency = (await Receipt(phone, session))["transparency"] as JObject;
+
+            Assert.That(transparency,                                       Is.Not.Null);
+            Assert.That(transparency!.Value<String>("verification"),        Is.EqualTo("ValidSignature"));
+            Assert.That(transparency.Value<String>("publicKey"),            Is.EqualTo(spki));
+            Assert.That(CallsOf("GetConfiguration").Single()["key"]!.Values<String>().ToArray(), Is.EqualTo(new[] { "MeterPublicKey1" }));
+
+        }
+
+        #endregion
+
         #region AnEVSEOfOCPP16_IsGivenItsTariff_ByItsConnector()
 
         /// <summary>
@@ -381,9 +437,10 @@ namespace cloud.charging.open.CSMS.Tests
 
         /// <summary>
         /// A station of OCPP 1.6 that sends the document the meter signed with
-        /// StopTransaction as it stands, without its public key: the receipt
-        /// says it is signed, to be checked with the key on the meter, and
-        /// offers both files.
+        /// StopTransaction as it stands, without its public key, and knows no
+        /// MeterPublicKey1 when it is asked for it: the receipt says it is
+        /// signed, to be checked with the key on the meter, and offers both
+        /// files.
         /// </summary>
         [Test]
         public async Task ASignedChargeIsCheckedWithoutAKey()
@@ -406,6 +463,7 @@ namespace cloud.charging.open.CSMS.Tests
             Assert.That(transparency!.Value<String>("verification"),        Is.EqualTo("PublicKeyNotFound"));
             Assert.That(transparency["publicKey"]?.Type,                    Is.EqualTo(JTokenType.Null));
             Assert.That(transparency["files"]!.Values<String>().ToArray(),  Does.Contain("ocmf"));
+            Assert.That(CallsOf("GetConfiguration").Single()["key"]!.Values<String>().ToArray(), Is.EqualTo(new[] { "MeterPublicKey1" }), "the key was not asked for");
 
             using var ocmf = await phone.GetAsync($"api/sessions/{session}/receipt/ocmf");
 

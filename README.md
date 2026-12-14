@@ -738,8 +738,12 @@ seconds of that, is where the energy is cut. Its signed value is read as the
 OCA paper "Signed Meter Values in OCPP" (v1.0, 2025-02-10) has it for OCPP 1.6
 - the `SignedMeterValueType` of OCPP 2.x as JSON, with the meter's public key
 as `oca:base16:asn1:<hex>` in base64 (also taken over OCPP 2.1) -, so the
-reading at the change is checked as over OCPP 2.1; a plain OCMF document
-without its key is taken as before, and then billed at the lower price. The
+reading at the change is checked as over OCPP 2.1. A document that came
+without its key - `PublicKeyWithSignedMeterValue` `Never`, or a plain OCMF
+document - waits for it: the CSMS asks the station for `MeterPublicKey<n>`
+(OCPP 1.6, the connector its EVSE) or `FiscalMetering`'s `PublicKey` at the
+EVSE (OCPP 2.1) and settles the charge after the answer. Without one - no
+answer within 30 seconds, or no key - it is billed at the lower price. The
 display of each EVSE of a station of OCPP 1.6 is given its ad hoc tariff with
 the `SetDefaultTariff` of OCPP 2.1 as a message of its own, by connector id, as
 over OCPP 2.1 by EVSE: the meter signs a session with its tariff text (`TT`).

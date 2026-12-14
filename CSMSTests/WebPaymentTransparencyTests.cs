@@ -262,6 +262,74 @@ namespace cloud.charging.open.CSMS.Tests
 
         #endregion
 
+        #region ASignedChargeWithoutItsKey_IsCheckedWithTheKeyAskedFor()
+
+        /// <summary>
+        /// A signed value of OCPP 2.1 without its key - PublicKeyWithSignedMeterValue
+        /// Never, after the OCA paper "Signed Meter Values in OCPP" (v1.0,
+        /// 2025-02-10): the CSMS asks the station for FiscalMetering's
+        /// PublicKey at the EVSE before it settles the charge, and checks the
+        /// document with the key it is told. Asked for one it has not, the
+        /// station's answer leaves it unchecked.
+        /// </summary>
+        [TestCase(true)]
+        [TestCase(false)]
+        public async Task ASignedChargeWithoutItsKey_IsCheckedWithTheKeyAskedFor(Boolean Known)
+        {
+
+            using var phone = Phone();
+
+            var (document, spki) = SignedOCMF.OfECDSA(1, 21);
+
+            var asked = new List<JObject>();
+
+            var (session, key, _) = await Charging(phone);
+
+            // After Charging: paying makes the station go along anew.
+            var goesAlong = OnCall;
+
+            OnCall = (action, payload, n) => {
+
+                if (action != "GetVariables")
+                    return goesAlong(action, payload, n);
+
+                asked.Add(payload);
+
+                var data = (JObject) payload["getVariableData"]![0]!;
+
+                return [ new JArray(3, "{id}", new JObject(new JProperty("getVariableResult", new JArray(Known
+                             ? new JObject(new JProperty("attributeStatus",  "Accepted"),
+                                           new JProperty("component",        data["component"]),
+                                           new JProperty("variable",         data["variable"]),
+                                           new JProperty("attributeValue",   Convert.ToBase64String(Encoding.UTF8.GetBytes("oca:base16:asn1:" + spki))))
+                             : new JObject(new JProperty("attributeStatus",  "UnknownComponent"),
+                                           new JProperty("component",        data["component"]),
+                                           new JProperty("variable",         data["variable"])))))) ];
+
+            };
+
+            await Post(phone, $"api/sessions/{session}/stop", new JObject(new JProperty("key", key)));
+
+            await TransactionEvent("Ended", 1, 21_000, TriggerReason: "RemoteStop",
+                                   SignedMeterValue: new JObject(new JProperty("signedMeterData",  Convert.ToBase64String(Encoding.UTF8.GetBytes(document))),
+                                                                 new JProperty("encodingMethod",   "OCMF")));
+            await Until(phone, session, "ended");
+
+            var transparency = (await Receipt(phone, session))["transparency"] as JObject;
+
+            Assert.That(asked,                                                              Has.Count.EqualTo(1), "the key was not asked for once");
+            Assert.That(asked[0]["getVariableData"]?[0]?["component"]?.Value<String>("name"),           Is.EqualTo("FiscalMetering"));
+            Assert.That(asked[0]["getVariableData"]?[0]?["component"]?["evse"]?.Value<Int32>("id"),     Is.EqualTo(1));
+            Assert.That(asked[0]["getVariableData"]?[0]?["variable"]?.Value<String>("name"),            Is.EqualTo("PublicKey"));
+            Assert.That(transparency!.Value<String>("verification"),                        Is.EqualTo(Known ? "ValidSignature" : "PublicKeyNotFound"));
+
+            if (Known)
+                Assert.That(transparency.Value<String>("publicKey"),                        Is.EqualTo(spki));
+
+        }
+
+        #endregion
+
         #region AChargeWithoutASignatureSaysSo()
 
         [Test]
