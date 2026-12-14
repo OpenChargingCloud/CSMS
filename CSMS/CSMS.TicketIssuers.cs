@@ -18,6 +18,7 @@
 #region Usings
 
 using System.Collections.Concurrent;
+using System.Globalization;
 
 using Newtonsoft.Json.Linq;
 
@@ -408,7 +409,13 @@ namespace cloud.charging.open.CSMS
                                     continue;
                                 }
 
-                                DateTimeOffset? notAfter = DateTimeOffset.TryParse(issuer["notAfter"]?.Value<String>(), out var until) ? until : null;
+                                DateTimeOffset? notAfter = (issuer["notAfter"] as JValue)?.Value switch {
+                                                               DateTimeOffset dto => dto,
+                                                               DateTime       dt  => new DateTimeOffset(dt),
+                                                               String text when DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var until)
+                                                                                  => until,
+                                                               _                  => null
+                                                           };
 
                                 if (notAfter < now)
                                 {
