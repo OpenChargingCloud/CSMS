@@ -64,6 +64,7 @@ namespace cloud.charging.open.CSMS.Configuration
     /// <param name="HoldAmount">How much is held before a charge starts, in the tariff's currency; the station is told to stop before it costs more. <see cref="DefaultHoldAmount"/> by default.</param>
     /// <param name="PaymentTimeout">How long the payment provider is given, and the station told to keep the EVSE for it. <see cref="DefaultPaymentTimeout"/> by default.</param>
     /// <param name="Issuer">Who sells the charge, as the receipt names them: with it, the receipt is an invoice of a small amount (§ 33 UStDV).</param>
+    /// <param name="EVTaler">Paying in steps with GNU Taler (EV Taler) on the page, where the file sets it up.</param>
     public sealed record WebPaymentsConfiguration(Boolean?                                Enabled          = null,
                                                   IPAddress?                              Address          = null,
                                                   IPPort?                                 Port             = null,
@@ -72,7 +73,8 @@ namespace cloud.charging.open.CSMS.Configuration
                                                   String?                                 PaymentProvider  = null,
                                                   Decimal?                                HoldAmount       = null,
                                                   TimeSpan?                               PaymentTimeout   = null,
-                                                  WebPaymentIssuer?                       Issuer           = null)
+                                                  WebPaymentIssuer?                       Issuer           = null,
+                                                  EVTalerConfiguration?                   EVTaler          = null)
     {
 
         #region Data
@@ -140,7 +142,7 @@ namespace cloud.charging.open.CSMS.Configuration
         /// </summary>
         public Boolean IsEmpty
             => Enabled is null && Address is null && Port is null && PublicBaseURL is null && Stations is null &&
-               PaymentProvider is null && HoldAmount is null && PaymentTimeout is null && Issuer is null;
+               PaymentProvider is null && HoldAmount is null && PaymentTimeout is null && Issuer is null && EVTaler is null;
 
         /// <summary>
         /// The stations this section names; none, where it names none.
@@ -255,6 +257,26 @@ namespace cloud.charging.open.CSMS.Configuration
 
             #endregion
 
+            #region EVTaler
+
+            EVTalerConfiguration? evTaler = null;
+
+            if (JSON["evTaler"] is JToken evTalerToken && evTalerToken.Type != JTokenType.Null)
+            {
+
+                if (evTalerToken is not JObject evTalerJSON)
+                {
+                    Error = $"'{SectionName}.evTaler' must be a JSON object.";
+                    return false;
+                }
+
+                if (!EVTalerConfiguration.TryParse(evTalerJSON, $"{SectionName}.evTaler", out evTaler, out Error))
+                    return false;
+
+            }
+
+            #endregion
+
             #region Stations
 
             List<WebPaymentStation>? stations = null;
@@ -326,7 +348,8 @@ namespace cloud.charging.open.CSMS.Configuration
                                                          provider,
                                                          holdAmount.HasValue ? Math.Round((Decimal) holdAmount.Value, 2) : null,
                                                          paymentTimeout,
-                                                         issuer);
+                                                         issuer,
+                                                         evTaler);
             return true;
 
         }
@@ -354,6 +377,7 @@ namespace cloud.charging.open.CSMS.Configuration
             if (HoldAmount.HasValue)      json.Add("holdAmount",     HoldAmount.Value);
             if (PaymentTimeout.HasValue)  json.Add("paymentTimeoutSeconds", Math.Round(PaymentTimeout.Value.TotalSeconds, 3));
             if (Issuer is not null)       json.Add("issuer",         Issuer.ToJSON());
+            if (EVTaler is not null)      json.Add("evTaler",        EVTaler.ToJSON());
 
             return json;
 
@@ -370,7 +394,8 @@ namespace cloud.charging.open.CSMS.Configuration
 
             => Enabled == true
                    ? $"web payments on port {(Port ?? DefaultPort).ToUInt16()} for {StationsOrNone.Count} station(s)" +
-                     (PaymentProvider is not null ? $", paid through '{PaymentProvider}'" : ", without a payment provider")
+                     (PaymentProvider is not null ? $", paid through '{PaymentProvider}'" : ", without a payment provider") +
+                     (EVTaler is not null ? $", and {EVTaler}" : "")
                    : "web payments switched off";
 
         #endregion

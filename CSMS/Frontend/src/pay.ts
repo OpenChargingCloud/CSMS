@@ -4,7 +4,13 @@ import { addressAfter,
          answerOf,
          clockTime,
          conditionsOf,
+         evTalerEventsOf,
+         evTalerOptionsOf,
+         evTalerStatusOf,
+         isTalerURI,
          languageOf,
+         stepWords,
+         talerAmountOf,
          priceLine,
          rateOf,
          receiptFileURL,
@@ -17,6 +23,9 @@ import { addressAfter,
          vocabularyOf,
          type Answer,
          type ChargingView,
+         type EVTalerEvent,
+         type EVTalerOptions,
+         type EVTalerSession,
          type Language,
          type Price,
          type Refusal,
@@ -55,6 +64,25 @@ const root                = must<HTMLElement>(document, '#pay');
 
 let timer: number | undefined;
 let busy  = false;
+
+/** The view last drawn: drawn again when something of EV Taler comes in. */
+let lastView: ChargingView | null = null;
+
+/**
+ * EV Taler on this page: the options of the session, what was chosen of them
+ * (kept over the refreshes of the page), and the events of the session once
+ * it was asked for, followed by one long poll at a time.
+ */
+const evTaler = {
+    optionsFor:  null as string | null,
+    options:     null as EVTalerOptions | null,
+    step:        0,
+    exchange:    0,
+    cap:         '',
+    following:   null as string | null,
+    events:      [] as EVTalerEvent[],
+    ended:       false
+};
 
 document.documentElement.lang  = language;
 document.title                 = words.title;
@@ -109,7 +137,16 @@ function show(answer: Answer, route: Question): void {
 
     if (answer.ok) {
 
+        lastView = answer;
+
         draw(chargingView(answer));
+
+        // EV Taler: what can be asked for, once; and once asked, its events.
+        if (answer.state === 'checked' && answer.evTaler === true && evTaler.optionsFor !== answer.session)
+            void evTalerOptions(answer);
+
+        if (answer.state === 'evTaler')
+            evTalerFollow(answer.session);
 
         const after = refreshAfter_ms(answer.state);
         if (after !== null)
@@ -247,6 +284,296 @@ async function stop(view: ChargingView): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Paying in steps with GNU Taler (EV Taler)
+// ---------------------------------------------------------------------------
+
+/** What a session at the EVSE can be asked for, as the roaming network proves it. */
+async function evTalerOptions(view: ChargingView): Promise<void> {
+
+    evTaler.optionsFor  = view.session;
+    evTaler.options     = evTalerOptionsOf(await callJSON('GET', `/sessions/${encodeURIComponent(view.session)}/evtaler`));
+
+    // Without options there is no EV Taler here - the card says nothing then.
+    if (lastView?.session === view.session && lastView.state === 'checked')
+        draw(chargingView(lastView));
+
+}
+
+async function startEVTaler(view: ChargingView): Promise<void> {
+
+    const options   = evTaler.options;
+    const step      = options?.steps[evTaler.step];
+    const exchange  = options?.exchanges[evTaler.exchange];
+
+    if (busy || !options || !step || !exchange) return;
+    busy = true;
+
+    try {
+
+        const cap     = evTaler.cap.trim().replace(',', '.');
+        const answer  = await callJSON('POST', `/sessions/${encodeURIComponent(view.session)}/evtaler`, {
+                            exchange:  exchange.masterPublicKey,
+                            step:      { quantity: step.quantity, unit: step.unit },
+                            // In the currency of the tariff, a plain decimal - as EVTalerSessionRequest reads it.
+                            ...(/^[0-9]+(\.[0-9]{1,2})?$/.test(cap) ? { cap } : {})
+                        }) as { key?: string; events?: unknown } | null;
+
+        const read    = answerOf(answer);
+
+        if (read.ok && answer?.key)
+            keep(view.session, answer.key);
+
+        if (read.ok)
+            evTalerTake(view.session, evTalerEventsOf({ ok: true, events: answer?.events ?? [] }));
+
+        show(read, { kind: 'session', id: view.session });
+
+    }
+    finally {
+        busy = false;
+    }
+
+}
+
+/** New events of the session, in their order, once each. */
+function evTalerTake(session: string, read: { events: EVTalerEvent[]; ended: boolean } | null): void {
+
+    if (evTaler.following !== session) {
+        evTaler.following  = session;
+        evTaler.events     = [];
+        evTaler.ended      = false;
+    }
+
+    for (const event of read?.events ?? [])
+        if (event.seq === evTaler.events.length + 1)
+            evTaler.events.push(event);
+
+    if (read?.ended)
+        evTaler.ended = true;
+
+}
+
+let evTalerPolling: string | null = null;
+
+/** Follows the events of a session with one long poll at a time, until there are no more. */
+function evTalerFollow(session: string): void {
+
+    if (evTalerPolling === session)
+        return;
+
+    evTalerPolling = session;
+
+    if (evTaler.following !== session)
+        evTalerTake(session, null);
+
+    void (async () => {
+
+        let failures = 0;
+
+        while (evTalerPolling === session && !evTaler.ended) {
+
+            const read = evTalerEventsOf(await callJSON('GET',
+                             `/sessions/${encodeURIComponent(session)}/evtaler/events?after=${evTaler.events.length}&timeoutMs=25000`));
+
+            if (read === null) {
+                // A server that does not answer, or a session that is gone:
+                // asked again a little later, and the page with it.
+                if (++failures >= 3) {
+                    evTalerPolling = null;
+                    await ask({ kind: 'session', id: session });
+                    return;
+                }
+                await new Promise(resolve => setTimeout(resolve, 2_000 * failures));
+                continue;
+            }
+
+            failures = 0;
+
+            const before = evTaler.events.length;
+            evTalerTake(session, read);
+
+            if (evTaler.events.length !== before || evTaler.ended)
+                if (lastView?.session === session && lastView.state === 'evTaler')
+                    draw(chargingView(lastView));
+
+        }
+
+        if (evTalerPolling === session)
+            evTalerPolling = null;
+
+    })();
+
+}
+
+async function stopEVTaler(view: ChargingView): Promise<void> {
+
+    if (busy) return;
+    busy = true;
+
+    try {
+        const key = keyOf(view.session);
+        show(await call('POST', `/sessions/${encodeURIComponent(view.session)}/evtaler/stop`, key ? { key } : {}),
+             { kind: 'session', id: view.session });
+    }
+    finally {
+        busy = false;
+    }
+
+}
+
+/** The choice of a session in steps, under the payment by card. */
+function evTalerChoice(view: ChargingView): TemplateResult | typeof nothing {
+
+    const options = evTaler.optionsFor === view.session ? evTaler.options : null;
+
+    if (!options || options.steps.length === 0 || options.exchanges.length === 0)
+        return nothing;
+
+    const t      = words.evTaler;
+    const rates  = t.rates(options.rates.perKWh   ? money(Number(options.rates.perKWh),  options.currency, language) : null,
+                           options.rates.perHour  ? money(Number(options.rates.perHour), options.currency, language) : null,
+                           options.rates.flat     ? money(Number(options.rates.flat),    options.currency, language) : null);
+
+    return html`
+        <section class="card ev-taler">
+            <h2>${t.payInSteps}</h2>
+            ${rates ? html`<p class="rates">${rates}</p>` : nothing}
+            <p class="muted">${t.how}</p>
+            <form class="ev-taler-form" @submit=${(event: Event) => { event.preventDefault(); void startEVTaler(view); }}>
+                <label>${t.step}
+                    <select name="step" @change=${(event: Event) => { evTaler.step = (event.target as HTMLSelectElement).selectedIndex; }}>
+                        ${options.steps.map((step, index) => html`<option ?selected=${index === evTaler.step}>${stepWords(step, words, language)}</option>`)}
+                    </select>
+                </label>
+                ${options.exchanges.length > 1
+                      ? html`<label>${t.exchange}
+                                 <select name="exchange" @change=${(event: Event) => { evTaler.exchange = (event.target as HTMLSelectElement).selectedIndex; }}>
+                                     ${options.exchanges.map((exchange, index) => html`<option ?selected=${index === evTaler.exchange}>${exchange.name ?? exchange.baseURL}</option>`)}
+                                 </select>
+                             </label>`
+                      : html`<p class="muted">${t.exchange}: ${options.exchanges[0]!.name ?? options.exchanges[0]!.baseURL}</p>`}
+                <label>${t.cap}
+                    <input name="cap" type="text" inputmode="decimal" autocomplete="off" .value=${evTaler.cap}
+                           @input=${(event: Event) => { evTaler.cap = (event.target as HTMLInputElement).value; }} />
+                </label>
+                <p class="muted">${t.capNote}</p>
+                <button class="primary" type="submit" ?disabled=${busy}>${t.ask}</button>
+            </form>
+        </section>`;
+
+}
+
+/** A session in steps: what to pay now, how it charges, how it ended. */
+function evTalerProgress(view: ChargingView): TemplateResult {
+
+    const t        = words.evTaler;
+    const session  = typeof view.evTaler === 'object' ? view.evTaler as EVTalerSession : null;
+    const events   = evTaler.following === view.session ? evTaler.events : [];
+    const status   = evTalerStatusOf(events);
+    const key      = keyOf(view.session);
+    const amount   = (text: string | undefined) => {
+                         const parsed = talerAmountOf(text);
+                         return parsed ? money(parsed.value, parsed.currency, language) : (text ?? '');
+                     };
+
+    const offer = (event: EVTalerEvent) => html`
+        <div class="ev-taler-offer">
+            <p class="headline">${t.offer(event.step ?? 0, amount(event.amount))}</p>
+            ${event.covers?.from !== undefined && event.covers.to !== undefined
+                  ? html`<p class="muted">${t.covers(event.covers.from, event.covers.to, event.covers.unit ?? session?.step.unit ?? '')}</p>`
+                  : nothing}
+            ${isTalerURI(event.talerPayURI)
+                  ? html`<a class="button primary" href=${event.talerPayURI!} rel="noopener noreferrer">${t.payInWallet}</a>`
+                  : nothing}
+            ${event.payDeadline
+                  ? html`<p class="muted">${t.payBy(clockTime(event.payDeadline, view.tariff.timeZone, language))}</p>`
+                  : nothing}
+        </div>`;
+
+    const stopAndLink = status.phase === 'toPay' || status.phase === 'charging'
+        ? key
+              ? html`
+                  <button class="primary stop" type="button" ?disabled=${busy} @click=${() => void stopEVTaler(view)}>${words.stop}</button>
+                  <p class="muted keep-link">${words.keepThisLink}<br />
+                      <a href=${returnLink(location.origin, view.session, key)} rel="noopener noreferrer">${words.stop}</a>
+                  </p>`
+              : html`<p class="muted">${words.noStopHere}</p>`
+        : nothing;
+
+    switch (status.phase) {
+
+        case 'toPay':
+            return html`
+                <section class="card progress ev-taler">
+                    ${offer(status.toPay!)}
+                    <p class="muted" aria-busy="true">${t.waiting}</p>
+                    ${stopAndLink}
+                </section>`;
+
+        case 'charging':
+            return html`
+                <section class="card progress charging ev-taler">
+                    <p class="headline">${status.paidSteps > 0 ? t.charging(status.paidSteps) : words.starting}</p>
+                    ${status.paid ? html`<p>${t.paidSoFar(money(status.paid.value, status.paid.currency, language))}</p>` : nothing}
+                    ${status.toPay && status.paidSteps > 0
+                          ? html`<p class="muted">${t.nextStep}</p>${offer(status.toPay)}`
+                          : nothing}
+                    ${stopAndLink}
+                </section>`;
+
+        case 'stopped':
+            return html`
+                <section class="card progress ended ev-taler">
+                    <p class="headline">${status.refused ? t.refused : (t.stopped[status.stopReason ?? ''] ?? words.ended)}</p>
+                    ${status.paid ? html`<p>${t.paidSoFar(money(status.paid.value, status.paid.currency, language))}</p>` : nothing}
+                    <p class="muted" aria-busy="true">${words.stopping}</p>
+                </section>`;
+
+        case 'settled': {
+
+            const settlement  = status.settlement!;
+            const statement   = settlement.statement;
+            const currency    = statement?.currency ?? status.paid?.currency ?? view.tariff.currency;
+            const refunds     = settlement.refunds ?? [];
+
+            return html`
+                <section class="card progress ended ev-taler">
+                    <p class="headline">${status.refused ? t.refused : (t.stopped[status.stopReason ?? ''] ?? words.ended)}</p>
+                    <h2>${t.settlement}</h2>
+                    ${statement
+                          ? html`
+                              <dl class="figures">
+                                  ${statement.energy !== undefined
+                                        ? html`<dt>${words.energy}</dt><dd>${Number(statement.energy).toLocaleString(language === 'de' ? 'de-DE' : 'en-GB', { maximumFractionDigits: 3 })} kWh</dd>`
+                                        : nothing}
+                                  <dt>${t.price}</dt>
+                                  <dd>${money(Number(statement.price ?? 0), currency, language)}</dd>
+                                  <dt>${t.paid}</dt>
+                                  <dd>${money(Number(statement.paid ?? 0), currency, language)}</dd>
+                                  <dt>${t.refunded}</dt>
+                                  <dd>${money(Number(statement.refunded ?? 0), currency, language)}</dd>
+                              </dl>`
+                          : html`<p class="muted">${t.noStatement}</p>`}
+                    ${refunds.length > 0
+                          ? html`
+                              <ul class="ev-taler-refunds">
+                                  ${refunds.map(refund => html`
+                                      <li>${t.refunded}: ${amount(refund.amount)}
+                                          ${isTalerURI(refund.talerRefundURI)
+                                                ? html`<br /><a href=${refund.talerRefundURI!} rel="noopener noreferrer">${t.collectRefund}</a>`
+                                                : nothing}
+                                      </li>`)}
+                              </ul>`
+                          : nothing}
+                </section>`;
+
+        }
+
+    }
+
+}
+
+// ---------------------------------------------------------------------------
 // What is drawn
 // ---------------------------------------------------------------------------
 
@@ -335,7 +662,8 @@ function chargingView(view: ChargingView): TemplateResult {
                   : nothing}
         </section>
 
-        ${view.state === 'checked' ? payment(view) : nothing}`);
+        ${view.state === 'checked' ? payment(view) : nothing}
+        ${view.state === 'checked' && view.evTaler === true ? evTalerChoice(view) : nothing}`);
 
 }
 
@@ -395,6 +723,9 @@ function progress(view: ChargingView): TemplateResult | typeof nothing {
                 <section class="card progress ended">
                     <p class="headline">${words.ended}</p>
                 </section>`;
+
+        case 'evTaler':
+            return evTalerProgress(view);
 
         default:
             return nothing;

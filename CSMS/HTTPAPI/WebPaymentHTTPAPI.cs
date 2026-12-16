@@ -143,6 +143,12 @@ namespace cloud.charging.open.CSMS
             AddHandler(HTTPPath.Root + "sessions/{id}/receipt",  GetReceipt,   HTTPMethod.GET);
             AddHandler(HTTPPath.Root + "sessions/{id}/receipt/{format}",  GetReceiptFile,  HTTPMethod.GET);
 
+            // Paying in steps with GNU Taler (EV Taler).
+            AddHandler(HTTPPath.Root + "sessions/{id}/evtaler",         GetEVTalerOptions,  HTTPMethod.GET);
+            AddHandler(HTTPPath.Root + "sessions/{id}/evtaler",         PostEVTaler,        HTTPMethod.POST);
+            AddHandler(HTTPPath.Root + "sessions/{id}/evtaler/events",  GetEVTalerEvents,   HTTPMethod.GET);
+            AddHandler(HTTPPath.Root + "sessions/{id}/evtaler/stop",    PostEVTalerStop,    HTTPMethod.POST);
+
             // What the payment provider says, signed.
             AddHandler(HTTPPath.Root + "webhooks/{provider}",    PostWebhook,  HTTPMethod.POST);
 
@@ -155,15 +161,18 @@ namespace cloud.charging.open.CSMS
             }
 
             if (CSMS.Frontend.TryGet(IndexFile, out _))
-                HTTPServer.AddHTTPAPI(
-                               HTTPAPICreator: (httpServer, path) => new HTTPAPI(
-                                                                         httpServer,
-                                                                         RootPath:                  path,
-                                                                         LoggingPath:               CSMS.AccountsPath,
-                                                                         RegisterWithinHTTPServer:  false
-                                                                     )
-                           ).
-                           MapSinglePageApplication(
+            {
+
+                var pageAPI  = HTTPServer.AddHTTPAPI(
+                                   HTTPAPICreator: (httpServer, path) => new HTTPAPI(
+                                                                             httpServer,
+                                                                             RootPath:                  path,
+                                                                             LoggingPath:               CSMS.AccountsPath,
+                                                                             RegisterWithinHTTPServer:  false
+                                                                         )
+                               );
+
+                var page     = pageAPI.MapSinglePageApplication(
                                new OnlyThePaymentPage(CSMS.Frontend),
                                new SinglePageAppOptions {
                                    // The same bundle as the web interface, entered
@@ -178,6 +187,18 @@ namespace cloud.charging.open.CSMS
                                                       }
                                }
                            );
+
+                // The same addresses for an app: what the page would be told,
+                // as JSON, where JSON is asked for rather than HTML.
+                pageAPI.AddHandler(HTTPPath.Root + "p/{payId}/{evseId}",
+                                   request => WantsJSON(request) ? GetCheck(request) : page.HandleAsync(request),
+                                   HTTPMethod.GET);
+
+                pageAPI.AddHandler(HTTPPath.Root + "s/{id}",
+                                   request => WantsJSON(request) ? GetSession(request) : page.HandleAsync(request),
+                                   HTTPMethod.GET);
+
+            }
 
             else
                 Log.Error($"No payment page to serve ({CSMS.Frontend.Description} has no '{IndexFile}'): the payment API answers, a phone gets nothing.", "webpayment");
@@ -225,6 +246,32 @@ namespace cloud.charging.open.CSMS
 
         #endregion
 
+        #region (private) GetCheck(Request)
+
+        /// <summary>
+        /// GET /p/{payId}/{evseId}?totp=... with "Accept: application/json":
+        /// the address of the QR code, read by an app - what POST /api/check
+        /// answers, and where to go on from there.
+        /// </summary>
+        private Task<HTTPResponse> GetCheck(HTTPRequest Request)
+        {
+
+            var answer = CSMS.CheckWebPayment(
+                             Parameter(Request, 0),
+                             Parameter(Request, 1),
+                             Request.QueryString.GetString("totp"),
+                             CallerOf(Request)
+                         );
+
+            if (answer.Ok && answer.JSON["session"]?.Value<String>() is String session)
+                answer.JSON["links"] = LinksOf(session);
+
+            return Task.FromResult(Answer(Request, answer));
+
+        }
+
+        #endregion
+
         #region (private) GetSession(Request)
 
         /// <summary>
@@ -261,17 +308,30 @@ namespace cloud.charging.open.CSMS
 
             answer.JSON["key"] = key;
 
-            // Only this server's pages may send it, and no script may read it:
-            // the page keeps its own copy, for the link it offers.
+            return WithKeyCookie(Request, answer, id, key);
+
+        }
+
+        /// <summary>
+        /// The answer, with the key that may stop the charge as a cookie: only
+        /// this server's pages may send it, and no script may read it - the
+        /// page keeps its own copy, for the link it offers.
+        /// </summary>
+        private HTTPResponse WithKeyCookie(HTTPRequest       Request,
+                                           WebPaymentAnswer  Answer,
+                                           String            Session,
+                                           String            Key)
+        {
+
             var secure = CSMS.WebPayments.PublicBaseURL?.ToString().StartsWith("https://", StringComparison.OrdinalIgnoreCase) == true;
 
             return new HTTPResponse.Builder(Request) {
                        HTTPStatusCode  = HTTPStatusCode.OK,
                        ContentType     = HTTPContentType.Application.JSON_UTF8,
-                       Content         = Encoding.UTF8.GetBytes(answer.JSON.ToString(Newtonsoft.Json.Formatting.None)),
+                       Content         = Encoding.UTF8.GetBytes(Answer.JSON.ToString(Newtonsoft.Json.Formatting.None)),
                        CacheControl    = "no-store",
                        Connection      = ConnectionType.KeepAlive
-                   }.Set("Set-Cookie",              $"{CookieOf(id)}={key}; Path=/; Max-Age={(Int32) CSMS.KeepRunningWebPaymentsFor.TotalSeconds}; HttpOnly; SameSite=Strict" + (secure ? "; Secure" : "")).
+                   }.Set("Set-Cookie",              $"{CookieOf(Session)}={Key}; Path=/; Max-Age={(Int32) CSMS.KeepRunningWebPaymentsFor.TotalSeconds}; HttpOnly; SameSite=Strict" + (secure ? "; Secure" : "")).
                      Set("X-Content-Type-Options",  "nosniff").
                      Set("Referrer-Policy",         "no-referrer").
                      AsImmutable;
@@ -302,6 +362,97 @@ namespace cloud.charging.open.CSMS
                 key = CookieValue(Request, CookieOf(id));
 
             return Answer(Request, await CSMS.StopWebPayment(id, key, CallerOf(Request)));
+
+        }
+
+        #endregion
+
+        #region (private) GetEVTalerOptions(Request)
+
+        /// <summary>
+        /// GET /api/sessions/{id}/evtaler: what an EV Taler session at the EVSE
+        /// can be asked for - steps, exchanges and rates, as the roaming network
+        /// proves them.
+        /// </summary>
+        private async Task<HTTPResponse> GetEVTalerOptions(HTTPRequest Request)
+
+            => Answer(Request, await CSMS.EVTalerOptionsOf(Parameter(Request, 0), CallerOf(Request)));
+
+        #endregion
+
+        #region (private) PostEVTaler(Request)
+
+        /// <summary>
+        /// POST /api/sessions/{id}/evtaler with {"exchange": "...", "step":
+        /// {"quantity": "5", "unit": "kWh"}, "cap": "30.00"}: pay in steps with
+        /// GNU Taler at the EVSE the session was opened at. The answer carries
+        /// the first offer among its events, and the key that may stop the
+        /// session - also as a cookie of this server.
+        /// </summary>
+        private async Task<HTTPResponse> PostEVTaler(HTTPRequest Request)
+        {
+
+            if (!TryParseJSONObject(Request, out var json, out var errorResponse))
+                return errorResponse;
+
+            var id             = Parameter(Request, 0);
+            var (answer, key)  = await CSMS.StartEVTaler(id, json, CallerOf(Request));
+
+            if (!answer.Ok || key is null || id is null)
+                return Answer(Request, answer);
+
+            var events = await CSMS.EVTalerEvents(id, 0, TimeSpan.Zero, CallerOf(Request));
+
+            answer.JSON["key"]     = key;
+            answer.JSON["events"]  = events.JSON["events"]?.DeepClone() ?? new JArray();
+
+            return WithKeyCookie(Request, answer, id, key);
+
+        }
+
+        #endregion
+
+        #region (private) GetEVTalerEvents(Request)
+
+        /// <summary>
+        /// GET /api/sessions/{id}/evtaler/events?after={n}&amp;timeoutMs={ms}: the
+        /// events of the EV Taler session after the n-th, waiting up to the
+        /// given time (at most 25 s) for the next one.
+        /// </summary>
+        private async Task<HTTPResponse> GetEVTalerEvents(HTTPRequest Request)
+        {
+
+            var after    = UInt64.TryParse(Request.QueryString.GetString("after"),     out var a) ? a : 0UL;
+            var timeout  = Int64. TryParse(Request.QueryString.GetString("timeoutMs"), out var t) ? Math.Clamp(t, 0, (Int64) CSMS.MaxEVTalerEventWait.TotalMilliseconds) : 0L;
+
+            return Answer(Request, await CSMS.EVTalerEvents(Parameter(Request, 0), after, TimeSpan.FromMilliseconds(timeout), CallerOf(Request)));
+
+        }
+
+        #endregion
+
+        #region (private) PostEVTalerStop(Request)
+
+        /// <summary>
+        /// POST /api/sessions/{id}/evtaler/stop with {"key": "..."} - or the
+        /// cookie the start set: stop the EV Taler session.
+        /// </summary>
+        private async Task<HTTPResponse> PostEVTalerStop(HTTPRequest Request)
+        {
+
+            var id   = Parameter(Request, 0);
+            var key  = null as String;
+
+            if (Request.HTTPBody is { Length: > 0 } &&
+                TryParseJSONObject(Request, out var json, out _))
+            {
+                key = Text(json["key"]);
+            }
+
+            if (String.IsNullOrEmpty(key) && id is not null)
+                key = CookieValue(Request, CookieOf(id));
+
+            return Answer(Request, await CSMS.StopEVTaler(id, key, CallerOf(Request)));
 
         }
 
@@ -489,6 +640,54 @@ namespace cloud.charging.open.CSMS
 
         #endregion
 
+
+        #region (internal static) WantsJSON(Request) / LinksOf(Session)
+
+        /// <summary>
+        /// Whether the request asks for JSON rather than HTML: an app, not a
+        /// browser - which asks for HTML first, and for JSON not at all.
+        /// </summary>
+        internal static Boolean WantsJSON(HTTPRequest Request)
+        {
+
+            Double json = 0;
+            Double html = 0;
+
+            foreach (var accept in Request.Accept)
+            {
+
+                var main = accept.ContentType?.MediaMainType;
+                var sub  = accept.ContentType?.MediaSubType;
+
+                if (main == "application" && sub == "json")
+                    json = Math.Max(json, accept.Quality);
+
+                else if (main == "text" && sub == "html")
+                    html = Math.Max(html, accept.Quality);
+
+            }
+
+            return json > 0 && json > html;
+
+        }
+
+        /// <summary>
+        /// Where an app goes on from a session the page opened.
+        /// </summary>
+        private static JObject LinksOf(String Session)
+        {
+
+            var api = $"{DefaultAPIPath.ToString().TrimEnd('/')}/sessions/{Uri.EscapeDataString(Session)}";
+
+            return new JObject(
+                       new JProperty("session",  api),
+                       new JProperty("pay",      $"{api}/pay"),
+                       new JProperty("evTaler",  $"{api}/evtaler")
+                   );
+
+        }
+
+        #endregion
 
         #region (private) CallerOf(Request)
 

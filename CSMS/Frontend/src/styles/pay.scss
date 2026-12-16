@@ -298,6 +298,73 @@ button {
     word-break:  break-all;
 }
 
+// Paying in steps with GNU Taler (EV Taler).
+
+a.button {
+    display:          block;
+    box-sizing:       border-box;
+    width:            100%;
+    padding:          0.85rem 1rem;
+    border-radius:    0.6rem;
+    border:           1px solid $pay-accent;
+    text-align:       center;
+    text-decoration:  none;
+    margin:           0.5rem 0;
+
+    &.primary {
+        background:   $pay-accent;
+        color:        #fff;
+        font-weight:  700;
+    }
+}
+
+.ev-taler {
+
+    .rates {
+        font-weight:  700;
+    }
+
+    .ev-taler-form {
+        display:         flex;
+        flex-direction:  column;
+        gap:             0.6rem;
+        margin-top:      0.75rem;
+
+        label {
+            display:         flex;
+            flex-direction:  column;
+            gap:             0.25rem;
+            color:           $pay-muted;
+        }
+
+        select,
+        input {
+            font:           inherit;
+            padding:        0.6rem;
+            border-radius:  0.4rem;
+            border:         1px solid $pay-muted;
+        }
+
+        p {
+            margin:  0;
+        }
+    }
+
+    .ev-taler-offer {
+        margin:  0.5rem 0;
+    }
+
+    .ev-taler-refunds {
+        list-style:  none;
+        padding:     0;
+        margin:      0.5rem 0;
+
+        li { margin: 0.35rem 0; }
+
+        a { word-break: break-all; }
+    }
+}
+
 // Phase 4: what the meter signed.
 
 .transparency {

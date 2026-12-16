@@ -408,7 +408,7 @@ namespace cloud.charging.open.CSMS
         /// <summary>
         /// When a reading of an OCMF document was taken: "2026-10-20T10:00:00,000+0000 S".
         /// </summary>
-        private static DateTimeOffset? MomentOf(String? Text)
+        internal static DateTimeOffset? MomentOf(String? Text)
         {
 
             if (Text is null || Text.Length < 28)

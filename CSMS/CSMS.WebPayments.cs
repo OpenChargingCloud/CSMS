@@ -322,6 +322,7 @@ namespace cloud.charging.open.CSMS
             BuildWebPaymentTransactions();
             BuildDefaultTariffs();
             BuildTransactionTariffs();
+            BuildEVTalerPage();
 
             var server = new HTTPServer(
                              IPAddress:       address,
@@ -410,6 +411,8 @@ namespace cloud.charging.open.CSMS
 
             var server        = webPaymentServer;
             webPaymentServer  = null;
+
+            LetGoOfEVTalerPage();
 
             await server.DisposeAsync();
 
@@ -503,6 +506,10 @@ namespace cloud.charging.open.CSMS
             if (viewsPerAddress.TryAcquire(Caller, now) is { Allowed: false } tooOften)
                 return WebPaymentAnswer.Refused(WebPaymentReasons.TooMany, tooOften.RetryAfter);
 
+            // Paid for with EV Taler: what it bought, for as long as it is kept.
+            if (!String.IsNullOrEmpty(Id) && EVTalerPageView(Id, now) is WebPaymentAnswer evTaler)
+                return evTaler;
+
             if (String.IsNullOrEmpty(Id)                         ||
                 !paySessions.TryGetValue(Id, out var session)    ||
                 session.ValidUntil <= now)
@@ -549,7 +556,9 @@ namespace cloud.charging.open.CSMS
 
             // Somebody else's payment is under way there: the EVSE may still
             // say it is free, and nobody gets to pay for it twice.
-            if (SessionHolding(Station.Station.ToString(), EVSEId) is not null)
+            if (SessionHolding(Station.Station.ToString(), EVSEId) is not null ||
+                EVTalerChargeAt(Station.Station.ToString(), EVSEId) is not null ||
+                EVTalerPageAt  (Station.Station.ToString(), EVSEId) is not null)
                 return WebPaymentReasons.Busy;
 
             // An EVSE the station never spoke of is none of its own, as far as
@@ -611,7 +620,10 @@ namespace cloud.charging.open.CSMS
 
                        new JProperty("tariff",   AdHocTariff.ToJSON(tariff, timeZone, Now)),
 
-                       new JProperty("payment",  PaymentJSON(Station, tariff.Currency.ISOCode))
+                       new JProperty("payment",  PaymentJSON(Station, tariff.Currency.ISOCode)),
+
+                       // Paying in steps with GNU Taler, where the page offers it here.
+                       new JProperty("evTaler",  EVTalerEVSEOf(Station, EVSEId) is not null)
 
                    );
 

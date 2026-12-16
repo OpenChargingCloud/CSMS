@@ -14,7 +14,13 @@ import { addressAfter,
          answerOf,
          clockTime,
          conditionsOf,
+         evTalerEventsOf,
+         evTalerOptionsOf,
+         evTalerStatusOf,
+         isTalerURI,
          languageOf,
+         stepWords,
+         talerAmountOf,
          money,
          perMinute,
          priceLine,
@@ -26,6 +32,7 @@ import { addressAfter,
          routeOf,
          verdictOf,
          vocabularyOf,
+         type EVTalerEvent,
          type Price,
          type SettlementLine,
          type Tariff } from './pay-rules.ts';
@@ -288,6 +295,124 @@ describe('what the meter signed', () => {
     it('links both files below the payment API', () => {
         assert.equal(receiptFileURL('/api', 'a b', 'ocmf'),   '/api/sessions/a%20b/receipt/ocmf');
         assert.equal(receiptFileURL('/api', 'S1',  'chargy'), '/api/sessions/S1/receipt/chargy');
+    });
+
+});
+
+
+describe('paying in steps with GNU Taler', () => {
+
+    const offer = (step: number, amount: string): EVTalerEvent => ({
+        seq: 0, type: 'offer', step, orderId: `o${step}`, amount,
+        talerPayURI: `taler://pay/taler.example/o${step}/?c=X`
+    });
+
+    const numbered = (...events: EVTalerEvent[]): EVTalerEvent[] =>
+        events.map((event, index) => ({ ...event, seq: index + 1 }));
+
+    it('knows the reasons of EV Taler, and says them in both languages', () => {
+        for (const reason of [ 'evTalerStep', 'evTalerExchange', 'evTalerFailed', 'evTalerInvalid' ] as const) {
+            assert.deepEqual(answerOf({ ok: false, reason }), { ok: false, reason });
+            assert.ok(vocabularyOf('de').refusals[reason].headline);
+            assert.ok(vocabularyOf('en').refusals[reason].headline);
+        }
+    });
+
+    it('does not ask again by itself while a session runs: its events are followed', () => {
+        assert.equal(refreshAfter_ms('evTaler'), null);
+    });
+
+    it('reads amounts as GNU Taler writes them, and nothing else', () => {
+        assert.deepEqual(talerAmountOf('EUR:0.60'), { currency: 'EUR', value: 0.6 });
+        assert.deepEqual(talerAmountOf('KUDOS:12'), { currency: 'KUDOS', value: 12 });
+        for (const text of [ undefined, '', '0.60', 'EUR:', 'EUR:-1', 'eur:1', 'EUR:1e3' ])
+            assert.equal(talerAmountOf(text), null, String(text));
+    });
+
+    it('offers only links of the taler scheme', () => {
+        assert.equal(isTalerURI('taler://pay/taler.example/o1/?c=X'),  true);
+        assert.equal(isTalerURI('taler://refund/taler.example/o1/'),    true);
+        for (const uri of [ undefined, '', 'https://evil.example/', 'javascript:alert(1)', 'taler://withdraw/x' ])
+            assert.equal(isTalerURI(uri), false, String(uri));
+    });
+
+    it('waits for the first step to be paid', () => {
+        const status = evTalerStatusOf(numbered(offer(1, 'EUR:0.60')));
+        assert.equal(status.phase,      'toPay');
+        assert.equal(status.toPay?.step, 1);
+        assert.equal(status.paidSteps,  0);
+        assert.equal(status.paid,       null);
+    });
+
+    it('charges once a step is paid, and offers the next one beside it', () => {
+
+        const paid = evTalerStatusOf(numbered(offer(1, 'EUR:0.60'),
+                                              { seq: 0, type: 'paid', step: 1, orderId: 'o1' },
+                                              { seq: 0, type: 'meterValue', at: 'start' }));
+        assert.equal(paid.phase,     'charging');
+        assert.equal(paid.toPay,     null);
+        assert.equal(paid.started,   true);
+        assert.deepEqual(paid.paid,  { currency: 'EUR', value: 0.6 });
+
+        const next = evTalerStatusOf(numbered(offer(1, 'EUR:0.60'),
+                                              { seq: 0, type: 'paid', step: 1, orderId: 'o1' },
+                                              offer(2, 'EUR:0.70')));
+        assert.equal(next.phase,        'charging');
+        assert.equal(next.toPay?.step,  2);
+        assert.deepEqual(next.paid,     { currency: 'EUR', value: 0.6 });
+
+    });
+
+    it('adds up what the paid steps cost, to the cent', () => {
+        const status = evTalerStatusOf(numbered(offer(1, 'EUR:0.10'), { seq: 0, type: 'paid', step: 1 },
+                                                offer(2, 'EUR:0.20'), { seq: 0, type: 'paid', step: 2 }));
+        assert.deepEqual(status.paid, { currency: 'EUR', value: 0.3 });
+    });
+
+    it('offers nothing to pay once it stopped, nor a step that went unpaid', () => {
+
+        const stopped = evTalerStatusOf(numbered(offer(1, 'EUR:0.60'), { seq: 0, type: 'stopped', reason: 'driver' }));
+        assert.equal(stopped.phase,       'stopped');
+        assert.equal(stopped.toPay,       null);
+        assert.equal(stopped.stopReason,  'driver');
+
+        const unpaid = evTalerStatusOf(numbered(offer(1, 'EUR:0.60'), { seq: 0, type: 'paid', step: 1 },
+                                                offer(2, 'EUR:0.60'), { seq: 0, type: 'unpaid', step: 2 }));
+        assert.equal(unpaid.toPay, null);
+
+    });
+
+    it('tells an offer that failed the checks', () => {
+        const status = evTalerStatusOf(numbered({ seq: 0, type: 'refused', step: 1 }, { seq: 0, type: 'stopped', reason: 'refused' }));
+        assert.equal(status.refused,  true);
+        assert.equal(status.phase,    'stopped');
+    });
+
+    it('is settled with the settlement', () => {
+        const status = evTalerStatusOf(numbered(offer(1, 'EUR:0.60'), { seq: 0, type: 'paid', step: 1 },
+                                                { seq: 0, type: 'stopped', reason: 'driver' },
+                                                { seq: 0, type: 'settlement', statement: { price: '0.24', paid: '0.60', refunded: '0.36', currency: 'EUR' },
+                                                  refunds: [ { orderId: 'o1', amount: 'EUR:0.36' } ] }));
+        assert.equal(status.phase,                          'settled');
+        assert.equal(status.settlement?.refunds?.[0]?.amount, 'EUR:0.36');
+    });
+
+    it('reads options and events only from answers that are ok', () => {
+
+        assert.equal(evTalerOptionsOf({ ok: false, reason: 'gone' }), null);
+        assert.equal(evTalerOptionsOf({ ok: true, currency: 'EUR' }), null);
+        assert.ok(evTalerOptionsOf({ ok: true, currency: 'EUR', rates: {}, steps: [], exchanges: [] }));
+
+        assert.equal(evTalerEventsOf(null), null);
+        assert.deepEqual(evTalerEventsOf({ ok: true, events: [ { seq: 1, type: 'offer' }, { type: 'nothing' } ], ended: true }),
+                         { events: [ { seq: 1, type: 'offer' } ], ended: true });
+
+    });
+
+    it('says a step in the words of the phone', () => {
+        assert.equal(stepWords({ quantity: '5',  unit: 'kWh' }, vocabularyOf('de'), 'de'), '5 kWh');
+        assert.equal(stepWords({ quantity: '15', unit: 'min' }, vocabularyOf('de'), 'de'), '15 Minuten');
+        assert.equal(stepWords({ quantity: '15', unit: 'min' }, vocabularyOf('en'), 'en'), '15 minutes');
     });
 
 });

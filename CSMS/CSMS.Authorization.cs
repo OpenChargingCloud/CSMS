@@ -259,7 +259,7 @@ namespace cloud.charging.open.CSMS
             // The token a charge paid for on the payment page was started with
             // (see CSMS.WebPayments.Charging.cs): this operator's own, for that
             // station and that charge alone, and no partner's to judge.
-            if (Request.IdToken.Type == IdTokenType.Central && IsWebPaymentToken(station, uid))
+            if (Request.IdToken.Type == IdTokenType.Central && (IsWebPaymentToken(station, uid) || IsEVTalerToken(station, uid)))
                 return new AuthorizeResponse(
                            Request:      Request,
                            IdTokenInfo:  new IdTokenInfo(

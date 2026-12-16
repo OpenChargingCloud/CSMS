@@ -125,16 +125,19 @@ namespace cloud.charging.open.CSMS
         private void BuildWebPaymentTransactions()
         {
 
-            csms01.OCPP.OUT.OnTransactionEventResponseSent += (timestamp, sender, connection, request, response, runtime, sentMessageResult, cancellationToken) => {
+            csms01.OCPP.OUT.OnTransactionEventResponseSent += async (timestamp, sender, connection, request, response, runtime, sentMessageResult, cancellationToken) => {
 
-                if (paySessions.IsEmpty)
-                    return Task.CompletedTask;
+                if (!paySessions.IsEmpty)
+                    await TransactionEventOfAWebPayment(request);
 
-                return TransactionEventOfAWebPayment(request);
+                // Paid for with EV Taler: see CSMS.EVTaler.Charging.cs.
+                if (!evTalerCharges.IsEmpty)
+                    await TransactionEventOfEVTaler(request);
 
             };
 
             BuildWebPaymentTransactions16();
+            BuildEVTalerCharging();
 
         }
 
@@ -1280,6 +1283,8 @@ namespace cloud.charging.open.CSMS
                 var now        = TimeProvider.GetUtcNow();
                 var failing    = new List<(WebPaymentSession Session, String Failure)>();
                 var capturing  = new List<WebPaymentSession>();
+
+                MakeRoomForEVTalerPages(now);
 
                 lock (payLock)
                 {

@@ -14,6 +14,8 @@ export type Reason =
     | 'expired' | 'invalid' | 'occupied' | 'outOfOrder' | 'offline'
     | 'reserved' | 'noPrice' | 'tooMany' | 'gone'
     | 'busy' | 'used' | 'noPayment' | 'notYours' | 'notNow'
+    // Paying in steps with GNU Taler - see CSMS.EVTaler.Page.cs.
+    | 'evTalerStep' | 'evTalerExchange' | 'evTalerFailed' | 'evTalerInvalid'
     // Not the CSMS's: the page could not reach it, or did not understand it.
     | 'unreachable';
 
@@ -65,7 +67,7 @@ export interface Tariff {
 }
 
 /** Where a payment session stands - see WebPaymentSession.cs. */
-export type State = 'checked' | 'paying' | 'starting' | 'charging' | 'stopping' | 'ended' | 'failed';
+export type State = 'checked' | 'paying' | 'starting' | 'charging' | 'stopping' | 'ended' | 'failed' | 'evTaler';
 
 /** Why a payment never started a charge. */
 export type Failure = 'declined' | 'timeout' | 'refused' | 'offline';
@@ -213,6 +215,8 @@ export interface ChargingView {
     };
     tariff:   Tariff;
     payment:  { available: boolean; provider?: string; hold?: number; currency?: string; timeoutSeconds?: number };
+    /** Whether it can be paid in steps with GNU Taler - and, once it is, the session. */
+    evTaler?: boolean | EVTalerSession;
 }
 
 export interface Refusal {
@@ -226,7 +230,8 @@ export type Answer = ChargingView | Refusal;
 const reasons: ReadonlySet<string> = new Set<Reason>([
     'expired', 'invalid', 'occupied', 'outOfOrder', 'offline',
     'reserved', 'noPrice', 'tooMany', 'gone', 'unreachable',
-    'busy', 'used', 'noPayment', 'notYours', 'notNow'
+    'busy', 'used', 'noPayment', 'notYours', 'notNow',
+    'evTalerStep', 'evTalerExchange', 'evTalerFailed', 'evTalerInvalid'
 ]);
 
 /**
@@ -325,6 +330,196 @@ export function addressAfter(route: Route, answer: Answer): string | null {
 }
 
 // ---------------------------------------------------------------------------
+// Paying in steps with GNU Taler (EV Taler) - see CSMS.EVTaler.Page.cs
+// ---------------------------------------------------------------------------
+
+/** A step: what one payment buys, e.g. { quantity: '5', unit: 'kWh' }. */
+export interface EVTalerStep {
+    quantity:  string;
+    unit:      'kWh' | 'min' | string;
+}
+
+/** An exchange of GNU Taler the merchant takes coins of. */
+export interface EVTalerExchange {
+    masterPublicKey:  string;
+    baseURL:          string;
+    currency:         string;
+    name?:            string;
+}
+
+/** What a session at the EVSE can be asked for, as the roaming network proves it. */
+export interface EVTalerOptions {
+    currency:   string;
+    rates:      { perKWh?: string; perHour?: string; flat?: string };
+    steps:      EVTalerStep[];
+    exchanges:  EVTalerExchange[];
+}
+
+/** A session, as the page session says it. */
+export interface EVTalerSession {
+    sessionId:  string;
+    exchange:   string;
+    step:       EVTalerStep;
+    cap?:       string;
+    events:     string;
+    lastEvent:  number;
+    stopped:    boolean;
+    settled:    boolean;
+}
+
+/** One event of a session, numbered from 1, as the offers server of WWCP_POI says them. */
+export interface EVTalerEvent {
+    seq:           number;
+    type:          'offer' | 'refused' | 'paid' | 'unpaid' | 'meterValue' | 'stopped' | 'settlement' | string;
+    step?:         number;
+    orderId?:      string;
+    talerPayURI?:  string;
+    amount?:       string;
+    covers?:       { from?: string; to?: string; unit?: string };
+    payDeadline?:  string;
+    at?:           string;
+    reason?:       string;
+    statement?:    { price?: string; paid?: string; refunded?: string; currency?: string; energy?: string };
+    refunds?:      { orderId: string; amount: string; talerRefundURI?: string }[];
+}
+
+/** Where a session stands, read from its events. */
+export interface EVTalerStatus {
+    /** Waiting for a step to be paid, charging, stopped, or settled. */
+    phase:       'toPay' | 'charging' | 'stopped' | 'settled';
+    /** The offer to pay now: the last one, neither paid nor given up. */
+    toPay:       EVTalerEvent | null;
+    paidSteps:   number;
+    /** What the paid steps cost together. */
+    paid:        { currency: string; value: number } | null;
+    /** Whether the station said it began, with the reading its meter signed. */
+    started:     boolean;
+    stopReason:  string | null;
+    /** Whether an offer failed the checks of the CSMS. */
+    refused:     boolean;
+    settlement:  EVTalerEvent | null;
+}
+
+/** An amount as GNU Taler writes it, "EUR:0.60". */
+export function talerAmountOf(text: string | undefined): { currency: string; value: number } | null {
+    const match = /^([A-Z]{3,11}):([0-9]+(?:\.[0-9]+)?)$/.exec(text ?? '');
+    return match ? { currency: match[1]!, value: Number(match[2]) } : null;
+}
+
+/** Only links of GNU Taler's own scheme are offered, nothing else an answer might name. */
+export function isTalerURI(uri: string | undefined): boolean {
+    return /^taler:\/\/(pay|refund)\//i.test(uri ?? '');
+}
+
+/** Where a session stands, as its events say it. */
+export function evTalerStatusOf(events: readonly EVTalerEvent[]): EVTalerStatus {
+
+    const paidSteps   = new Set<number>();
+    const givenUp     = new Set<number>();
+    let   lastOffer   = null as EVTalerEvent | null;
+    let   started     = false;
+    let   stopReason  = null as string | null;
+    let   refused     = false;
+    let   settlement  = null as EVTalerEvent | null;
+    let   paid        = null as { currency: string; value: number } | null;
+
+    const offers = new Map<number, EVTalerEvent>();
+
+    for (const event of events) {
+        switch (event.type) {
+            case 'offer':
+                lastOffer = event;
+                if (event.step !== undefined) offers.set(event.step, event);
+                break;
+            case 'paid':
+                if (event.step !== undefined) paidSteps.add(event.step);
+                break;
+            case 'unpaid':
+                if (event.step !== undefined) givenUp.add(event.step);
+                break;
+            case 'refused':
+                refused = true;
+                break;
+            case 'meterValue':
+                if (event.at === 'start') started = true;
+                break;
+            case 'stopped':
+                stopReason = event.reason ?? '';
+                break;
+            case 'settlement':
+                settlement = event;
+                break;
+        }
+    }
+
+    for (const step of paidSteps) {
+        const amount = talerAmountOf(offers.get(step)?.amount);
+        if (amount)
+            paid = { currency: amount.currency, value: Math.round(((paid?.value ?? 0) + amount.value) * 100) / 100 };
+    }
+
+    const toPay = stopReason === null && lastOffer?.step !== undefined &&
+                  !paidSteps.has(lastOffer.step) && !givenUp.has(lastOffer.step)
+                      ? lastOffer
+                      : null;
+
+    return {
+        phase:      settlement !== null ? 'settled'
+                  : stopReason !== null ? 'stopped'
+                  : toPay !== null && paidSteps.size === 0 ? 'toPay'
+                  : 'charging',
+        toPay,
+        paidSteps:  paidSteps.size,
+        paid,
+        started,
+        stopReason,
+        refused,
+        settlement
+    };
+
+}
+
+/** The options of a session, where the answer gives them. */
+export function evTalerOptionsOf(json: unknown): EVTalerOptions | null {
+
+    if (typeof json !== 'object' || json === null)
+        return null;
+
+    const answer = json as Record<string, unknown>;
+
+    return answer['ok'] === true &&
+           typeof answer['currency'] === 'string' &&
+           Array.isArray(answer['steps']) &&
+           Array.isArray(answer['exchanges'])
+               ? json as EVTalerOptions
+               : null;
+
+}
+
+/** The events of an answer, and whether there will be no more. */
+export function evTalerEventsOf(json: unknown): { events: EVTalerEvent[]; ended: boolean } | null {
+
+    if (typeof json !== 'object' || json === null)
+        return null;
+
+    const answer = json as Record<string, unknown>;
+
+    return answer['ok'] === true && Array.isArray(answer['events'])
+               ? { events: (answer['events'] as EVTalerEvent[]).filter(event => typeof event?.seq === 'number' && typeof event?.type === 'string'),
+                   ended:  answer['ended'] === true }
+               : null;
+
+}
+
+/** A step in words: "5 kWh", "15 Minuten". */
+export function stepWords(step: EVTalerStep, words: Vocabulary, language: Language): string {
+    const quantity = Number(step.quantity).toLocaleString(language === 'de' ? 'de-DE' : 'en-GB', { maximumFractionDigits: 3 });
+    return step.unit === 'min'
+               ? words.evTaler.minutes(quantity)
+               : `${quantity} ${step.unit}`;
+}
+
+// ---------------------------------------------------------------------------
 // Words
 // ---------------------------------------------------------------------------
 
@@ -415,6 +610,36 @@ export interface Vocabulary {
     fakeAccept:       string;
     fakeDecline:      string;
     fakeNoAnswer:     string;
+    evTaler:          EVTalerWords;
+}
+
+/** What the page says of paying in steps with GNU Taler. */
+export interface EVTalerWords {
+    payInSteps:      string;
+    how:             string;
+    step:            string;
+    exchange:        string;
+    cap:             string;
+    capNote:         string;
+    ask:             string;
+    rates:           (perKWh: string | null, perHour: string | null, flat: string | null) => string;
+    minutes:         (quantity: string) => string;
+    offer:           (step: number, amount: string) => string;
+    covers:          (from: string, to: string, unit: string) => string;
+    payInWallet:     string;
+    payBy:           (time: string) => string;
+    waiting:         string;
+    charging:        (steps: number) => string;
+    paidSoFar:       (amount: string) => string;
+    nextStep:        string;
+    stopped:         Record<string, string>;
+    refused:         string;
+    settlement:      string;
+    price:           string;
+    paid:            string;
+    refunded:        string;
+    collectRefund:   string;
+    noStatement:     string;
 }
 
 const de: Vocabulary = {
@@ -435,7 +660,11 @@ const de: Vocabulary = {
         used:         { headline: 'Mit diesem Code wurde schon bezahlt', text: 'Bitte scanne den QR-Code am Ladepunkt noch einmal.' },
         noPayment:    { headline: 'Bezahlen ist hier nicht möglich',  text: 'An diesem Ladepunkt kann über diese Seite nicht bezahlt werden.' },
         notYours:     { headline: 'Das darf nur, wer bezahlt hat',    text: 'Beenden kann die Ladung nur das Gerät, mit dem bezahlt wurde, oder wer den Link dazu hat.' },
-        notNow:       { headline: 'Das geht gerade nicht',            text: 'Bitte versuche es gleich noch einmal.' }
+        notNow:       { headline: 'Das geht gerade nicht',            text: 'Bitte versuche es gleich noch einmal.' },
+        evTalerStep:      { headline: 'Diese Schrittgröße gibt es hier nicht', text: 'Bitte wähle eine der angebotenen Schrittgrößen.' },
+        evTalerExchange:  { headline: 'Diese Taler nimmt der Betreiber nicht',  text: 'Bitte wähle einen der angebotenen Exchanges.' },
+        evTalerFailed:    { headline: 'Mit GNU Taler geht es gerade nicht',     text: 'Es kam kein Angebot zustande, das die Prüfung bestanden hat. Bitte scanne den QR-Code noch einmal oder bezahle anders.' },
+        evTalerInvalid:   { headline: 'Das geht so nicht',                      text: 'Bitte wähle eine Schrittgröße und einen Exchange.' }
     },
     tryAgainIn:       seconds => `Neuer Versuch in ${seconds} s möglich.`,
     scanAgain:        'QR-Code erneut scannen',
@@ -526,7 +755,42 @@ const de: Vocabulary = {
     fakeAmount:       amount => `Es sollen ${amount} vorgemerkt werden. Hier wird kein Geld bewegt: Wie soll die Zahlung ausgehen?`,
     fakeAccept:       'Zahlung annehmen',
     fakeDecline:      'Zahlung ablehnen',
-    fakeNoAnswer:     'Nicht antworten'
+    fakeNoAnswer:     'Nicht antworten',
+    evTaler: {
+        payInSteps:     'In Schritten mit GNU Taler bezahlen',
+        how:            'Du bezahlst jeden Schritt vorab mit deiner Taler-Wallet und lädst bis dahin; kurz vor dem Ende kommt das Angebot für den nächsten. Was du bezahlt und nicht geladen hast, bekommst du zurück.',
+        step:           'Schrittgröße',
+        exchange:       'Exchange deiner Taler',
+        cap:            'Höchstens (freiwillig)',
+        capNote:        'Mehr als diesen Betrag bietet die Seite nicht an.',
+        ask:            'Ersten Schritt anfordern',
+        rates:          (perKWh, perHour, flat) => [ perKWh ? `${perKWh} pro kWh` : null, perHour ? `${perHour} pro Stunde` : null, flat ? `${flat} je Ladevorgang` : null ].filter(Boolean).join(', '),
+        minutes:        quantity => `${quantity} Minuten`,
+        offer:          (step, amount) => `Schritt ${step}: ${amount}`,
+        covers:         (from, to, unit) => unit === 'min' ? `für die Minuten ${from} bis ${to}` : `für ${from} bis ${to} ${unit}`,
+        payInWallet:    'Mit der Taler-Wallet bezahlen',
+        payBy:          time => `Bitte bis ${time} bezahlen.`,
+        waiting:        'Warte auf die Zahlung …',
+        charging:       steps => steps === 1 ? 'Es wird geladen; ein Schritt ist bezahlt.' : `Es wird geladen; ${steps} Schritte sind bezahlt.`,
+        paidSoFar:      amount => `Bezahlt bisher: ${amount}`,
+        nextStep:       'Der nächste Schritt ist da:',
+        stopped: {
+            driver:     'Die Ladung wurde beendet.',
+            vehicle:    'Das Fahrzeug hat die Ladung beendet.',
+            cap:        'Die Ladung hat deinen Höchstbetrag erreicht.',
+            unpaid:     'Ein Schritt wurde nicht rechtzeitig bezahlt; die Ladung ist beendet.',
+            limit:      'Was bezahlt war, ist geladen; die Ladung ist beendet.',
+            operator:   'Der Betreiber hat die Ladung beendet.',
+            refused:    'Die Ladestation hat die Ladung nicht gestartet.'
+        },
+        refused:        'Ein Angebot hat die Prüfung dieser Seite nicht bestanden; die Sitzung wurde beendet.',
+        settlement:     'Abrechnung',
+        price:          'Preis',
+        paid:           'Bezahlt',
+        refunded:       'Erstattet',
+        collectRefund:  'Erstattung in der Wallet abholen',
+        noStatement:    'Ohne signierten Zählerstand ist nichts abzurechnen: alles Bezahlte wird erstattet.'
+    }
 };
 
 const en: Vocabulary = {
@@ -547,7 +811,11 @@ const en: Vocabulary = {
         used:         { headline: 'This code was already paid with',    text: 'Please scan the QR code at the charging point again.' },
         noPayment:    { headline: 'Paying is not possible here',        text: 'This charging point cannot be paid for on this page.' },
         notYours:     { headline: 'Only whoever paid may do that',      text: 'Only the device that paid, or whoever has its link, can stop the charge.' },
-        notNow:       { headline: 'Not possible right now',             text: 'Please try again in a moment.' }
+        notNow:       { headline: 'Not possible right now',             text: 'Please try again in a moment.' },
+        evTalerStep:      { headline: 'That step size is not offered here', text: 'Please choose one of the step sizes offered.' },
+        evTalerExchange:  { headline: 'The operator does not take these Taler', text: 'Please choose one of the exchanges offered.' },
+        evTalerFailed:    { headline: 'GNU Taler does not work right now',   text: 'No offer came about that passed the checks. Please scan the QR code again or pay another way.' },
+        evTalerInvalid:   { headline: 'That does not work',                  text: 'Please choose a step size and an exchange.' }
     },
     tryAgainIn:       seconds => `You can try again in ${seconds} s.`,
     scanAgain:        'Scan the QR code again',
@@ -638,7 +906,42 @@ const en: Vocabulary = {
     fakeAmount:       amount => `${amount} is to be held. No money moves here: how should the payment go?`,
     fakeAccept:       'Accept the payment',
     fakeDecline:      'Decline the payment',
-    fakeNoAnswer:     'Do not answer'
+    fakeNoAnswer:     'Do not answer',
+    evTaler: {
+        payInSteps:     'Pay in steps with GNU Taler',
+        how:            'You pay each step in advance with your Taler wallet and charge up to it; shortly before its end the offer for the next one comes. What you paid and did not charge is refunded.',
+        step:           'Step size',
+        exchange:       'Exchange of your Taler',
+        cap:            'At most (optional)',
+        capNote:        'The page offers nothing beyond this amount.',
+        ask:            'Ask for the first step',
+        rates:          (perKWh, perHour, flat) => [ perKWh ? `${perKWh} per kWh` : null, perHour ? `${perHour} per hour` : null, flat ? `${flat} per session` : null ].filter(Boolean).join(', '),
+        minutes:        quantity => `${quantity} minutes`,
+        offer:          (step, amount) => `Step ${step}: ${amount}`,
+        covers:         (from, to, unit) => unit === 'min' ? `for minutes ${from} to ${to}` : `for ${from} to ${to} ${unit}`,
+        payInWallet:    'Pay with the Taler wallet',
+        payBy:          time => `Please pay by ${time}.`,
+        waiting:        'Waiting for the payment …',
+        charging:       steps => steps === 1 ? 'Charging; one step is paid.' : `Charging; ${steps} steps are paid.`,
+        paidSoFar:      amount => `Paid so far: ${amount}`,
+        nextStep:       'The next step is here:',
+        stopped: {
+            driver:     'The charge was stopped.',
+            vehicle:    'The vehicle stopped the charge.',
+            cap:        'The charge reached your maximum amount.',
+            unpaid:     'A step was not paid in time; the charge has ended.',
+            limit:      'What was paid has been charged; the charge has ended.',
+            operator:   'The operator stopped the charge.',
+            refused:    'The charging station did not start the charge.'
+        },
+        refused:        'An offer did not pass the checks of this page; the session was ended.',
+        settlement:     'Settlement',
+        price:          'Price',
+        paid:           'Paid',
+        refunded:       'Refunded',
+        collectRefund:  'Collect the refund in the wallet',
+        noStatement:    'Without a signed meter reading there is nothing to bill: everything paid is refunded.'
+    }
 };
 
 /** The link that brings back the stop button, from another phone if need be. */
