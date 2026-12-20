@@ -326,6 +326,61 @@ namespace cloud.charging.open.CSMS.Tests
 
         #endregion
 
+        #region ManyWhoAskAtOnce_GiveTheTariffOnce()
+
+        /// <summary>
+        /// A StatusNotification and a tariff of OCPI at the same moment: the
+        /// EVSE is given its tariff once, not by each who asked.
+        /// </summary>
+        [Test]
+        public async Task ManyWhoAskAtOnce_GiveTheTariffOnce()
+        {
+
+            TheStationGoesAlong();
+            await AtTheLocation();
+            await WithAPrice();
+            await Given(1);
+
+            // A changed tariff, to be given again: by the CSMS itself, now that
+            // OCPI told it, and by each of the 32 below - all at once.
+            var changed = await StationsAtLocations.Of(CSMS).CommonAPI.AddOrUpdateTariff(
+                                    new V.Tariff(
+                                        CSMS.PartyId.CountryCode,
+                                        CSMS.PartyId.PartyId,
+                                        Tariff_Id.Parse(TariffId),
+                                        Currency.EUR,
+                                        [ new V.TariffElement(new V.PriceComponent(TariffDimension.ENERGY, 0.59m, 19m)) ],
+                                        V.TaxIncluded.Yes,
+                                        TariffType.AD_HOC_PAYMENT,
+                                        LastUpdated: DateTimeOffset.UtcNow.AddMinutes(1)
+                                    )
+                                );
+
+            Assert.That(changed.IsSuccess, Is.True, changed.ErrorResponse);
+
+            var go      = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var askers  = Enumerable.Range(0, 32).
+                                     Select(_ => Task.Run(async () => {
+                                                     await go.Task;
+                                                     return await CSMS.GiveDefaultTariff(NetworkingNode_Id.Parse("cs001"), 1);
+                                                 })).
+                                     ToArray();
+
+            go.SetResult();
+
+            Assert.That(await Task.WhenAll(askers), Is.All.True);
+
+            // The 32 are done, their tariffs given; the CSMS's own may still
+            // be on its way - but none after it.
+            var given = await Given(2);
+
+            Assert.That(given,                                         Has.Length.EqualTo(2));
+            Assert.That(given[1]["tariff"]?.Value<String>("tariffId"), Is.Not.EqualTo(given[0]["tariff"]?.Value<String>("tariffId")));
+
+        }
+
+        #endregion
+
         #region AStationThatRegisters_IsGivenItAgain()
 
         /// <summary>
@@ -384,7 +439,10 @@ namespace cloud.charging.open.CSMS.Tests
 
             var given = await Given(2);
 
-            Assert.That(given[1]["tariff"]?.Value<String>("tariffId"),                      Is.Not.EqualTo(given[0]["tariff"]?.Value<String>("tariffId")));
+            // Should it fail once more, all that was given, and to which EVSE.
+            var all   = String.Join(", ", given.Select(call => $"EVSE {call.Value<Int32>("evseId")}: {call["tariff"]?.Value<String>("tariffId")}"));
+
+            Assert.That(given[1]["tariff"]?.Value<String>("tariffId"),                      Is.Not.EqualTo(given[0]["tariff"]?.Value<String>("tariffId")), all);
             Assert.That(given[1]["tariff"]?["energy"]?["prices"]?[0]?.Value<Decimal>("priceKwh"), Is.EqualTo(Math.Round(0.59m / 1.19m, 6)).Within(0.0000001m));
 
         }

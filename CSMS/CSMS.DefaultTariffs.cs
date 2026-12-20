@@ -206,11 +206,27 @@ namespace cloud.charging.open.CSMS
             var key       = (Station.ToString(), EVSEId);
             var tariffId  = DefaultTariff.IdOf(tariff);
 
-            // Given, or being given: once is enough.
-            if (defaultTariffsGiven.TryGetValue(key, out var given) && given == tariffId)
-                return true;
+            // Given, or being given: once is enough. Claimed in one step, so
+            // that two who ask at the same time - a StatusNotification and a
+            // tariff of OCPI added at once - do not both give it.
+            while (true)
+            {
 
-            defaultTariffsGiven[key] = tariffId;
+                if (defaultTariffsGiven.TryGetValue(key, out var given))
+                {
+
+                    if (given == tariffId)
+                        return true;
+
+                    if (defaultTariffsGiven.TryUpdate(key, tariffId, given))
+                        break;
+
+                }
+
+                else if (defaultTariffsGiven.TryAdd(key, tariffId))
+                    break;
+
+            }
 
             try
             {
