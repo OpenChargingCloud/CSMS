@@ -91,7 +91,7 @@ namespace cloud.charging.open.CSMS.Tests
 
             var tariff = DefaultTariff.ToOCPP(Tariff(V.TaxIncluded.Yes, [ Element(null, Price(TariffDimension.ENERGY, 0.49m)) ]));
 
-            Assert.That(tariff.Id.ToString(),        Is.EqualTo("ADHOC@" + DateTimeOffset.Parse("2026-12-01T00:00:00Z").ToUnixTimeSeconds()));
+            Assert.That(tariff.Id.ToString(),        Does.Match("^ADHOC@[0-9a-f]{12}$"));
             Assert.That(tariff.Currency,             Is.EqualTo(Currency.EUR));
 
             var price = tariff.Energy!.Prices.Single();
@@ -235,6 +235,38 @@ namespace cloud.charging.open.CSMS.Tests
 
             Assert.That(DefaultTariff.IdOf(after), Is.Not.EqualTo(DefaultTariff.IdOf(before)));
             Assert.That(DefaultTariff.IdOf(after), Does.StartWith("ADHOC@"));
+
+        }
+
+        /// <summary>
+        /// OCPI takes a change a few milliseconds later: it is another tariff
+        /// all the same, and not one the station holds already.
+        /// </summary>
+        [Test]
+        public void TwoChangesWithinASecond_AreTwoTariffs()
+        {
+
+            var at     = DateTimeOffset.Parse("2026-12-02T10:43:52.100Z");
+            var before = Tariff(V.TaxIncluded.Yes, [ Element(null, Price(TariffDimension.ENERGY, 0.49m)) ], LastUpdated: at);
+            var after  = Tariff(V.TaxIncluded.Yes, [ Element(null, Price(TariffDimension.ENERGY, 0.59m)) ], LastUpdated: at.AddMilliseconds(300));
+
+            Assert.That(DefaultTariff.IdOf(after), Is.Not.EqualTo(DefaultTariff.IdOf(before)));
+
+        }
+
+        /// <summary>
+        /// The same prices updated again are the same tariff: the station
+        /// holds it already, and need not be given it again.
+        /// </summary>
+        [Test]
+        public void TheSamePricesUpdatedAgain_AreTheSameTariff()
+        {
+
+            var before = Tariff(V.TaxIncluded.Yes, [ Element(null, Price(TariffDimension.ENERGY, 0.49m)) ]);
+            var after  = Tariff(V.TaxIncluded.Yes, [ Element(null, Price(TariffDimension.ENERGY, 0.49m)) ], LastUpdated: DateTimeOffset.Parse("2026-12-02T00:00:00Z"));
+
+            Assert.That(DefaultTariff.IdOf(after),               Is.EqualTo(DefaultTariff.IdOf(before)));
+            Assert.That(DefaultTariff.ToOCPP(after).Id.ToString(), Is.EqualTo(DefaultTariff.IdOf(after)));
 
         }
 

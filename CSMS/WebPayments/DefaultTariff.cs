@@ -17,6 +17,11 @@
 
 #region Usings
 
+using System.Text;
+using System.Security.Cryptography;
+
+using Newtonsoft.Json;
+
 using org.GraphDefined.Vanaheimr.Illias;
 
 using cloud.charging.open.protocols.OCPI;
@@ -78,6 +83,11 @@ namespace cloud.charging.open.CSMS.WebPayments
         /// </summary>
         /// <param name="Tariff">An ad hoc tariff of OCPI 2.3.0.</param>
         public static OCPPv2_1.Tariff ToOCPP(V.Tariff Tariff)
+
+            => ToOCPP(Tariff, OCPPv2_1.Tariff_Id.Parse(IdOf(Tariff)));
+
+
+        private static OCPPv2_1.Tariff ToOCPP(V.Tariff Tariff, OCPPv2_1.Tariff_Id Id)
         {
 
             var energy   = new List<OCPPv2_1.TariffEnergyPrice>();
@@ -140,7 +150,7 @@ namespace cloud.charging.open.CSMS.WebPayments
             }
 
             return new OCPPv2_1.Tariff(
-                       Id:            OCPPv2_1.Tariff_Id.Parse(IdOf(Tariff)),
+                       Id:            Id,
                        Currency:      Tariff.Currency,
                        Description:   DescriptionOf(Tariff),
                        ValidFrom:     Tariff.Start,
@@ -174,15 +184,29 @@ namespace cloud.charging.open.CSMS.WebPayments
         #region IdOf(Tariff)
 
         /// <summary>
-        /// The id of the tariff of OCPP 2.1: that of OCPI and when it was last
-        /// updated. A station may refuse a tariff whose id it holds already
-        /// with other prices (DuplicateTariffId); a change of the tariff of
-        /// OCPI is a tariff of another id. The same id is the same tariff, and
-        /// need not be given again.
+        /// The id of the tariff of OCPP 2.1: that of OCPI and a hash of what
+        /// the station is given. A station may refuse a tariff whose id it
+        /// holds already with other prices (DuplicateTariffId); a change of the
+        /// prices is a tariff of another id. The same id is the same tariff,
+        /// and need not be given again.
         /// </summary>
+        /// <remarks>
+        /// Not when it was last updated: OCPI takes any later time, also one
+        /// less than a second later, and two changes within a second were one
+        /// id - the second never given. A change of OCPI the station does not
+        /// see (a reservation, an alternative URL) keeps the id.
+        /// </remarks>
         public static String IdOf(V.Tariff Tariff)
+        {
 
-            => $"{Tariff.Id}@{Tariff.LastUpdated.ToUnixTimeSeconds()}";
+            var json = ToOCPP(Tariff, OCPPv2_1.Tariff_Id.Parse(Tariff.Id.ToString())).ToJSON();
+            json.Remove("tariffId");
+
+            var hash = SHA256.HashData(Encoding.UTF8.GetBytes(json.ToString(Formatting.None)));
+
+            return $"{Tariff.Id}@{Convert.ToHexString(hash, 0, 6).ToLowerInvariant()}";
+
+        }
 
         #endregion
 
