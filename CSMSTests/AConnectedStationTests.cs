@@ -125,11 +125,26 @@ namespace cloud.charging.open.CSMS.Tests
         /// all of its tests.
         /// </remarks>
         [SetUp]
-        public async Task ConnectTheStation()
+        public Task ConnectTheStation()
+
+            => Connect((action, payload, n) => []);
+
+        /// <summary>
+        /// The station gone and connected again - to the CSMS as it is now,
+        /// say after a restart -, answering with the given CALLs from its
+        /// first frame on.
+        /// </summary>
+        protected async Task ReconnectTheStation(Func<String, JObject, Int32, JArray[]> OnCall)
+        {
+            await DisconnectTheStation();
+            await Connect(OnCall);
+        }
+
+        private async Task Connect(Func<String, JObject, Int32, JArray[]> OnCall)
         {
 
-            stop    = new CancellationTokenSource();
-            OnCall  = (action, payload, n) => [];
+            stop         = new CancellationTokenSource();
+            this.OnCall  = OnCall;
             Calls.Clear();
             answersOfTheCSMS.Clear();
 

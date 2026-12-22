@@ -217,6 +217,16 @@ namespace cloud.charging.open.CSMS.WebPayments
         public String?          MeterPublicKey      { get; set; }
 
         /// <summary>
+        /// An end the station said, signed without the key of its meter, that
+        /// waits for the key to be asked for: when it ended, why, and whether
+        /// over OCPP 1.6. Written down, so that a CSMS started anew asks again
+        /// and settles it - see CSMS.MeterKeys.cs.
+        /// </summary>
+        public DateTimeOffset?  KeylessEndAt        { get; set; }
+        public String?          KeylessEndReason    { get; set; }
+        public Boolean          KeylessEndOCPP16    { get; set; }
+
+        /// <summary>
         /// What the meter said while the charge ran, since its start - the
         /// settlement is worked out from it.
         /// </summary>
@@ -514,7 +524,16 @@ namespace cloud.charging.open.CSMS.WebPayments
             if (StoppedReason   is not null) json.Add("stoppedReason",   StoppedReason);
             if (SignedMeterData is not null) json.Add("signedMeterData", SignedMeterData);
             if (MeterPublicKey  is not null) json.Add("meterPublicKey",  MeterPublicKey);
-            if (Cost            is not null) json.Add("cost",            Cost.Value);
+
+            if (KeylessEndAt is DateTimeOffset keylessEnd)
+            {
+                var end = new JObject(new JProperty("at", keylessEnd.ToString("o")));
+                if (KeylessEndReason is not null) end.Add("reason", KeylessEndReason);
+                if (KeylessEndOCPP16)             end.Add("ocpp16", true);
+                json.Add("keylessEnd", end);
+            }
+
+            if (Cost           is not null) json.Add("cost",            Cost.Value);
             if (Captured        is not null) json.Add("captured",        Captured.Value);
             if (Settlement      is not null) json.Add("settlement",      Settlement.DeepClone());
             if (LimitReached)                json.Add("limitReached",    true);
@@ -619,6 +638,14 @@ namespace cloud.charging.open.CSMS.WebPayments
             Session.StartRequested   = Timestamp(JSON, "startRequested",  out var requested) ? requested : null;
             Session.Started          = Timestamp(JSON, "started",         out var started)   ? started   : null;
             Session.Ended            = Timestamp(JSON, "ended",           out var ended)     ? ended     : null;
+
+            if (JSON["keylessEnd"] is JObject keylessEnd &&
+                Timestamp(keylessEnd, "at", out var keylessEndAt))
+            {
+                Session.KeylessEndAt      = keylessEndAt;
+                Session.KeylessEndReason  = keylessEnd.Value<String>("reason");
+                Session.KeylessEndOCPP16  = keylessEnd.Value<Boolean?>("ocpp16") ?? false;
+            }
 
             return true;
 

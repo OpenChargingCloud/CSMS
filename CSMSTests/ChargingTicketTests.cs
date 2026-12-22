@@ -730,11 +730,19 @@ namespace cloud.charging.open.CSMS.Tests
                 ((JObject) payload["transactionInfo"]!).Add("tariffId", TariffId);
 
             if (Signed is not null)
-                ((JObject) payload["meterValue"]![0]!["sampledValue"]![0]!).Add("signedMeterValue", new JObject(
-                    new JProperty("signedMeterData",  Convert.ToBase64String(Encoding.UTF8.GetBytes(Signed))),
-                    new JProperty("encodingMethod",   "OCMF"),
-                    new JProperty("publicKey",        Convert.ToBase64String(PublicKey!))
-                ));
+            {
+
+                var signed = new JObject(
+                                 new JProperty("signedMeterData",  Convert.ToBase64String(Encoding.UTF8.GetBytes(Signed))),
+                                 new JProperty("encodingMethod",   "OCMF")
+                             );
+
+                if (PublicKey is not null)
+                    signed.Add("publicKey", Convert.ToBase64String(PublicKey));
+
+                ((JObject) payload["meterValue"]![0]!["sampledValue"]![0]!).Add("signedMeterValue", signed);
+
+            }
 
             return Message;
 
@@ -1290,6 +1298,101 @@ namespace cloud.charging.open.CSMS.Tests
                 // Sent twice, and kept once.
                 Assert.That(StationsAtLocations.Of(CSMS).CDRs.Count(json => json.Value<String>("id") == OCPIv2_3_0.TicketCDRIdOf(use)),
                             Is.EqualTo(1));
+            });
+
+        }
+
+        #endregion
+
+        #region AnEndThatWaitedForTheKey_IsRecordedAfterARestart()
+
+        /// <summary>
+        /// The CSMS stops while the end of a use of a ticket waits for the key
+        /// of the meter, as a crash leaves it: the use ended, its record not
+        /// made. Started anew, its sweep asks the station again once it is
+        /// back, and makes the record.
+        /// </summary>
+        [Test]
+        public async Task AnEndThatWaitedForTheKey_IsRecordedAfterARestart()
+        {
+
+            await using var emsp = await StubEMSP.Start();
+
+            await ChargingTickets.AddTheEMSP(CSMS, emsp);
+            await AtLOC1(1);
+
+            var (document, spki) = SignedOCMF.OfECDSA(1, 11);
+
+            var file   = Path.Combine(Directory, CSMS.ChargingTicketsDirectoryName, CSMS.TicketUsesFileName);
+            var held   = new ManualResetEventSlim();
+            var asked  = 0;
+
+            OnCall = (action, payload, n) => {
+
+                if (action != "GetVariables")
+                    return [];
+
+                Interlocked.Increment(ref asked);
+                held.Wait(TimeSpan.FromSeconds(20));
+                return [];
+
+            };
+
+            await SendToTheCSMS(ChargingTickets.TransactionEvent("Started", "T1", 0, 1_000));
+
+            await StationsAtLocations.Until(() => CSMS.TicketUseOf("cs001", "T1") is not null,
+                                            "The transaction of the ticket was not kept.");
+
+            await SendToTheCSMS(At(ChargingTickets.TransactionEvent("Ended", "T1", 1, 11_000), DateTimeOffset.UtcNow, Signed: document));
+
+            await StationsAtLocations.Until(() => Volatile.Read(ref asked) == 1, "The key was never asked for.");
+
+            var crashed = File.ReadAllText(file);
+
+            // The CSMS before lets it go without the key, and is started anew
+            // with the file as it was.
+            held.Set();
+
+            await StationsAtLocations.Until(() => CSMS.TicketUseOf("cs001", "T1")?.CDRState == TicketCDRStates.Sent,
+                                            "The use was not recorded before the restart.");
+
+            lock (emsp.CDRs)
+                emsp.CDRs.Clear();
+
+            await RestartTheCSMS(WhileStopped: () => File.WriteAllText(file, crashed));
+
+            Assert.That(CSMS.TicketUseOf("cs001", "T1")?.CDRState, Is.Null, "The use was read back with a record.");
+
+            var askedAgain = 0;
+
+            await ReconnectTheStation((action, payload, n) => {
+
+                if (action != "GetVariables")
+                    return [];
+
+                Interlocked.Increment(ref askedAgain);
+
+                var data = (JObject) payload["getVariableData"]![0]!;
+
+                return [ new JArray(3, "{id}", new JObject(new JProperty("getVariableResult", new JArray(
+                             new JObject(new JProperty("attributeStatus",  "Accepted"),
+                                         new JProperty("component",        data["component"]),
+                                         new JProperty("variable",         data["variable"]),
+                                         new JProperty("attributeValue",   Convert.ToBase64String(Encoding.UTF8.GetBytes("oca:base16:asn1:" + spki)))))))) ];
+
+            });
+
+            await CSMS.SweepTicketUsesNow();
+
+            await StationsAtLocations.Until(() => CSMS.TicketUseOf("cs001", "T1")?.CDRState == TicketCDRStates.Sent,
+                                            $"The use was not recorded after the restart: {CSMS.TicketUseOf("cs001", "T1")?.CDRState} {CSMS.TicketUseOf("cs001", "T1")?.CDRProblem}");
+
+            var use = CSMS.TicketUseOf("cs001", "T1")!;
+
+            Assert.Multiple(() => {
+                Assert.That(Volatile.Read(ref askedAgain),  Is.EqualTo(1), "The key was not asked for again once.");
+                Assert.That(use.MeterPublicKey,             Is.EqualTo(spki).IgnoreCase);
+                Assert.That(emsp.CDRs,                      Has.Count.EqualTo(1));
             });
 
         }

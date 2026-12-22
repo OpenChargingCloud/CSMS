@@ -520,7 +520,10 @@ namespace cloud.charging.open.CSMS
                     // Signed without its key: its record made once it was
                     // asked for - see CSMS.MeterKeys.cs.
                     if (NeedsTheMetersKey(use))
+                    {
+                        usesAwaitingTheKey.Add(use.Key);
                         keyless = use;
+                    }
                     else
                         ended = use;
 
@@ -757,7 +760,10 @@ namespace cloud.charging.open.CSMS
                 // Signed without its key: its record made once it was asked
                 // for - see CSMS.MeterKeys.cs.
                 if (NeedsTheMetersKey(use))
+                {
+                    usesAwaitingTheKey.Add(use.Key);
                     keyless = use;
+                }
 
                 else if (ticket)
                     ended = use;
@@ -1138,9 +1144,11 @@ namespace cloud.charging.open.CSMS
             try
             {
 
-                var now      = TimeProvider.GetUtcNow();
-                var due      = new List<TicketUse>();
-                var reports  = new List<String>();
+                var now         = TimeProvider.GetUtcNow();
+                var due         = new List<TicketUse>();
+                var reports     = new List<String>();
+                var unrecorded  = new List<TicketUse>();
+                var keyless     = new List<TicketUse>();
 
                 lock (ticketLock)
                 {
@@ -1167,6 +1175,26 @@ namespace cloud.charging.open.CSMS
                     due.AddRange(ticketUses.Values.Where(use => use.CDRState == TicketCDRStates.Pending &&
                                                                 (use.NextCDRAttempt ?? now) <= now));
 
+                    // Ended, and no record made: this CSMS stopped while the
+                    // end waited for the key of its meter, or before it made
+                    // the record - see CSMS.MeterKeys.cs.
+                    foreach (var use in ticketUses.Values.Where(use => use.Ended    is not null &&
+                                                                       use.CDRState is null     &&
+                                                                       !usesAwaitingTheKey.Contains(use.Key) &&
+                                                                       IsATicket(use)))
+                    {
+
+                        if (!NeedsTheMetersKey(use))
+                            unrecorded.Add(use);
+
+                        else if (AskAgainNow(use.Key, use.Station, now))
+                        {
+                            usesAwaitingTheKey.Add(use.Key);
+                            keyless.Add(use);
+                        }
+
+                    }
+
                     reports.AddRange(ticketUses.Values.Where (use => use.TwiceReported is null &&
                                                                      use.NextTwiceReport is DateTimeOffset next && next <= now).
                                                        Select(use => use.ShortId).
@@ -1179,6 +1207,15 @@ namespace cloud.charging.open.CSMS
 
                 foreach (var use in due)
                     await SendTicketCDR(use);
+
+                foreach (var use in keyless)
+                {
+                    Log.Info($"The transaction '{use.TransactionId}' of '{use.Station}', of the charging ticket {TicketIds.Masked(use.IdToken)}, ended at {use.Ended:o} and waited for the key of its meter when this CSMS stopped: it is asked for again, and its record made.", "tickets", "transparency");
+                    _ = Task.Run(() => EndWithTheMetersKey(use, IsATicket: true, OCPP16: use.Protocol == "ocpp1.6"));
+                }
+
+                foreach (var use in unrecorded)
+                    await EndOfATicketUse(use);
 
                 foreach (var shortId in reports)
                     await ReportUsedTwice(shortId);

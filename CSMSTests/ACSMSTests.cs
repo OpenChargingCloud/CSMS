@@ -127,6 +127,24 @@ namespace cloud.charging.open.CSMS.Tests
 
         }
 
+        /// <summary>
+        /// The CSMS stopped and started anew on its directory, on fresh ports:
+        /// what it reads is what the last one wrote down - and what
+        /// <paramref name="WhileStopped"/> made of it, say a file as a crash
+        /// left it.
+        /// </summary>
+        protected async Task RestartTheCSMS(Action? WhileStopped = null)
+        {
+
+            await CSMS.DisposeAsync();
+
+            WhileStopped?.Invoke();
+
+            CSMS     = await TestPorts.StartedOnFreshPorts(() => TestCSMSs.New(Directory, Configuration, Clock));
+            BaseURL  = CSMS.WebInterfaceURL.ToString();
+
+        }
+
         [TearDown]
         public async Task StopTheCSMS()
         {

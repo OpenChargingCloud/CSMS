@@ -279,6 +279,9 @@ namespace cloud.charging.open.CSMS
                 if (NeedsTheMetersKey(session))
                 {
                     endsAwaitingTheKey.Add(session.Id);
+                    session.KeylessEndAt      = Request.StopTimestamp;
+                    session.KeylessEndReason  = Request.Reason?.ToString();
+                    session.KeylessEndOCPP16  = true;
                     keyless = session;
                 }
 

@@ -17,6 +17,8 @@
 
 #region Usings
 
+using System.Collections.Concurrent;
+
 using cloud.charging.open.protocols.WWCP.NetworkingNode;
 
 using cloud.charging.open.CSMS.ChargingTickets;
@@ -59,6 +61,14 @@ namespace cloud.charging.open.CSMS
     /// charge settled as before - without it, and said in the log.
     /// </para>
     /// <para>
+    /// An end that waits for the key is written down with the charge. A CSMS
+    /// started anew while one waited asks again once the station is back,
+    /// and settles it then; a station not back within
+    /// <see cref="MetersKeyAfterARestart"/> leaves it settled without the
+    /// key. A use of a ticket that ended without its record made is taken up
+    /// the same way.
+    /// </para>
+    /// <para>
     /// Never asked where the station's message is handled: the answer comes
     /// over the connection whose message that is.
     /// </para>
@@ -74,6 +84,55 @@ namespace cloud.charging.open.CSMS
         /// payment page.
         /// </summary>
         private readonly HashSet<String> endsAwaitingTheKey = [];
+
+        /// <summary>
+        /// The uses of tickets whose end waits for the key of the meter, by
+        /// their keys: not taken up again by the sweep meanwhile. Under the
+        /// lock of the tickets.
+        /// </summary>
+        private readonly HashSet<String> usesAwaitingTheKey = [];
+
+        /// <summary>
+        /// Ends that waited for the key when this CSMS stopped, whose stations
+        /// are not back yet, and when a sweep first found them.
+        /// </summary>
+        private readonly ConcurrentDictionary<String, DateTimeOffset> keylessEndsFound = new();
+
+        /// <summary>
+        /// How long a CSMS started anew waits for the station of an end that
+        /// waited for the key of its meter to come back, before it settles it
+        /// without the key.
+        /// </summary>
+        public static readonly TimeSpan MetersKeyAfterARestart = TimeSpan.FromMinutes(5);
+
+        #endregion
+
+
+        #region (private) AskAgainNow(Id, Station, Now)
+
+        /// <summary>
+        /// Whether an end that waited for the key when this CSMS stopped is to
+        /// be taken up now: once its station is back, to ask again - or, where
+        /// it was not back within <see cref="MetersKeyAfterARestart"/>, to be
+        /// settled without the key.
+        /// </summary>
+        /// <param name="Id">The session, or the key of the use of a ticket.</param>
+        /// <param name="Station">Its station.</param>
+        /// <param name="Now">The time of the sweep.</param>
+        private Boolean AskAgainNow(String          Id,
+                                    String          Station,
+                                    DateTimeOffset  Now)
+        {
+
+            var found = keylessEndsFound.GetOrAdd(Id, Now);
+
+            if (!IsConnected(Station) && found + MetersKeyAfterARestart > Now)
+                return false;
+
+            keylessEndsFound.TryRemove(Id, out _);
+            return true;
+
+        }
 
         #endregion
 
@@ -210,6 +269,10 @@ namespace cloud.charging.open.CSMS
 
                 endsAwaitingTheKey.Remove(Session.Id);
 
+                Session.KeylessEndAt      = null;
+                Session.KeylessEndReason  = null;
+                Session.KeylessEndOCPP16  = false;
+
                 if (key is not null)
                     Session.MeterPublicKey = key;
 
@@ -237,19 +300,31 @@ namespace cloud.charging.open.CSMS
                                                Boolean    OCPP16)
         {
 
-            var key = await AskForTheMetersKey(Use.Station, Use.EVSEId!.Value, OCPP16);
-
-            if (key is not null)
+            try
             {
-                lock (ticketLock)
-                {
-                    Use.MeterPublicKey ??= key;
-                    SaveTicketUses();
-                }
-            }
 
-            if (IsATicket)
-                await EndOfATicketUse(Use);
+                var key = await AskForTheMetersKey(Use.Station, Use.EVSEId!.Value, OCPP16);
+
+                if (key is not null)
+                {
+                    lock (ticketLock)
+                    {
+                        Use.MeterPublicKey ??= key;
+                        SaveTicketUses();
+                    }
+                }
+
+                if (IsATicket)
+                    await EndOfATicketUse(Use);
+
+            }
+            finally
+            {
+                // Only once its record was made: the sweep takes up an end
+                // without one.
+                lock (ticketLock)
+                    usesAwaitingTheKey.Remove(Use.Key);
+            }
 
         }
 

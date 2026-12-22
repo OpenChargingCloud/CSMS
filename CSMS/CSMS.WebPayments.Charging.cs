@@ -668,6 +668,9 @@ namespace cloud.charging.open.CSMS
                 if (ending && NeedsTheMetersKey(session))
                 {
                     endsAwaitingTheKey.Add(session.Id);
+                    session.KeylessEndAt      = Request.Timestamp;
+                    session.KeylessEndReason  = Request.TransactionInfo.StoppedReason?.ToString();
+                    session.KeylessEndOCPP16  = false;
                     keyless = session;
                 }
 
@@ -1283,6 +1286,7 @@ namespace cloud.charging.open.CSMS
                 var now        = TimeProvider.GetUtcNow();
                 var failing    = new List<(WebPaymentSession Session, String Failure)>();
                 var capturing  = new List<WebPaymentSession>();
+                var keyless    = new List<WebPaymentSession>();
 
                 MakeRoomForEVTalerPages(now);
 
@@ -1315,6 +1319,19 @@ namespace cloud.charging.open.CSMS
                             capturing.Add(session);
                         }
 
+                        // An end that waited for the key of its meter when this
+                        // CSMS stopped: asked for again, and settled - see
+                        // CSMS.MeterKeys.cs. Not let go of meanwhile.
+                        else if (session.KeylessEndAt is not null &&
+                                 !endsAwaitingTheKey.Contains(session.Id))
+                        {
+                            if (AskAgainNow(session.Id, session.Station, now))
+                            {
+                                endsAwaitingTheKey.Add(session.Id);
+                                keyless.Add(session);
+                            }
+                        }
+
                         // Not let go of before what it cost was taken.
                         else if (session.ValidUntil <= now &&
                                  session.CaptureState != WebPaymentCaptures.Pending)
@@ -1343,6 +1360,13 @@ namespace cloud.charging.open.CSMS
 
                 foreach (var session in capturing)
                     _ = CaptureWebPayment(session);
+
+                foreach (var session in keyless)
+                {
+                    Log.Info($"The charge paid for at the EVSE {session.EVSEId} of {session.Station} ended at {session.KeylessEndAt:o} and waited for the key of its meter when this CSMS stopped: it is asked for again, and the charge settled.", "webpayment", "transparency");
+                    var (at, reason, ocpp16) = (session.KeylessEndAt!.Value, session.KeylessEndReason, session.KeylessEndOCPP16);
+                    _ = Task.Run(() => EndWithTheMetersKey(session, at, reason, ocpp16));
+                }
 
             }
             catch (Exception e)

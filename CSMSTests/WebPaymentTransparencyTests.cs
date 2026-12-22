@@ -379,4 +379,159 @@ namespace cloud.charging.open.CSMS.Tests
 
     }
 
+
+    /// <summary>
+    /// The CSMS stopped while an end waited for the key of the meter, as a
+    /// crash leaves it: written down, not settled. Started anew, it asks again
+    /// once the station is back - or settles without the key where the
+    /// station is not back in time.
+    /// </summary>
+    public class WebPaymentKeyAfterARestartTests : AWebPaymentChargingTests
+    {
+
+        private readonly TestClock clock = new (DateTimeOffset.UtcNow);
+
+        protected override TimeProvider? Clock
+            => clock;
+
+        #region (private) CrashedWhileTheKeyWasAskedFor(Spki)
+
+        /// <summary>
+        /// A charge of 20 kWh that ended signed without the key, and the file
+        /// of the sessions as it was while the key was asked for. The CSMS is
+        /// let settle it without the key meanwhile, and started anew with the
+        /// file as it was.
+        /// </summary>
+        private async Task<String> CrashedWhileTheKeyWasAskedFor(String Document)
+        {
+
+            var file   = Path.Combine(Directory, CSMS.WebPaymentsDirectoryName, CSMS.WebPaymentSessionsFileName);
+            var held   = new ManualResetEventSlim();
+            var asked  = 0;
+
+            String session, crashed;
+
+            using (var phone = Phone())
+            {
+
+                (session, var key, _) = await Charging(phone);
+
+                var goesAlong = OnCall;
+
+                OnCall = (action, payload, n) => {
+
+                    if (action != "GetVariables")
+                        return goesAlong(action, payload, n);
+
+                    Interlocked.Increment(ref asked);
+                    held.Wait(TimeSpan.FromSeconds(20));
+                    return [];
+
+                };
+
+                await Post(phone, $"api/sessions/{session}/stop", new JObject(new JProperty("key", key)));
+
+                await TransactionEvent("Ended", 1, 21_000, TriggerReason: "RemoteStop",
+                                       SignedMeterValue: new JObject(new JProperty("signedMeterData",  Convert.ToBase64String(Encoding.UTF8.GetBytes(Document))),
+                                                                     new JProperty("encodingMethod",   "OCMF")));
+
+                await StationsAtLocations.Until(() => Volatile.Read(ref asked) == 1, "the key was never asked for");
+
+                crashed = File.ReadAllText(file);
+                Assert.That(crashed, Does.Contain("keylessEnd"), "the end that waits for the key was not written down");
+
+                held.Set();
+                await Until(phone, session, "ended");
+
+            }
+
+            await RestartTheCSMS(WhileStopped: () => File.WriteAllText(file, crashed));
+
+            return session;
+
+        }
+
+        #endregion
+
+
+        #region TheStationBack_IsAskedAgain_AndTheChargeSettled()
+
+        [Test]
+        public async Task TheStationBack_IsAskedAgain_AndTheChargeSettled()
+        {
+
+            var (document, spki) = SignedOCMF.OfECDSA(1, 21);
+
+            var session  = await CrashedWhileTheKeyWasAskedFor(document);
+            var asked    = new List<JObject>();
+
+            using var phone = Phone();
+
+            Assert.That((await Get(phone, $"api/sessions/{session}")).Value<String>("state"), Is.Not.EqualTo("ended"), "the end was settled without asking again");
+
+            await ReconnectTheStation((action, payload, n) => {
+
+                if (action != "GetVariables")
+                    return [];
+
+                lock (asked)
+                    asked.Add(payload);
+
+                var data = (JObject) payload["getVariableData"]![0]!;
+
+                return [ new JArray(3, "{id}", new JObject(new JProperty("getVariableResult", new JArray(
+                             new JObject(new JProperty("attributeStatus",  "Accepted"),
+                                         new JProperty("component",        data["component"]),
+                                         new JProperty("variable",         data["variable"]),
+                                         new JProperty("attributeValue",   Convert.ToBase64String(Encoding.UTF8.GetBytes("oca:base16:asn1:" + spki)))))))) ];
+
+            });
+
+            await Until(phone, session, "ended");
+
+            var receipt       = await Receipt(phone, session);
+            var transparency  = receipt["transparency"] as JObject;
+
+            Assert.That(asked,                                               Has.Count.EqualTo(1), "the key was not asked for again once");
+            Assert.That(transparency!.Value<String>("verification"),         Is.EqualTo("ValidSignature"));
+            Assert.That(transparency.Value<String>("publicKey"),             Is.EqualTo(spki));
+            Assert.That(receipt.Value<Decimal>("energyKWh"),                 Is.EqualTo(20m));
+
+            await StationsAtLocations.Until(() => CSMS.WebPaymentSessionById(session)?.CaptureState == WebPayments.WebPaymentCaptures.Captured,
+                                            "the money was never taken");
+
+        }
+
+        #endregion
+
+        #region TheStationNotBack_LeavesTheChargeSettledWithoutTheKey()
+
+        [Test]
+        public async Task TheStationNotBack_LeavesTheChargeSettledWithoutTheKey()
+        {
+
+            var (document, _) = SignedOCMF.OfECDSA(1, 21);
+
+            var session = await CrashedWhileTheKeyWasAskedFor(document);
+
+            using var phone = Phone();
+
+            // Found by a sweep, and waited for.
+            await Task.Delay(1_500);
+            Assert.That((await Get(phone, $"api/sessions/{session}")).Value<String>("state"), Is.Not.EqualTo("ended"), "the end was settled before the station had its time");
+
+            clock.Advance(CSMS.MetersKeyAfterARestart);
+
+            await Until(phone, session, "ended");
+
+            var transparency = (await Receipt(phone, session))["transparency"] as JObject;
+
+            Assert.That(transparency!.Value<String>("verification"),  Is.EqualTo("PublicKeyNotFound"));
+
+        }
+
+        #endregion
+
+    }
+
 }
