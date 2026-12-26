@@ -25,6 +25,7 @@ using System.Text.RegularExpressions;
 using Newtonsoft.Json.Linq;
 
 using org.GraphDefined.Vanaheimr.Illias;
+using org.GraphDefined.Vanaheimr.MetrologicalCBOR;
 
 using cloud.charging.open.protocols.OCPI;
 using cloud.charging.open.protocols.OCPI.Transport;

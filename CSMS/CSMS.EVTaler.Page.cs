@@ -37,7 +37,7 @@ using cloud.charging.open.CSMS.Configuration;
 using cloud.charging.open.CSMS.WebPayments;
 
 using EVSE_Id     = cloud.charging.open.protocols.WWCP.POI.EVSE_Id;
-using IllCOSE     = org.GraphDefined.Vanaheimr.Illias.COSEAlgorithm;
+using IllCOSE     = org.GraphDefined.Vanaheimr.COSE.COSEAlgorithm;
 
 #endregion
 
@@ -420,9 +420,21 @@ namespace cloud.charging.open.CSMS
 
         /// <summary>
         /// How long the proof of a station read from the roaming network is
-        /// used again.
+        /// used again by default.
         /// </summary>
-        public static readonly TimeSpan  EVTalerProofLifetime       = TimeSpan.FromSeconds(30);
+        public static readonly TimeSpan  DefaultEVTalerProofLifetime = TimeSpan.FromSeconds(30);
+
+        /// <summary>
+        /// How long a server of the roaming network has for one answer. Less
+        /// than what WWCP_POI waits by itself: the driver stands at the station.
+        /// </summary>
+        public static readonly TimeSpan  EVTalerProofRequestTimeout = TimeSpan.FromSeconds(5);
+
+        /// <summary>
+        /// How long all servers of the roaming network have to prove an EVSE,
+        /// together.
+        /// </summary>
+        public static readonly TimeSpan  EVTalerProofTimeout        = TimeSpan.FromSeconds(12);
 
         /// <summary>
         /// How long a session of the page is kept after it was settled: its
@@ -434,6 +446,10 @@ namespace cloud.charging.open.CSMS
         private readonly ConcurrentDictionary<(String Station, UInt16 EVSE), String>          evTalerHeld     = new ();
         private readonly ConcurrentDictionary<String, (ProvenEVSE EVSE, DateTimeOffset At)>   evTalerProofs   = new (StringComparer.Ordinal);
         private readonly Lock                                                                 evTalerPageLock = new ();
+
+        // What the roaming network was seen to say last: a server saying
+        // something older is passed over. In memory, as the sessions are.
+        private readonly LastSeenVersions                                                     evTalerLastSeen = new ();
 
         private          AsymmetricKeyParameter?        evTalerSettlementKey;
         private          IllCOSE?                       evTalerSettlementAlgorithm;
@@ -461,6 +477,12 @@ namespace cloud.charging.open.CSMS
         /// first EV Taler session; the network where it is null.
         /// </summary>
         public HttpMessageHandler?        EVTalerProofHandler       { get; set; }
+
+        /// <summary>
+        /// How long the proof of a station read from the roaming network is
+        /// used again.
+        /// </summary>
+        public TimeSpan                   EVTalerProofLifetime      { get; set; } = DefaultEVTalerProofLifetime;
 
         /// <summary>
         /// The backend of EV Taler sessions, built at its first use - null
@@ -678,6 +700,13 @@ namespace cloud.charging.open.CSMS
         /// The EVSE with its station and its price statements, as the roaming
         /// network proves them now - or why not.
         /// </summary>
+        /// <remarks>
+        /// A price statement without an end is valid until the next one, so a
+        /// server that never got the next one, or keeps it back, still gives an
+        /// old price validly signed. What was seen last is therefore remembered:
+        /// a server saying something older is passed over, the next one is
+        /// asked, and the log says so also where that one proves the EVSE.
+        /// </remarks>
         private async Task<ChargingStationProofResult> ProveEVTalerEVSE(EVSE_Id EVSEId)
         {
 
@@ -693,9 +722,17 @@ namespace cloud.charging.open.CSMS
             ChargingStationProofClient client;
 
             lock (evTalerPageLock)
-                client = evTalerProofClient ??= new ChargingStationProofClient(EVTalerProofHandler, TimeProvider: TimeProvider);
+                client = evTalerProofClient ??= new ChargingStationProofClient(
+                                                     EVTalerProofHandler,
+                                                     RequestTimeout:  EVTalerProofRequestTimeout,
+                                                     TimeProvider:    TimeProvider,
+                                                     TotalTimeout:    EVTalerProofTimeout
+                                                 );
 
-            var result = await client.GetEVSE(webPayments.EVTaler!.TrustAnchor, EVSEId);
+            var result = await client.GetEVSE(webPayments.EVTaler!.TrustAnchor, EVSEId, LastSeen: evTalerLastSeen);
+
+            foreach (var outdated in result.OutdatedAnswers)
+                Log.Warning($"'{outdated.URL}' says something older of the EVSE '{EVSEId}' than was seen before, or contradicts it, and is passed over: {outdated.Description}", "evtaler", "poi", "outdated");
 
             if (result.IsProven)
                 evTalerProofs[name] = (result.EVSE!, now);

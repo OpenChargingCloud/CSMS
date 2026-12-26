@@ -23,6 +23,7 @@ using System.Security.Cryptography;
 using Newtonsoft.Json;
 
 using org.GraphDefined.Vanaheimr.Illias;
+using org.GraphDefined.Vanaheimr.MetrologicalCBOR;
 
 using cloud.charging.open.protocols.OCPI;
 
