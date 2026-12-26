@@ -919,15 +919,16 @@ namespace cloud.charging.open.CSMS.OCPI
         #region (override) AnswerOverTheLine(Messaging)
 
         /// <summary>
-        /// The commands of the EMSPs over their lines - the message
-        /// UnlockConnector -, answered as those over HTTP: by
-        /// <see cref="UnlockConnector"/>, and the result sent back over the
-        /// line.
+        /// What the EMSPs ask over their lines, answered as over HTTP: the
+        /// locations and tariffs of this operator, the sessions and charge detail
+        /// records of their tokens, their tokens themselves, and their commands -
+        /// UnlockConnector by <see cref="UnlockConnector"/>, whose result is sent
+        /// back over the line, and every other one as not supported.
         /// </summary>
         /// <param name="Messaging">OCPI as messages over the lines of this CSMS.</param>
         public override void AnswerOverTheLine(OCPIMessaging Messaging)
 
-            => cpoAPI.AnswerCommandsOverTheLine(Messaging);
+            => cpoAPI.AnswerOverTheLine(Messaging);
 
         #endregion
 
