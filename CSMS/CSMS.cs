@@ -866,6 +866,9 @@ namespace cloud.charging.open.CSMS
         private async Task DisposeOCPI()
         {
 
+            foreach (var version in OCPIVersions)
+                version.StopTelling();
+
             await ocpiAPI.DisposeAsync();
 
             // Its timers, and whatever it is still connected to.

@@ -132,7 +132,7 @@ namespace cloud.charging.open.CSMS
         public (NetworkingNode_Id Destination, OCPIMessageLine Line)? OCPILineTo(Party_Idv3  Party,
                                                                                 String      Version)
 
-            => ocpiNetworkingNode is not null && Connections is not null
+            => ocpiNetworkingNode is not null && Connections is not null && OCPITransports.MayUseLines(Party)
                    ? OCPIPartnerLines.LineTo(ocpiNetworkingNode.Messaging, Connections.Connections, Party, Version)
                    : null;
 
@@ -162,6 +162,7 @@ namespace cloud.charging.open.CSMS
                                  Select  (OCPIPartnerLines.PartyOf).
                                  Where   (party      => party is not null).
                                  Select  (party      => party!.Id).
+                                 Where   (OCPITransports.MayUseLines).
                                  Distinct().
                                  ToArray ();
 

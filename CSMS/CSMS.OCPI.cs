@@ -33,6 +33,7 @@ using cloud.charging.open.protocols.WWCP.Node.Logging;
 
 using cloud.charging.open.CSMS.Configuration;
 using cloud.charging.open.CSMS.OCPI;
+using cloud.charging.open.protocols.OCPI.Node;
 
 #endregion
 
@@ -182,6 +183,17 @@ namespace cloud.charging.open.CSMS
         /// </summary>
         public Int32                        TokenCount
             => ocpiVersions.Sum(version => version.Tokens.Count());
+
+        #endregion
+
+        #region OCPITransports
+
+        /// <summary>
+        /// Which way OCPI is spoken to the roaming partners: over HTTPS with a
+        /// token, or over a WebSocket or SSH.
+        /// </summary>
+        public OCPITransports  OCPITransports
+            => ocpiSettings.Transports ?? OCPITransports.Automatic;
 
         #endregion
 
@@ -417,6 +429,7 @@ namespace cloud.charging.open.CSMS
                        new JProperty("locationsAsOpenData",  ocpiAPI.LocationsAsOpenData),
                        new JProperty("tariffsAsOpenData",    ocpiAPI.TariffsAsOpenData),
                        new JProperty("allowDowngrades",      ocpiAPI.AllowDowngrades ?? false),
+                       new JProperty("transports",           OCPITransports.ToJSON()),
                        new JProperty("logRequests",          ocpiSettings.Logging?.Requests != false),
                        new JProperty("logPayloads",          ocpiSettings.Logging?.Payloads == true),
                        new JProperty("remoteNetworks",       new JArray(ocpiSettings.RemoteNetworks ?? []))

@@ -25,6 +25,8 @@ using org.GraphDefined.Vanaheimr.Hermod.SSH;
 
 using cloud.charging.open.protocols.WWCP.Node.Configuration;
 
+using cloud.charging.open.protocols.OCPI.Node;
+
 #endregion
 
 namespace cloud.charging.open.CSMS.Configuration
@@ -66,6 +68,7 @@ namespace cloud.charging.open.CSMS.Configuration
     /// <param name="AllowDowngrades">Whether a partner may overwrite an object with an older one.</param>
     /// <param name="Logging">What of the OCPI traffic ends up in the event log.</param>
     /// <param name="RemoteNetworks">Rules for where this CSMS may connect to on behalf of a roaming partner, before the non-public networks are refused - "192.168.0.0/16 => ALLOW", say; see <see cref="RemoteNetworkAcl"/>.</param>
+    /// <param name="Transports">Which way OCPI is spoken to the roaming partners: over HTTPS with a token, or over a WebSocket or SSH.</param>
     public sealed record OCPIConfiguration(String?                 CountryCode           = null,
                                            String?                 PartyId               = null,
                                            String?                 Name                  = null,
@@ -76,7 +79,8 @@ namespace cloud.charging.open.CSMS.Configuration
                                            Boolean?                TariffsAsOpenData     = null,
                                            Boolean?                AllowDowngrades       = null,
                                            OCPILogging?            Logging               = null,
-                                           IReadOnlyList<String>?  RemoteNetworks        = null)
+                                           IReadOnlyList<String>?  RemoteNetworks        = null,
+                                           OCPITransports?         Transports            = null)
     {
 
         #region Data
@@ -293,6 +297,13 @@ namespace cloud.charging.open.CSMS.Configuration
 
             #endregion
 
+            #region Which way OCPI is spoken
+
+            if (!OCPITransports.TryParse(JSON, SectionName, out var transports, out Error))
+                return false;
+
+            #endregion
+
             #region Logging
 
             OCPILogging? logging = null;
@@ -324,7 +335,8 @@ namespace cloud.charging.open.CSMS.Configuration
                                 tariffsOpen,
                                 downgrades,
                                 logging,
-                                remoteNetworks
+                                remoteNetworks,
+                                transports
                             );
 
             return true;
@@ -356,6 +368,8 @@ namespace cloud.charging.open.CSMS.Configuration
             if (AllowDowngrades.    HasValue)     json.Add("allowDowngrades",      AllowDowngrades.    Value);
             if (Logging             is not null)  json.Add("logging",              Logging.ToJSON());
             if (RemoteNetworks      is not null)  json.Add("remoteNetworks",       new JArray(RemoteNetworks));
+
+            Transports?.AddTo(json);
 
             return json;
 

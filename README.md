@@ -193,6 +193,26 @@ A rule may refuse as well (`"203.0.113.7 => DENY"`), and `"0.0.0.0/0 => ALLOW"`
 with `"::/0 => ALLOW"` switches it off. A rule that is none stops the start
 with why. The log says at every start which rules there are.
 
+OCPI 2.3.0 is spoken to a partner over HTTPS with a token, or as messages over
+the WebSocket or SSH connection to it. Which of the two is said by `transport`
+in the `ocpi` section, and for single partners by `partnerTransports`:
+
+```json
+"ocpi": { "transport": "auto", "partnerTransports": { "DE-GDF": "https" } }
+```
+
+| `transport` | |
+|---|---|
+| `auto` | over the WebSocket or SSH connection where there is one, over HTTPS otherwise; the default |
+| `https` | over HTTPS with a token alone, whatever connections there are |
+| `websocketOrSSH` | over a WebSocket or SSH alone: without a connection nothing is sent, and what was missed is sent once there is one |
+
+It says what this CSMS sends. What a partner sends is answered the way it came:
+whether it may come is said by the connections and logins, and by the tokens
+handed out. With `websocketOrSSH` there is no registration over HTTPS. OCPI
+2.1.1 and 2.2.1 have no messages for all of this, and stay with HTTPS. Read once, at
+the start.
+
 A card shown at a charging station - its OCPP Authorize - is decided on by the
 tokens the partners pushed: accepted where a partner's token of that uid is
 valid and allowed, and turned away with what the partner says of it otherwise,

@@ -29,6 +29,7 @@ using org.GraphDefined.Vanaheimr.MetrologicalCBOR;
 
 using cloud.charging.open.protocols.OCPI;
 using cloud.charging.open.protocols.OCPI.Transport;
+using cloud.charging.open.protocols.OCPI.Node;
 using cloud.charging.open.protocols.WWCP.NetworkingNode;
 using cloud.charging.open.protocols.WWCP.Node.Logging;
 
@@ -61,7 +62,7 @@ namespace cloud.charging.open.CSMS.OCPI
     /// stations say they stand, tells its partners whenever that changes, and
     /// unlocks a connector a partner asks it to (see CSMS.EVSEs.cs).
     /// </remarks>
-    public sealed class OCPIv2_3_0 : OCPIVersion
+    public sealed partial class OCPIv2_3_0 : OCPIVersion
     {
 
         #region Data
@@ -178,6 +179,15 @@ namespace cloud.charging.open.CSMS.OCPI
             stations.OnNotice += (level, message) => CSMS.Log.Log(level, message, "ocpi", "locations");
             stations.Load();
 
+            // Whoever is reached over a line is told what it has not taken yet
+            // once its line is up: see OCPIv2_3_0.Telling.cs.
+            catchUp   = new OCPICatchUp(
+                            LinesToThePartners,
+                            CatchUp,
+                            (partner, exception) => CSMS.Log.Exception(exception, $"OCPI {Label}: '{(partner.Length > 0 ? partner : "the partners")}' could not be told what is new", "ocpi", "partner"),
+                            CSMS.TimeProvider
+                        );
+
             WireEvents();
 
         }
@@ -232,6 +242,17 @@ namespace cloud.charging.open.CSMS.OCPI
             // operator's locations.
             commonAPI.OnTokenStatusAdded    += tokenStatus => { LogToken(tokenStatus, "pushed");  return Task.CompletedTask; };
             commonAPI.OnTokenStatusChanged  += tokenStatus => { LogToken(tokenStatus, "changed"); return Task.CompletedTask; };
+
+            #endregion
+
+            #region What changes here, and the partners are told
+
+            commonAPI.OnTariffAdded         += tariff  => { TariffChanged(tariff);                                      return Task.CompletedTask; };
+            commonAPI.OnTariffChanged       += tariff  => { TariffChanged(tariff);                                      return Task.CompletedTask; };
+            commonAPI.OnTariffRemoved       += tariffs => { foreach (var tariff in tariffs) TariffChanged(tariff);       return Task.CompletedTask; };
+
+            commonAPI.OnSessionAdded        += session => { SessionChanged(session);                                    return Task.CompletedTask; };
+            commonAPI.OnSessionChanged      += session => { SessionChanged(session);                                    return Task.CompletedTask; };
 
             #endregion
 
@@ -373,6 +394,9 @@ namespace cloud.charging.open.CSMS.OCPI
             if (!commonAPI.TryGetRemoteParty(Id, out var party))
                 return OCPIOperationResult.Failed($"There is no roaming partner '{Id}' on OCPI 2.3.0.");
 
+            if (!MayUseHTTPS(Party_Idv3.From(Id.CountryCode, Id.PartyId)))
+                return OCPIOperationResult.Failed($"OCPI is spoken to '{Id}' over a WebSocket or SSH alone, as the configuration of this CSMS says: there is nothing to register over HTTPS.");
+
             var client = cpoAPI.GetEMSPClient(party, AllowCachedClients: false);
 
             if (client is null)
@@ -389,9 +413,13 @@ namespace cloud.charging.open.CSMS.OCPI
                               result.Reason
                           );
 
-            // Registered: now the partner can be told this operator's locations.
+            // Registered: now the partner can be told this operator's locations
+            // and tariffs.
             if (outcome.Success)
+            {
                 await PushAllLocations();
+                await PushAllTariffs();
+            }
 
             return outcome;
 
@@ -707,8 +735,11 @@ namespace cloud.charging.open.CSMS.OCPI
 
                 var locationOf = location.Id;
 
-                await TellThePartners(
+                await TellThePartners(new Telling(
+                          "locations",
                           $"The status of the EVSE '{uid}' at '{locationOf}'",
+                          null,
+                          default,
                           destination => V.LocationMessages.SendPatchEVSE(
                                              CSMS.OCPINetworkingNode.Messaging,
                                              destination,
@@ -732,7 +763,7 @@ namespace cloud.charging.open.CSMS.OCPI
                                          : $"{response.StatusCode} {response.StatusMessage}".Trim();
 
                           }
-                      );
+                      ));
 
                 #endregion
 
@@ -934,6 +965,38 @@ namespace cloud.charging.open.CSMS.OCPI
 
         #endregion
 
+        #region (private) MayUseHTTPS(Party) / HTTPClientTo(Party) / WhyNoWay(Party)
+
+        /// <summary>
+        /// Whether a partner may be called over HTTPS with its token: see
+        /// <see cref="OCPITransports"/>.
+        /// </summary>
+        private Boolean MayUseHTTPS(Party_Idv3 Party)
+            => CSMS.OCPITransports.MayUseHTTPS(Party);
+
+        /// <summary>
+        /// The HTTP client to a partner. Null, where it handed out no token and no
+        /// versions URL, or where OCPI is not to be spoken to it over HTTPS.
+        /// </summary>
+        private VHTTP.CPO2EMSP_HTTPClient? HTTPClientTo(Party_Idv3 Party)
+            => MayUseHTTPS(Party)
+                   ? cpoAPI.GetEMSPClient(Party)
+                   : null;
+
+        /// <summary>
+        /// What of the configuration leaves no way to a partner, to put behind a
+        /// sentence. Empty, where it is not the configuration.
+        /// </summary>
+        private String WhyNoWay(Party_Idv3 Party)
+
+            => CSMS.OCPITransports.For(Party) switch {
+                   OCPITransport.HTTPS           => ": it is to be called over HTTPS alone, and is no roaming partner of this operator, or has handed out no versions URL and token",
+                   OCPITransport.WebSocketOrSSH  => ": it is to be reached over a WebSocket or SSH alone, and is not connected so",
+                   _                             => ""
+               };
+
+        #endregion
+
         #region (private) Partners()
 
         /// <summary>
@@ -962,127 +1025,6 @@ namespace cloud.charging.open.CSMS.OCPI
                 if (seen.Add(party))
                     yield return (party, party.ToString(Role.EMSP), null);
 
-        }
-
-        #endregion
-
-        #region (private) TellThePartners(What, OverTheLine, OverHTTP)
-
-        /// <summary>
-        /// Send something to every partner there is a way to: over its line of
-        /// OCPI, where it is connected so, and over HTTP otherwise - and say in
-        /// the log how each took it.
-        /// </summary>
-        /// <param name="What">What is sent, as the log names it: "The location 'LOC1'".</param>
-        /// <param name="OverTheLine">Send it over a line, to the given name.</param>
-        /// <param name="OverHTTP">Send it with the given client; why the partner did not take it, or null where it did.</param>
-        private async Task TellThePartners(String                                              What,
-                                           Func<NetworkingNode_Id, Task<OCPIMessageResult>>    OverTheLine,
-                                           Func<VHTTP.CPO2EMSP_HTTPClient, Task<String?>>      OverHTTP)
-        {
-
-            foreach (var (party, name, remote) in Partners().ToArray())
-            {
-
-                var over = "HTTP";
-
-                try
-                {
-
-                    String? refused;
-
-                    if (CSMS.OCPILineTo(party, Label) is (var destination, var line))
-                    {
-
-                        over     = line.Subprotocol ?? $"its line of OCPI {Label}";
-
-                        var result = await OverTheLine(destination);
-
-                        refused  = result.IsAnswer
-                                       ? null
-                                       : $"{result.ErrorCode} {result.Description}".Trim();
-
-                    }
-
-                    // No token and no versions URL of theirs yet: nowhere to send it.
-                    else if (remote is not null && cpoAPI.GetEMSPClient(remote) is { } client)
-                        refused  = await OverHTTP(client);
-
-                    else
-                        continue;
-
-                    if (refused is null)
-                        CSMS.Log.Info   ($"{What} was sent to '{name}' over {over} on OCPI {Label}.", "ocpi", "locations", "partner");
-                    else
-                        CSMS.Log.Warning($"{What} was not taken by '{name}' over {over} on OCPI {Label}: {refused}", "ocpi", "locations", "partner");
-
-                }
-                catch (Exception e)
-                {
-                    CSMS.Log.Warning($"{What} could not be sent to '{name}' over {over} on OCPI {Label}: {e.Message}", "ocpi", "locations", "partner");
-                }
-
-            }
-
-        }
-
-        #endregion
-
-        #region (private) PushToPartners(Id) / PushAllLocations()
-
-        /// <summary>
-        /// Send a location of this operator to every roaming partner there is
-        /// a way to: an EMSP has to know a place before its drivers can find
-        /// it, or charge there.
-        /// </summary>
-        /// <remarks>
-        /// Locations were published here, and no partner ever heard of them:
-        /// the library has the PUT of the OCPI locations module for an EMSP,
-        /// and nothing called it. A partner that cannot be reached, or
-        /// declines the location, is said in the log and does not undo what
-        /// was done here: it is sent everything again when it is registered
-        /// with. A location taken away here is not taken back from a partner,
-        /// because OCPI has no way to: it would have to be marked as removed.
-        ///
-        /// Over the partner's line of OCPI, where it is connected so - the
-        /// message PutLocation -, and over HTTP otherwise; an EMSP that is
-        /// connected so and no partner of the library is sent it as well.
-        /// With its EVSEs, as the charging stations there said they stand.
-        /// </remarks>
-        private async Task PushToPartners(Location_Id Id)
-        {
-
-            if (!commonAPI.TryGetLocation(CSMS.PartyId, Id, out var location))
-                return;
-
-            await TellThePartners(
-                      $"The location '{Id}'",
-                      destination => V.LocationMessages.SendPutLocation(
-                                         CSMS.OCPINetworkingNode.Messaging,
-                                         destination,
-                                         location
-                                     ),
-                      async client => {
-
-                          var response = await client.PutLocation(location);
-
-                          return response.StatusCode == StatusCode.Success
-                                     ? null
-                                     : $"{response.StatusCode} {response.StatusMessage}".Trim();
-
-                      }
-                  );
-
-        }
-
-        /// <summary>
-        /// Send every location of this operator to its roaming partners: after
-        /// a registration, which is when a partner first can be told.
-        /// </summary>
-        private async Task PushAllLocations()
-        {
-            foreach (var id in commonAPI.GetLocations(CSMS.PartyId).Select(location => location.Id).ToArray())
-                await PushToPartners(id);
         }
 
         #endregion
@@ -1144,11 +1086,11 @@ namespace cloud.charging.open.CSMS.OCPI
 
             }
 
-            var client = cpoAPI.GetEMSPClient(CountryCode, PartyId);
+            var client = HTTPClientTo(emsp);
 
-            // No token and no versions URL of theirs: nowhere to ask.
+            // No token and no versions URL of theirs, or none to be used: nowhere to ask.
             if (client is null)
-                return new RealTimeAnswer(null, $"there is no way to reach {CountryCode}*{PartyId} on OCPI {Label}");
+                return new RealTimeAnswer(null, $"there is no way to reach {CountryCode}*{PartyId} on OCPI {Label}{WhyNoWay(emsp)}");
 
             try
             {
@@ -1529,15 +1471,15 @@ namespace cloud.charging.open.CSMS.OCPI
 
         /// <summary>
         /// Keep a charge detail record with the others of this operator, and
-        /// POST it to the cdrs module of the EMSP it is for: why it was not
-        /// taken, or null where it was.
+        /// send it to the EMSP it is for: why it was not taken, or null where it
+        /// was.
         /// </summary>
         /// <remarks>
         /// Kept as the library keeps those of a CPO, under the party of its
         /// token: the EMSP it is for is given it when it asks for its own.
-        /// Kept once - it is sent again as it was made. POSTed over HTTP
-        /// alone: the messages of OCPI over a line carry no charge detail
-        /// records.
+        /// Kept once - it is sent again as it was made. Over the EMSP's line of
+        /// OCPI, where it is connected so - the message PostCDR -, and POSTed
+        /// over HTTP otherwise.
         /// </remarks>
         /// <param name="CDR">The charge detail record, as OCPI writes it.</param>
         /// <param name="EMSP">The EMSP: "DE*GDF".</param>
@@ -1556,12 +1498,36 @@ namespace cloud.charging.open.CSMS.OCPI
             if (!kept.IsSuccess)
                 CSMS.Log.Warning($"The charge detail record '{cdr.Id}' for {EMSP} is not kept with the others of this operator: {kept.ErrorResponse ?? "the library did not say why"}", "cdrs", "ocpi");
 
-            var client = cpoAPI.GetEMSPClient(emsp.CountryCode, emsp.PartyId);
+            if (CSMS.OCPILineTo(emsp, Label) is (var destination, var line))
+            {
+
+                try
+                {
+
+                    var result = await V.CDRMessages.SendPostCDR(
+                                           CSMS.OCPINetworkingNode.Messaging,
+                                           destination,
+                                           cdr
+                                       );
+
+                    return result.IsAnswer
+                               ? null
+                               : $"{result.ErrorCode} {result.Description}".Trim() + $" (over {line.Subprotocol})";
+
+                }
+                catch (Exception e)
+                {
+                    return $"{e.Message} (over {line.Subprotocol})";
+                }
+
+            }
+
+            var client = HTTPClientTo(emsp);
 
             if (client is null)
-                return CSMS.OCPILineTo(emsp, Label) is not null
-                           ? $"{EMSP} is connected over its line of OCPI {Label} alone, which carries no charge detail records, and has handed out no versions URL and token to POST them to"
-                           : $"there is no way to reach {EMSP} on OCPI {Label}: it is no roaming partner of this operator, or has handed out no versions URL and token";
+                return $"there is no way to reach {EMSP} on OCPI {Label}" + (WhyNoWay(emsp) is { Length: > 0 } why
+                                                                                 ? why
+                                                                                 : ": it is not connected over a line, and is no roaming partner of this operator, or has handed out no versions URL and token");
 
             try
             {

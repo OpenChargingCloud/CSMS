@@ -487,6 +487,16 @@ namespace cloud.charging.open.CSMS.OCPI
 
         #endregion
 
+        #region StopTelling()
+
+        /// <summary>
+        /// This CSMS ends: the partners are told nothing on its own any more.
+        /// </summary>
+        public virtual void StopTelling()
+        { }
+
+        #endregion
+
 
         #region EndpointsJSON()
 
