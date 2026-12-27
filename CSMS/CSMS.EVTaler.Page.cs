@@ -400,13 +400,20 @@ namespace cloud.charging.open.CSMS
     /// </para>
     /// <para>
     /// <b>In memory</b>, as the backend keeps its sessions (concepts/EVTaler.md,
-    /// 11, point 10).
+    /// 11, point 10) - but for what the roaming network was seen to say last,
+    /// which is kept between starts (see <see cref="EVTalerSeenStore"/>).
     /// </para>
     /// </remarks>
     public partial class CSMS
     {
 
         #region Data
+
+        /// <summary>
+        /// The file what the roaming network was seen to say last is kept in,
+        /// beside the payment sessions.
+        /// </summary>
+        public const           String    EVTalerSeenFileName       = "evtaler-seen.json";
 
         /// <summary>
         /// The most EV Taler sessions of the page kept at once.
@@ -447,9 +454,10 @@ namespace cloud.charging.open.CSMS
         private readonly ConcurrentDictionary<String, (ProvenEVSE EVSE, DateTimeOffset At)>   evTalerProofs   = new (StringComparer.Ordinal);
         private readonly Lock                                                                 evTalerPageLock = new ();
 
-        // What the roaming network was seen to say last: a server saying
-        // something older is passed over. In memory, as the sessions are.
-        private readonly LastSeenVersions                                                     evTalerLastSeen = new ();
+        // What the roaming network was seen to say last, also before the last
+        // start: a server saying something older is passed over.
+        private          LastSeenVersions                                                     evTalerLastSeen = new ();
+        private          EVTalerSeenStore?                                                    evTalerSeenStore;
 
         private          AsymmetricKeyParameter?        evTalerSettlementKey;
         private          IllCOSE?                       evTalerSettlementAlgorithm;
@@ -534,6 +542,19 @@ namespace cloud.charging.open.CSMS
         public IEnumerable<EVTalerPageSession> EVTalerPageSessions
             => evTalerPages.Values;
 
+        /// <summary>
+        /// What was seen of each roaming network: the revision of its version
+        /// seen last, when that was attested, and of how many pools, stations
+        /// and EVSEs a price statement was seen.
+        /// </summary>
+        public IReadOnlyList<(RoamingNetwork_Id Id, UInt64 Revision, String AttestedAt, Int32 PriceStatements)> EVTalerSeen
+
+            => [ .. ((JArray) evTalerLastSeen.ToJSON()[LastSeenVersions.PropertyKeys.RoamingNetworks]!).
+                        Select(network => (RoamingNetwork_Id.Parse(network[LastSeenVersions.PropertyKeys.RoamingNetworkId]!.Value<String>()!),
+                                           network[LastSeenVersions.PropertyKeys.Revision]!.Value<UInt64>(),
+                                           network[LastSeenVersions.PropertyKeys.AttestedAt]!.Value<String>()!,
+                                           ((JArray) network[LastSeenVersions.PropertyKeys.PriceStatements]!).Count)) ];
+
         #endregion
 
 
@@ -542,7 +563,8 @@ namespace cloud.charging.open.CSMS
         /// <summary>
         /// Read the key the settlements are signed with, where the file sets up
         /// EV Taler: a key that cannot be read stops the start, as any other
-        /// mistake of the file does.
+        /// mistake of the file does. And what the roaming network was seen to
+        /// say last, which stops none.
         /// </summary>
         private void BuildEVTalerPage()
         {
@@ -559,6 +581,10 @@ namespace cloud.charging.open.CSMS
 
             evTalerSettlementKey        = key;
             evTalerSettlementAlgorithm  = algorithm;
+
+            evTalerSeenStore            = new EVTalerSeenStore(Path.Combine(Path.GetDirectoryName(ConfigFile.Path) ?? ".", WebPaymentsDirectoryName, EVTalerSeenFileName));
+            evTalerSeenStore.OnProblem += problem => Log.Warning(problem, "evtaler", "poi", "store");
+            evTalerLastSeen             = evTalerSeenStore.Load();
 
             Log.Info($"The web payment page offers {configuration}; its settlements are signed with the key {POIPublicKey.From(key).Id}.", "evtaler", "config");
 
@@ -703,9 +729,10 @@ namespace cloud.charging.open.CSMS
         /// <remarks>
         /// A price statement without an end is valid until the next one, so a
         /// server that never got the next one, or keeps it back, still gives an
-        /// old price validly signed. What was seen last is therefore remembered:
-        /// a server saying something older is passed over, the next one is
-        /// asked, and the log says so also where that one proves the EVSE.
+        /// old price validly signed. What was seen last is therefore remembered,
+        /// also between starts: a server saying something older is passed over,
+        /// the next one is asked, and the log says so also where that one proves
+        /// the EVSE.
         /// </remarks>
         private async Task<ChargingStationProofResult> ProveEVTalerEVSE(EVSE_Id EVSEId)
         {
@@ -731,6 +758,10 @@ namespace cloud.charging.open.CSMS
 
             var result = await client.GetEVSE(webPayments.EVTaler!.TrustAnchor, EVSEId, LastSeen: evTalerLastSeen);
 
+            // Before anybody is offered the price: one that was offered is one
+            // that is known at the next start.
+            evTalerSeenStore?.Save(evTalerLastSeen);
+
             foreach (var outdated in result.OutdatedAnswers)
                 Log.Warning($"'{outdated.URL}' says something older of the EVSE '{EVSEId}' than was seen before, or contradicts it, and is passed over: {outdated.Description}", "evtaler", "poi", "outdated");
 
@@ -741,6 +772,34 @@ namespace cloud.charging.open.CSMS
                 Log.Warning($"The EVSE '{EVSEId}' is not proven in the roaming network '{webPayments.EVTaler!.TrustAnchor.Id}': {result.ErrorResponse}", "evtaler", "poi");
 
             return result;
+
+        }
+
+        #endregion
+
+        #region ForgetEVTalerSeen(RoamingNetworkId, out Written)
+
+        /// <summary>
+        /// Forget what was seen of the given roaming network, by hand: where
+        /// its operator began counting its price statements anew, every one of
+        /// them is an older one until then. The next valid answer is taken as
+        /// the first one, also that of a server that stayed behind.
+        /// </summary>
+        /// <param name="RoamingNetworkId">The roaming network.</param>
+        /// <param name="Written">Whether it is forgotten at the next start, too.</param>
+        /// <returns>Whether anything was seen of it.</returns>
+        public Boolean ForgetEVTalerSeen(RoamingNetwork_Id  RoamingNetworkId,
+                                         out Boolean        Written)
+        {
+
+            var seen = evTalerLastSeen.Forget(RoamingNetworkId);
+
+            // What was proven a moment ago goes by what is forgotten now.
+            evTalerProofs.Clear();
+
+            Written = evTalerSeenStore?.Save(evTalerLastSeen) ?? false;
+
+            return seen;
 
         }
 

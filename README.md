@@ -845,11 +845,12 @@ to the END line, to be saved as a file only you can read. See
 Whoever signs in over SSH gets the command line of the CSMS, whichever program
 runs it: the commands every node has, `syncNTS` among them, and beside them
 what only a CSMS can be told - `stationKeys`, `stationQueryDNS`,
-`stationSyncNTS`, `keyPins`, `localControllers`, `gateways`, `connections`, and `use`, which chooses a connected charging
-station for the OCPP library's operator commands: `reset`, `remoteStart`,
-`changeAvailability`, `getBaseReport` and the rest. Those need the role that
-may run the stations, `cpo` or an administrator's (`stations:run`), and are
-asked for it every time they run. They are this library's, in
+`stationSyncNTS`, `keyPins`, `localControllers`, `gateways`, `connections`,
+`evTaler`, and `use`, which chooses a connected charging station for the
+OCPP library's operator commands: `reset`, `remoteStart`, `changeAvailability`,
+`getBaseReport` and the rest. Those need the role that may run the
+stations, `cpo` or an administrator's (`stations:run`), and are asked for it
+every time they run. They are this library's, in
 `CSMS/CommandLine/`, and not the program's, so that a CSMS in the test
 environment can be told the same as one run by CSMSCLI.
 
