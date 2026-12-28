@@ -231,6 +231,16 @@ line speaks it. The log says who was asked, how (`over HTTP`,
 `over ocpi2.3.0cbor`) and what it answered, tagged `ocpi` and
 `authorization`, with the last four characters of the card.
 
+A station may start without asking first - by its cache, by its local list,
+offline, or because it was told to with `remoteStart`. So the card its
+TransactionEvent names is decided on in the same way, and the station is told
+so in the answer: it stops, where the card is turned away. A partner is not
+asked twice for one charge: a card accepted at that station within the last 15
+minutes is asked of nobody again, but turned away where its partner pushed that
+it is no longer valid. A card that ends a transaction is asked of nobody either.
+A station where everybody may charge at a button (`NoAuthorization`), and one
+that started on a charging ticket it checked itself, are answered `Accepted`.
+
 A location of OCPI 2.3.0 is published with the charging stations that stand
 there - `"stations": ["CS001", "CS002"]`, by the names they connect under -,
 and they are kept in `ocpi/ocpi-2.3.0-stations-at-locations.json`, never in

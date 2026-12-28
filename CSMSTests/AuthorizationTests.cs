@@ -57,7 +57,17 @@ namespace cloud.charging.open.CSMS.Tests
         private const String  AValidCard   = "04A2B3C4D5E6F7";
         private const String  NotValid     = "04BBBBBBBBBBBB";
         private const String  AskedOfItsPartner = "04DDDDDDDDDDDD";
+        private const String  AskedWherePossible = "04EEEEEEEEEEEE";
         private const String  NobodysCard  = "04CCCCCCCCCCCC";
+
+        #endregion
+
+        #region Data of the partner
+
+        /// <summary>
+        /// The token the partner calls this CSMS with.
+        /// </summary>
+        private String  ourToken   = "";
 
         #endregion
 
@@ -101,42 +111,58 @@ namespace cloud.charging.open.CSMS.Tests
 
             Assert.That(added.Success, Is.True, added.Message);
 
-            using var partner = new HttpClient { BaseAddress = new Uri(BaseURL) };
-
-            partner.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
-                                                              "Token",
-                                                              Convert.ToBase64String(Encoding.UTF8.GetBytes(added.Data!.Value<String>("ourToken")!))
-                                                          );
-
-            partner.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            ourToken = added.Data!.Value<String>("ourToken")!;
 
             foreach (var (uid, valid, whitelist) in new[] {
                                                        (AValidCard,         true,   "ALLOWED"),
                                                        (NotValid,           false,  "ALLOWED"),
-                                                       (AskedOfItsPartner,  true,   "NEVER")
+                                                       (AskedOfItsPartner,  true,   "NEVER"),
+                                                       (AskedWherePossible, true,   "ALLOWED_OFFLINE")
                                                    })
-            {
+                await PushTheCard(uid, valid, whitelist);
 
-                var put  = await partner.PutAsync(
-                                     $"/ext/v2.2.1/cpo/tokens/DE/GDF/{uid}",
-                                     new StringContent(new JObject(
-                                         new JProperty("country_code",  "DE"),
-                                         new JProperty("party_id",      "GDF"),
-                                         new JProperty("uid",           uid),
-                                         new JProperty("type",          "RFID"),
-                                         new JProperty("contract_id",   "DE-GDF-C12345678-X"),
-                                         new JProperty("issuer",        "Test EMSP"),
-                                         new JProperty("valid",         valid),
-                                         new JProperty("whitelist",     whitelist),
-                                         new JProperty("last_updated",  "2026-11-01T10:00:00Z")
-                                     ).ToString(), Encoding.UTF8, "application/json")
-                                 );
+        }
 
-                var text = await put.Content.ReadAsStringAsync();
+        #endregion
 
-                Assert.That(put.IsSuccessStatusCode, Is.True, $"PUT of the card {uid} answered {(Int32) put.StatusCode}: {text}");
+        #region (private) PushTheCard(uid, valid, whitelist)
 
-            }
+        /// <summary>
+        /// The partner pushes a card over OCPI 2.2.1 - or pushes it again,
+        /// with something else to say of it.
+        /// </summary>
+        private async Task PushTheCard(String   uid,
+                                       Boolean  valid,
+                                       String   whitelist)
+        {
+
+            using var partner = new HttpClient { BaseAddress = new Uri(BaseURL) };
+
+            partner.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+                                                              "Token",
+                                                              Convert.ToBase64String(Encoding.UTF8.GetBytes(ourToken))
+                                                          );
+
+            partner.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+
+            var put  = await partner.PutAsync(
+                                 $"/ext/v2.2.1/cpo/tokens/DE/GDF/{uid}",
+                                 new StringContent(new JObject(
+                                     new JProperty("country_code",  "DE"),
+                                     new JProperty("party_id",      "GDF"),
+                                     new JProperty("uid",           uid),
+                                     new JProperty("type",          "RFID"),
+                                     new JProperty("contract_id",   "DE-GDF-C12345678-X"),
+                                     new JProperty("issuer",        "Test EMSP"),
+                                     new JProperty("valid",         valid),
+                                     new JProperty("whitelist",     whitelist),
+                                     new JProperty("last_updated",  DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"))
+                                 ).ToString(), Encoding.UTF8, "application/json")
+                             );
+
+            var text = await put.Content.ReadAsStringAsync();
+
+            Assert.That(put.IsSuccessStatusCode, Is.True, $"PUT of the card {uid} answered {(Int32) put.StatusCode}: {text}");
 
         }
 
@@ -402,6 +428,202 @@ namespace cloud.charging.open.CSMS.Tests
 
             Assert.That(CSMS.Log.Recent(200).Select(entry => entry.Message),
                         Has.Some.Contains("was accepted for a transaction").And.Contains("DE*GDF"));
+
+        }
+
+        #endregion
+
+        #region (private static) ATransactionEvent(EventType, TriggerReason, UID = null, Type = "ISO14443")
+
+        /// <summary>
+        /// A TransactionEvent of OCPP 2.1, with the card it names - or none.
+        /// </summary>
+        private static JObject ATransactionEvent(String   EventType,
+                                                 String   TriggerReason,
+                                                 String?  UID    = null,
+                                                 String   Type   = "ISO14443")
+        {
+
+            var transactionInfo = new JObject(new JProperty("transactionId", "T1"));
+
+            if (EventType == "Ended")
+                transactionInfo.Add("stoppedReason", "Local");
+
+            var payload = new JObject(
+                              new JProperty("eventType",        EventType),
+                              new JProperty("timestamp",        "2026-12-27T10:00:00.000Z"),
+                              new JProperty("triggerReason",    TriggerReason),
+                              new JProperty("seqNo",            0),
+                              new JProperty("transactionInfo",  transactionInfo),
+                              new JProperty("evse",             new JObject(new JProperty("id", 1), new JProperty("connectorId", 1)))
+                          );
+
+            if (UID is not null)
+                payload.Add("idToken", new JObject(
+                                           new JProperty("idToken",  UID),
+                                           new JProperty("type",     Type)
+                                       ));
+
+            return payload;
+
+        }
+
+        #endregion
+
+        #region AStationOfOCPP21StartsATransactionWithTheCard(EventType, TriggerReason)
+
+        /// <summary>
+        /// A station of OCPP 2.1 may start a transaction without asking first
+        /// - by its cache, by its local list, offline, or because it was told
+        /// to: it is told of the card what an Authorize would have told it,
+        /// not "Accepted" of every card, as the stand-in of the node said.
+        /// </summary>
+        [TestCase("Started",  "Authorized")]
+        [TestCase("Started",  "RemoteStart")]
+        [TestCase("Started",  "CablePluggedIn")]
+        [TestCase("Updated",  "Authorized")]
+        public async Task AStationOfOCPP21StartsATransactionWithTheCard(String  EventType,
+                                                                        String  TriggerReason)
+        {
+
+            var valid     = (await AStationSends("ocpp2.1", "TransactionEvent", ATransactionEvent(EventType, TriggerReason, AValidCard)))       ["idTokenInfo"] as JObject;
+            var notValid  = (await AStationSends("ocpp2.1", "TransactionEvent", ATransactionEvent(EventType, TriggerReason, NotValid)))         ["idTokenInfo"] as JObject;
+            var never     = (await AStationSends("ocpp2.1", "TransactionEvent", ATransactionEvent(EventType, TriggerReason, AskedOfItsPartner)))["idTokenInfo"] as JObject;
+            var nobodys   = (await AStationSends("ocpp2.1", "TransactionEvent", ATransactionEvent(EventType, TriggerReason, NobodysCard)))      ["idTokenInfo"] as JObject;
+
+            Assert.Multiple(() => {
+
+                Assert.That(valid?.   Value<String>("status"),  Is.EqualTo("Accepted"), valid?.   ToString());
+                Assert.That(notValid?.Value<String>("status"),  Is.EqualTo("Invalid"),  notValid?.ToString());
+                Assert.That(never?.   Value<String>("status"),  Is.EqualTo("Unknown"),  never?.   ToString());
+                Assert.That(nobodys?. Value<String>("status"),  Is.EqualTo("Unknown"),  nobodys?. ToString());
+
+                Assert.That(valid?.Value<DateTime>("cacheExpiryDateTime").ToUniversalTime(),
+                            Is.LessThan(DateTime.UtcNow + CSMS.AuthorizationCacheTime + TimeSpan.FromMinutes(1)),
+                            "The station may go by the answer for longer than by that to its Authorize.");
+
+            });
+
+            Assert.That(CSMS.Log.Recent(200).Select(entry => entry.Message),
+                        Has.Some.Contains("was accepted for a transaction").And.Contains("DE*GDF"));
+
+            Assert.That(CSMS.Log.Recent(200).Select(entry => entry.Message),
+                        Has.Some.Contains("was turned away for a transaction (Unknown)"));
+
+        }
+
+        #endregion
+
+        #region ATransactionEventWithoutACardIsToldOfNone()
+
+        /// <summary>
+        /// An event that names no card is told of none - also where a card is
+        /// what triggered it.
+        /// </summary>
+        [Test]
+        public async Task ATransactionEventWithoutACardIsToldOfNone()
+        {
+
+            var authorized  = await AStationSends("ocpp2.1", "TransactionEvent", ATransactionEvent("Updated", "Authorized"));
+            var metered     = await AStationSends("ocpp2.1", "TransactionEvent", ATransactionEvent("Updated", "MeterValuePeriodic"));
+
+            Assert.Multiple(() => {
+                Assert.That(authorized["idTokenInfo"],  Is.Null, authorized.ToString());
+                Assert.That(metered   ["idTokenInfo"],  Is.Null, metered.   ToString());
+            });
+
+        }
+
+        #endregion
+
+        #region WhatNoPartnerIsAskedOfIsAccepted(UID, Type)
+
+        /// <summary>
+        /// A station that lets everybody charge at a button, and one that
+        /// started on a charging ticket it checked itself, are told so - and
+        /// not to remember it.
+        /// </summary>
+        [TestCase("",                                  "NoAuthorization")]
+        [TestCase("0123456789abcdef0123456789abcdef",  "ChargingTicket")]
+        public async Task WhatNoPartnerIsAskedOfIsAccepted(String  UID,
+                                                           String  Type)
+        {
+
+            var answered = (await AStationSends("ocpp2.1", "TransactionEvent", ATransactionEvent("Started", "Authorized", UID, Type)))["idTokenInfo"] as JObject;
+
+            Assert.Multiple(() => {
+
+                Assert.That(answered?.Value<String>("status"),  Is.EqualTo("Accepted"), answered?.ToString());
+
+                Assert.That(answered?.Value<DateTime>("cacheExpiryDateTime").ToUniversalTime(),
+                            Is.LessThan(DateTime.UtcNow + TimeSpan.FromMinutes(1)));
+
+            });
+
+        }
+
+        #endregion
+
+        #region ThePartnerIsAskedOncePerCharge()
+
+        /// <summary>
+        /// A partner that wants to be asked when its card is used is asked
+        /// once: not again for the transaction the station starts on the
+        /// answer to its Authorize, nor when the card ends it.
+        /// </summary>
+        /// <remarks>
+        /// The partner is nowhere to be asked, and the log says of every time
+        /// it was tried.
+        /// </remarks>
+        [Test]
+        public async Task ThePartnerIsAskedOncePerCharge()
+        {
+
+            Int32 Asked()
+                => CSMS.Log.Recent(200).Count(entry => entry.Message.Contains("could not be asked of DE*GDF"));
+
+            var before   = Asked();
+            var asked    = await AStationAsksAbout(AskedWherePossible);
+            var after    = Asked();
+            var started  = (await AStationSends("ocpp2.1", "TransactionEvent", ATransactionEvent("Started", "Authorized",     AskedWherePossible)))["idTokenInfo"] as JObject;
+            var ended    = (await AStationSends("ocpp2.1", "TransactionEvent", ATransactionEvent("Ended",   "StopAuthorized", AskedWherePossible)))["idTokenInfo"] as JObject;
+
+            Assert.Multiple(() => {
+
+                Assert.That(asked.   Value<String>("status"),  Is.EqualTo("Accepted"), asked.   ToString());
+                Assert.That(started?.Value<String>("status"),  Is.EqualTo("Accepted"), started?.ToString());
+                Assert.That(ended?.  Value<String>("status"),  Is.EqualTo("Accepted"), ended?.  ToString());
+
+                Assert.That(after - before,                    Is.EqualTo(1), "The Authorize did not ask the partner.");
+                Assert.That(Asked(),                           Is.EqualTo(after), "The partner was asked again.");
+
+            });
+
+        }
+
+        #endregion
+
+        #region ACardAcceptedBeforeIsTurnedAwayOnceItsPartnerSaysSo()
+
+        /// <summary>
+        /// What was said of a card a moment ago spares its partner a question,
+        /// and no more: once the partner says it is not valid, the next
+        /// transaction with it is told so.
+        /// </summary>
+        [Test]
+        public async Task ACardAcceptedBeforeIsTurnedAwayOnceItsPartnerSaysSo()
+        {
+
+            var asked = await AStationAsksAbout(AskedWherePossible);
+
+            await PushTheCard(AskedWherePossible, false, "ALLOWED_OFFLINE");
+
+            var started = (await AStationSends("ocpp2.1", "TransactionEvent", ATransactionEvent("Started", "Authorized", AskedWherePossible)))["idTokenInfo"] as JObject;
+
+            Assert.Multiple(() => {
+                Assert.That(asked.   Value<String>("status"),  Is.EqualTo("Accepted"), asked.   ToString());
+                Assert.That(started?.Value<String>("status"),  Is.EqualTo("Invalid"),  started?.ToString());
+            });
 
         }
 

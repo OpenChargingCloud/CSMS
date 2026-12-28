@@ -17,6 +17,8 @@
 
 #region Usings
 
+using System.Collections.Concurrent;
+
 using Newtonsoft.Json.Linq;
 
 using org.GraphDefined.Vanaheimr.Hermod;
@@ -35,17 +37,21 @@ namespace cloud.charging.open.CSMS
 {
 
     /// <summary>
-    /// A charging station's Authorize request, answered with what this
-    /// operator knows of the card: the tokens its roaming partners pushed, and
-    /// - where a partner wants to be asked - what the partner says of it at
-    /// that moment, over OCPI.
+    /// A charging station's Authorize request - and the card a
+    /// TransactionEvent of it names -, answered with what this operator knows
+    /// of the card: the tokens its roaming partners pushed, and - where a
+    /// partner wants to be asked - what the partner says of it at that
+    /// moment, over OCPI.
     /// </summary>
     /// <remarks>
     /// <para>
     /// The OCPP node answers an Authorize by itself with a list of tokens
     /// nothing in this CSMS fills, and with three tokens it accepts for
     /// testing - so every station was told "Invalid" of every real card, and
-    /// "Accepted" of three that are nobody's. This takes its place.
+    /// "Accepted" of three that are nobody's. A TransactionEvent it answers
+    /// "Accepted" whatever the card - and a station may start without asking
+    /// first, by its cache, by its local list or offline. This takes the place
+    /// of both.
     /// </para>
     /// <para>
     /// The cards this operator knows are the ones its roaming partners sent
@@ -85,18 +91,24 @@ namespace cloud.charging.open.CSMS
         /// </summary>
         public static readonly TimeSpan  RealTimeAuthorizationTimeout  = TimeSpan.FromSeconds(10);
 
+        // Until when a station may go by a card having been accepted: the
+        // transaction it starts on that answer asks the partner no second time.
+        private readonly ConcurrentDictionary<(String Station, String UID), DateTimeOffset>  cardsAccepted   = new ();
+
         #endregion
 
 
         #region (private) BuildAuthorization()
 
         /// <summary>
-        /// Have Authorize requests answered with the tokens of the roaming
-        /// partners - and not by the stand-in of the OCPP node.
+        /// Have Authorize requests, and the cards of TransactionEvents,
+        /// answered with the tokens of the roaming partners - and not by the
+        /// stand-ins of the OCPP node.
         /// </summary>
         private void BuildAuthorization()
         {
-            csms01.AuthorizeProcessor = Authorize;
+            csms01.AuthorizeProcessor           = Authorize;
+            csms01.TransactionEventIdTokenInfo  = IdTokenInfoOfATransaction;
             BuildAuthorization16();
         }
 
@@ -112,8 +124,22 @@ namespace cloud.charging.open.CSMS
         /// <param name="UID">The card's UID, as a reader reads it.</param>
         /// <param name="CancellationToken">A token to cancel asking a partner.</param>
         /// <returns>The status, who the card is of, where a partner's token says so, and why it was turned away.</returns>
-        public async Task<(AuthorizationStatus Status, String? Partner, String? Why)> AuthorizationOf(String             UID,
-                                                                                                    CancellationToken  CancellationToken   = default)
+        public Task<(AuthorizationStatus Status, String? Partner, String? Why)> AuthorizationOf(String             UID,
+                                                                                              CancellationToken  CancellationToken   = default)
+
+            => AuthorizationOf(UID, AskPartners: true, CancellationToken);
+
+        #endregion
+
+        #region (private) AuthorizationOf(UID, AskPartners, CancellationToken)
+
+        /// <summary>
+        /// What this operator says of a card - by what the partners pushed
+        /// alone, where none is to be asked.
+        /// </summary>
+        private async Task<(AuthorizationStatus Status, String? Partner, String? Why)> AuthorizationOf(String             UID,
+                                                                                                     Boolean            AskPartners,
+                                                                                                     CancellationToken  CancellationToken)
         {
 
             var tokens = ocpiVersions.
@@ -138,7 +164,7 @@ namespace cloud.charging.open.CSMS
 
                 var (status, why) = token.Value<Boolean?>("valid") == false
                                         ? (AuthorizationStatus.Invalid, "its token is not valid")
-                                        : whitelist is "NEVER" or "ALLOWED_OFFLINE"
+                                        : AskPartners && (whitelist is "NEVER" or "ALLOWED_OFFLINE")
                                               ? await AskedOf(version, token, partner, whitelist, CancellationToken)
                                               : AsPushed(token);
 
@@ -251,42 +277,143 @@ namespace cloud.charging.open.CSMS
                                                         IMessageConnection  Connection,
                                                         AuthorizeRequest    Request,
                                                         CancellationToken   CancellationToken)
+
+            => new (
+                   Request:      Request,
+                   IdTokenInfo:  await IdTokenInfoOf(Request.NetworkPath.Source.ToString(), Request.IdToken, "", CancellationToken)
+               );
+
+        #endregion
+
+        #region (private) IdTokenInfoOfATransaction(Request, IdToken, CancellationToken)
+
+        /// <summary>
+        /// What a station of OCPP 2.1 is told of the card its TransactionEvent
+        /// names: what an Authorize would have told it, so that it stops where
+        /// the card is turned away - it may have started without asking.
+        /// </summary>
+        /// <remarks>
+        /// Not of a card that ends a transaction: that asks for nothing. The
+        /// station is told what the partners pushed, none of them is asked,
+        /// and it is to keep nothing of the answer.
+        /// </remarks>
+        private async Task<IdTokenInfo> IdTokenInfoOfATransaction(TransactionEventRequest  Request,
+                                                                  IdToken                  IdToken,
+                                                                  CancellationToken        CancellationToken)
         {
 
-            var station                 = Request.NetworkPath.Source.ToString();
-            var uid                     = Request.IdToken.Value.ToString();
+            var now = TimeProvider.GetUtcNow();
 
-            // The token a charge paid for on the payment page was started with
-            // (see CSMS.WebPayments.Charging.cs): this operator's own, for that
-            // station and that charge alone, and no partner's to judge.
-            if (Request.IdToken.Type == IdTokenType.Central && (IsWebPaymentToken(station, uid) || IsEVTalerToken(station, uid)))
-                return new AuthorizeResponse(
-                           Request:      Request,
-                           IdTokenInfo:  new IdTokenInfo(
-                                             Status:               AuthorizationStatus.Accepted,
-                                             CacheExpiryDateTime:  TimeProvider.GetUtcNow().Add(AuthorizationCacheTime)
-                                         )
+            // Nobody's card: a station where everybody may charge at a button,
+            // or one that checked a charging ticket itself and started on it
+            // (see CSMS.ChargingTickets.cs, which keeps the transaction).
+            if (IdToken.Type == IdTokenType.NoAuthorization ||
+                IdToken.Type == IdTokenType.ChargingTicket)
+            {
+                return new IdTokenInfo(
+                           Status:               AuthorizationStatus.Accepted,
+                           CacheExpiryDateTime:  now
+                       );
+            }
+
+            if (Request.EventType == TransactionEvents.Ended)
+                return new IdTokenInfo(
+                           Status:               IsAChargePaidFor(Request.NetworkPath.Source.ToString(), IdToken)
+                                                     ? AuthorizationStatus.Accepted
+                                                     : (await AuthorizationOf(IdToken.Value.ToString(), AskPartners: false, CancellationToken)).Status,
+                           CacheExpiryDateTime:  now
                        );
 
-            var (status, partner, why)  = await AuthorizationOf(uid, CancellationToken);
+            return await IdTokenInfoOf(Request.NetworkPath.Source.ToString(), IdToken, " for a transaction", CancellationToken);
+
+        }
+
+        #endregion
+
+        #region (private) IdTokenInfoOf(Station, IdToken, What, CancellationToken)
+
+        /// <summary>
+        /// What a station of OCPP 2.1 is told of a card, said in the log.
+        /// </summary>
+        /// <param name="Station">The station, by the name it connects under.</param>
+        /// <param name="IdToken">The card.</param>
+        /// <param name="What">What the station asks for, for the log: "" or " for a transaction".</param>
+        /// <param name="CancellationToken">A token to cancel the asking of the partners.</param>
+        private async Task<IdTokenInfo> IdTokenInfoOf(String             Station,
+                                                      IdToken            IdToken,
+                                                      String             What,
+                                                      CancellationToken  CancellationToken)
+        {
+
+            var uid    = IdToken.Value.ToString();
+            var now    = TimeProvider.GetUtcNow();
+            var until  = now + AuthorizationCacheTime;
+
+            if (IsAChargePaidFor(Station, IdToken))
+                return new IdTokenInfo(
+                           Status:               AuthorizationStatus.Accepted,
+                           CacheExpiryDateTime:  until
+                       );
+
+            // Accepted at this station a moment ago, and the station may go by
+            // that: its partner is not asked again for the transaction started
+            // on it - but turned away where it pushed something else since.
+            var key            = (Station, uid.ToUpperInvariant());
+            var acceptedUntil  = What.Length > 0 && cardsAccepted.TryGetValue(key, out var kept) ? kept : now;
+            var goesByIt       = acceptedUntil > now;
+
+            if (goesByIt)
+                until = acceptedUntil;
+
+            var (status, partner, why) = await AuthorizationOf(uid, AskPartners: !goesByIt, CancellationToken);
 
             if (status == AuthorizationStatus.Accepted)
-                Log.Info  ($"The card {Masked(uid)} at '{station}' was accepted: a token of {partner}.", "ocpp", "authorization", "station");
+            {
+
+                foreach (var (over, at) in cardsAccepted)
+                    if (at <= now)
+                        cardsAccepted.TryRemove(over, out _);
+
+                cardsAccepted[key] = until;
+
+                Log.Info  ($"The card {Masked(uid)} at '{Station}' was accepted{What}: a token of {partner}.", "ocpp", "authorization", "station");
+
+            }
 
             else
-                Log.Notice($"The card {Masked(uid)} at '{station}' was turned away ({status}): " +
+            {
+
+                cardsAccepted.TryRemove(key, out _);
+
+                Log.Notice($"The card {Masked(uid)} at '{Station}' was turned away{What} ({status}): " +
                            (partner is null ? why : $"{partner} - {why}") + ".",
                            "ocpp", "authorization", "station");
 
-            return new AuthorizeResponse(
-                       Request:      Request,
-                       IdTokenInfo:  new IdTokenInfo(
-                                         Status:               status,
-                                         CacheExpiryDateTime:  TimeProvider.GetUtcNow().Add(AuthorizationCacheTime)
-                                     )
+            }
+
+            return new IdTokenInfo(
+                       Status:               status,
+                       CacheExpiryDateTime:  until
                    );
 
         }
+
+        #endregion
+
+        #region (private) IsAChargePaidFor(Station, IdToken)
+
+        /// <summary>
+        /// Whether a token is the one a charge paid for on the payment page was
+        /// started with (see CSMS.WebPayments.Charging.cs): this operator's
+        /// own, for that station and that charge alone, and no partner's to
+        /// judge.
+        /// </summary>
+        private Boolean IsAChargePaidFor(String   Station,
+                                         IdToken  IdToken)
+
+            => IdToken.Type == IdTokenType.Central &&
+               (IsWebPaymentToken(Station, IdToken.Value.ToString()) ||
+                IsEVTalerToken   (Station, IdToken.Value.ToString()));
 
         #endregion
 
