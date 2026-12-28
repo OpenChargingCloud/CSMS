@@ -952,10 +952,12 @@ namespace cloud.charging.open.CSMS.Tests
                 // cs002 stands at no location.
                 Assert.That(report["uses"]?[1]?["locationId"],           Is.Null);
 
-                Assert.That(CSMS.TicketUseOf("cs001", "T1")?.TwiceReported,  Is.Not.Null);
-                Assert.That(CSMS.TicketUseOf("cs002", "T7")?.TwiceReported,  Is.Not.Null);
-
             });
+
+            // The EMSP has the report before the CSMS has its answer.
+            await StationsAtLocations.Until(() => CSMS.TicketUseOf("cs001", "T1")?.TwiceReported is not null &&
+                                                  CSMS.TicketUseOf("cs002", "T7")?.TwiceReported is not null,
+                                            "The CSMS did not keep that the EMSP was told.");
 
             await cs002.Send(ChargingTickets.TransactionEvent("Started", "T8", 0, 60_000));
 
