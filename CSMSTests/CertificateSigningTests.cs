@@ -153,7 +153,7 @@ namespace cloud.charging.open.CSMS.Tests
                 var received = await Client.ReceiveAsync(buffer, timeout.Token);
 
                 if (received.MessageType == WebSocketMessageType.Close)
-                    throw new InvalidOperationException("The CSMS closed the connection.");
+                    throw new InvalidOperationException($"The CSMS closed the connection: {received.CloseStatus} '{received.CloseStatusDescription}'.");
 
                 message.Write(buffer, 0, received.Count);
 
