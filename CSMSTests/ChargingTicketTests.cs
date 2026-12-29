@@ -267,6 +267,18 @@ namespace cloud.charging.open.CSMS.Tests
         /// <summary>How many of them to refuse before one is taken.</summary>
         public Int32          Refuse       { get; set; }
 
+        /// <summary>The sessions the CSMS PUT, as they came.</summary>
+        public List<JObject>  Sessions     { get; } = [];
+
+        /// <summary>The tokens it was asked of in real time, by their uids.</summary>
+        public List<String>   Asked        { get; } = [];
+
+        /// <summary>What it answers when it is asked of a token.</summary>
+        public String         Allowed      { get; set; } = "ALLOWED";
+
+        /// <summary>The authorization_reference it answers with.</summary>
+        public const String   Reference    = "stub-authorization-4711";
+
         /// <summary>The reports of tickets started on twice the CSMS POSTed, with the Authorization they came with.</summary>
         public List<(String? Authorization, JObject Report)>  DoubleUses  { get; } = [];
 
@@ -325,6 +337,16 @@ namespace cloud.charging.open.CSMS.Tests
                                        new JProperty("identifier",  "cdrs"),
                                        new JProperty("role",        "RECEIVER"),
                                        new JProperty("url",         $"{origin}/2.3.0/cdrs")
+                                   ),
+                                   new JObject(
+                                       new JProperty("identifier",  "sessions"),
+                                       new JProperty("role",        "RECEIVER"),
+                                       new JProperty("url",         $"{origin}/2.3.0/sessions")
+                                   ),
+                                   new JObject(
+                                       new JProperty("identifier",  "tokens"),
+                                       new JProperty("role",        "SENDER"),
+                                       new JProperty("url",         $"{origin}/2.3.0/tokens")
                                    )
                                ))
                            ))),
@@ -349,6 +371,39 @@ namespace cloud.charging.open.CSMS.Tests
                     }
 
                     return Task.FromResult(JSON(request, null));
+
+                },
+                HTTPMethod.POST
+            );
+
+            api.AddHandler(
+                HTTPPath.Parse("/2.3.0/sessions/{country}/{party}/{session}"),
+                request => {
+
+                    lock (stub.Sessions)
+                        stub.Sessions.Add(JObject.Parse(request.HTTPBodyAsUTF8String ?? "{}"));
+
+                    return Task.FromResult(JSON(request, null));
+
+                },
+                HTTPMethod.PUT
+            );
+
+            // Real-time authorization.
+            api.AddHandler(
+                HTTPPath.Parse("/2.3.0/tokens/{uid}/authorize"),
+                request => {
+
+                    var uid = request.ParsedURLParameters[0];
+
+                    lock (stub.Asked)
+                        stub.Asked.Add(uid);
+
+                    return Task.FromResult(JSON(request, new JObject(
+                               new JProperty("allowed",                  stub.Allowed),
+                               new JProperty("token",                    Card(uid, "NEVER")),
+                               new JProperty("authorization_reference",  Reference)
+                           )));
 
                 },
                 HTTPMethod.POST
@@ -423,6 +478,24 @@ namespace cloud.charging.open.CSMS.Tests
             return stub;
 
         }
+
+
+        /// <summary>
+        /// A card of this EMSP, as OCPI 2.3.0 writes its token.
+        /// </summary>
+        public static JObject Card(String UID, String Whitelist = "ALLOWED", Boolean Valid = true)
+
+            => new (
+                   new JProperty("country_code",  "DE"),
+                   new JProperty("party_id",      "GDF"),
+                   new JProperty("uid",           UID),
+                   new JProperty("type",          "RFID"),
+                   new JProperty("contract_id",   "DE-GDF-C12345678-X"),
+                   new JProperty("issuer",        "Stub EMSP"),
+                   new JProperty("valid",         Valid),
+                   new JProperty("whitelist",     Whitelist),
+                   new JProperty("last_updated",  DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"))
+               );
 
 
         private static HTTPResponse JSON(HTTPRequest Request, JToken? Data, Int32 StatusCode = 1000, String StatusMessage = "OK")
@@ -650,7 +723,10 @@ namespace cloud.charging.open.CSMS.Tests
         /// named by the connector of the EVSE cs001-1, and CHEAP of 39 cents,
         /// named by none.
         /// </summary>
-        private async Task TariffsAtLOC1()
+        private Task TariffsAtLOC1()
+            => TariffsAtLOC1(CSMS);
+
+        internal static async Task TariffsAtLOC1(CSMS CSMS)
         {
 
             var common = StationsAtLocations.Of(CSMS).CommonAPI;
@@ -709,7 +785,7 @@ namespace cloud.charging.open.CSMS.Tests
         /// then -, with another trigger reason, the tariff the station says it
         /// changed to and the document its meter signed, where given.
         /// </summary>
-        private static JArray At(JArray          Message,
+        internal static JArray At(JArray          Message,
                                  DateTimeOffset  Timestamp,
                                  String?         TriggerReason  = null,
                                  String?         TariffId       = null,

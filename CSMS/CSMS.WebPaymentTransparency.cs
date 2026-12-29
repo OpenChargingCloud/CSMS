@@ -101,15 +101,15 @@ namespace cloud.charging.open.CSMS
 
         /// <summary>
         /// The signed document of the meter of a transaction started with a
-        /// charging ticket, as of a charge paid for on the page.
+        /// charging ticket or a card, as of a charge paid for on the page.
         /// </summary>
-        private static void KeepSigned(ChargingTickets.TicketUse           Use,
+        private static void KeepSigned(RoamingCharges.RoamingCharge       Charge,
                                        IEnumerable<OCPPv2_1.MeterValue>?  MeterValues)
         {
             if (SignedOf(MeterValues) is (String document, var key))
             {
-                Use.SignedMeterData = document;
-                if (key is not null) Use.MeterPublicKey = key;
+                Charge.SignedMeterData = document;
+                if (key is not null) Charge.MeterPublicKey = key;
             }
         }
 
@@ -130,15 +130,15 @@ namespace cloud.charging.open.CSMS
 
         /// <summary>
         /// The signed document of the meter of a transaction of OCPP 1.6
-        /// started with a charging ticket.
+        /// started with a charging ticket or a card.
         /// </summary>
-        private static void KeepSigned(ChargingTickets.TicketUse           Use,
+        private static void KeepSigned(RoamingCharges.RoamingCharge       Charge,
                                        IEnumerable<OCPPv1_6.MeterValue>?  MeterValues)
         {
             if (SignedOf(MeterValues) is (String document, var key))
             {
-                Use.SignedMeterData = document;
-                if (key is not null) Use.MeterPublicKey = key;
+                Charge.SignedMeterData = document;
+                if (key is not null) Charge.MeterPublicKey = key;
             }
         }
 

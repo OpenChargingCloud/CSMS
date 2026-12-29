@@ -718,6 +718,46 @@ Behind it, `/api/v1/charging-tickets`, at the permission to read the roaming:
 | `GET .../uses/{station}/{transactionId}` | one transaction, with its evidence and its CDR; 404 where it is not known |
 | `GET .../issuers` | the ticket issuers and status lists of the EMSPs - without the certificates and the lists -, when each was asked and is asked again, why not where it was not reached, and the stations that took them |
 
+### Transactions started with a partner's card
+
+A transaction whose card was accepted as one of a roaming partner is a session
+of OCPI 2.3.0 while it runs, and a charge detail record once it ended. It is
+kept in `roaming-charges/card-charges.json` beside the configuration file, for
+30 days after it ended.
+
+- **Which transactions.** In OCPP 2.1 from the `TransactionEvent` that names
+  the card - which need not be the first: a station that starts with the cable
+  names its EVSE and its meter before the card is shown -, in OCPP 1.6 from the
+  `StartTransaction`. A card that was turned away is no charge, and a card
+  shown to a transaction paid for on the payment page or started with a
+  charging ticket does not make it one.
+- **The session** is `ACTIVE` from the start, told again at most once a minute
+  while the station says what its meter reads, and `COMPLETED` at the end. A
+  charge nothing was heard of for 30 days is `INVALID`, and no charge detail
+  record. The partner of the card is told, and nobody else: over its line of
+  OCPI, or with a `PUT` to its sessions module.
+- **The charge detail record** names the session, the token as the partner
+  pushed it, the location and the EVSE `{station}-{evse}` there, and the cost
+  by the tariff the connector names - none, said in its remark, where it names
+  no tariff. One the partner does not take is sent again as that of a charging
+  ticket is, for 90 days.
+- **How the card was decided on** is their `auth_method`: `AUTH_REQUEST` where
+  the partner was asked at that moment, with its `authorization_reference`
+  where it gave one, and `WHITELIST` where it was accepted by what the partner
+  had pushed.
+- **OCPI 2.3.0 only.** No other version knows here which charging station
+  stands at which location. The card of a partner that is one of OCPI 2.2.1 or
+  2.1.1 alone, or a station at no location, charges and is billed to nobody:
+  the log says so, and the charge says why.
+- **OCPP 1.6** `MeterValues` are taken only where they name the transaction.
+
+Behind it, at the permission to read the roaming:
+
+| | |
+|---|---|
+| `GET /api/v1/card-charges` | every charge, with its card, where its session stands and its CDR |
+| `GET /api/v1/card-charges/{station}/{transactionId}` | one charge, with what its meter read until the CDR was taken; 404 where it is not known |
+
 ### Another tariff for a charge under way
 
 A charge paid for on the payment page, or started with a charging ticket, can

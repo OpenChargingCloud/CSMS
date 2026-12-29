@@ -458,6 +458,8 @@ namespace cloud.charging.open.CSMS.Tests
         [TestCase("GET",     "api/v1/ocpi/tariffs",                                       "roaming:read")]
         [TestCase("GET",     "api/v1/ocpi/sessions",                                      "roaming:read")]
         [TestCase("GET",     "api/v1/ocpi/cdrs",                                          "roaming:read")]
+        [TestCase("GET",     "api/v1/card-charges",                                       "roaming:read")]
+        [TestCase("GET",     "api/v1/card-charges/cs001/T1",                              "roaming:read")]
         [TestCase("GET",     "api/v1/ocpi/locations",                                     "locations:read")]
         [TestCase("POST",    "api/v1/ocpi/locations",                                     "locations:edit")]
         [TestCase("DELETE",  "api/v1/ocpi/locations/2.2.1/l1",                            "locations:edit")]

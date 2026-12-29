@@ -502,7 +502,7 @@ namespace cloud.charging.open.CSMS.OCPI
                                        );
 
                     return result.IsAnswer && result.Data is V.AuthorizationInfo answered
-                               ? new RealTimeAnswer(answered.Allowed.ToString(), null, line.Subprotocol)
+                               ? new RealTimeAnswer(answered.Allowed.ToString(), null, line.Subprotocol, answered.AuthorizationReference?.ToString())
                                : new RealTimeAnswer(null, $"{result.ErrorCode} {result.Description}".Trim(), line.Subprotocol);
 
                 }
@@ -532,7 +532,7 @@ namespace cloud.charging.open.CSMS.OCPI
                                      );
 
                 return response.StatusCode == StatusCode.Success && response.Data is V.AuthorizationInfo info
-                           ? new RealTimeAnswer(info.Allowed.ToString(), null, "HTTP")
+                           ? new RealTimeAnswer(info.Allowed.ToString(), null, "HTTP", info.AuthorizationReference?.ToString())
                            : new RealTimeAnswer(null, $"{response.StatusCode} {response.StatusMessage}".Trim(), "HTTP");
 
             }

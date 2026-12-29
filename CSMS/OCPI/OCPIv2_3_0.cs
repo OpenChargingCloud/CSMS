@@ -1075,7 +1075,7 @@ namespace cloud.charging.open.CSMS.OCPI
                                        );
 
                     return result.IsAnswer && result.Data is V.AuthorizationInfo answered
-                               ? new RealTimeAnswer(answered.Allowed.ToString(), null, line.Subprotocol)
+                               ? new RealTimeAnswer(answered.Allowed.ToString(), null, line.Subprotocol, answered.AuthorizationReference?.ToString())
                                : new RealTimeAnswer(null, $"{result.ErrorCode} {result.Description}".Trim(), line.Subprotocol);
 
                 }
@@ -1105,7 +1105,7 @@ namespace cloud.charging.open.CSMS.OCPI
                                      );
 
                 return response.StatusCode == StatusCode.Success && response.Data is V.AuthorizationInfo info
-                           ? new RealTimeAnswer(info.Allowed.ToString(), null, "HTTP")
+                           ? new RealTimeAnswer(info.Allowed.ToString(), null, "HTTP", info.AuthorizationReference?.ToString())
                            : new RealTimeAnswer(null, $"{response.StatusCode} {response.StatusMessage}".Trim(), "HTTP");
 
             }
@@ -1164,19 +1164,8 @@ namespace cloud.charging.open.CSMS.OCPI
         /// contract_id the full id of the ticket, of the EMSP that issued it.
         /// </summary>
         /// <remarks>
-        /// <para>
-        /// Where the transaction was: the location its station stands at, the
-        /// EVSE "{station}-{evse}" there and its connector, as the station
-        /// made them by saying how they stand (see EVSEStatusChanged). A
-        /// station at no location, or an EVSE without an EVSE ID of eMI3, is
-        /// no place a charge detail record can name.
-        /// </para>
-        /// <para>
-        /// What it cost: by the tariff the connector names, valid when it
-        /// started, settled as a charge paid for on the payment page is - and
-        /// nothing, said in its remark, where the connector names none. The
+        /// Where it was and what it cost: see OCPIv2_3_0.RoamingCharges.cs. The
         /// station checked the ticket by itself: its auth_method is WHITELIST.
-        /// </para>
         /// </remarks>
         /// <param name="Use">The use of the ticket, its transaction ended.</param>
         /// <param name="TicketId">The full id of the ticket.</param>
@@ -1190,7 +1179,7 @@ namespace cloud.charging.open.CSMS.OCPI
 
             CDR = null;
 
-            if (Use.Ended is not DateTimeOffset end)
+            if (Use.Ended is null)
             {
                 Why = "it has not ended";
                 return false;
@@ -1204,53 +1193,6 @@ namespace cloud.charging.open.CSMS.OCPI
                 return false;
             }
 
-            if (Use.EVSEId is not UInt16 evseId)
-            {
-                Why = "the station did not name the EVSE";
-                return false;
-            }
-
-            if (!NetworkingNode_Id.TryParse(Use.Station, out var station))
-            {
-                Why = $"'{Use.Station}' is no name of a charging station";
-                return false;
-            }
-
-            V.Location? location = null;
-
-            foreach (var locationId in stations.LocationsOf(station))
-                if (commonAPI.TryGetLocation(CSMS.PartyId, locationId, out location))
-                    break;
-
-            if (location is null)
-            {
-                Why = $"the station '{Use.Station}' stands at no location of OCPI {Label}";
-                return false;
-            }
-
-            if (!EVSE_UId.TryParse(EVSEUIdOf(station, evseId), out var uid) ||
-                !location.TryGetEVSE(uid, out var evse))
-            {
-                Why = $"the location '{location.Id}' has no EVSE '{EVSEUIdOf(station, evseId)}': the station never said how it stands";
-                return false;
-            }
-
-            if (evse.EVSEId is not EVSE_Id evseIdOfeMI3)
-            {
-                Why = $"the EVSE '{uid}' has no EVSE ID of eMI3, which a charge detail record names";
-                return false;
-            }
-
-            var connector = evse.TryGetConnector(Connector_Id.Parse((Use.ConnectorId ?? 1).ToString()), out var named)
-                                ? named
-                                : evse.Connectors.FirstOrDefault();
-
-            if (connector is null)
-            {
-                Why = $"the EVSE '{uid}' has no connector";
-                return false;
-            }
-
             if (!Token_Id.   TryParse(TicketId, out var tokenId) ||
                 !Contract_Id.TryParse(TicketId, out var contractId))
             {
@@ -1258,149 +1200,22 @@ namespace cloud.charging.open.CSMS.OCPI
                 return false;
             }
 
-            var start     = Use.Started;
-            var now       = CSMS.TimeProvider.GetUtcNow();
-            var energyWh  = Use.EnergyWh;
-
-            if (end < start)
-                end = start;
-
-            #region What it cost
-
-            var tariff    = TariffOfTheConnector(connector, start);
-
-            // Each tariff the CSMS gave it while it ran, from when it held: a
-            // charging period of its own (ChangeTransactionTariff).
-            var tariffs   = new List<(DateTimeOffset From, V.Tariff Tariff)>();
-
-            if (tariff is not null)
-            {
-                tariffs.Add((start, tariff));
-                foreach (var change in Use.TariffChanges)
-                    if (change.From is DateTimeOffset from && change.Parsed is V.Tariff changed)
-                        tariffs.Add((from, changed));
-            }
-
-            V.Price   totalCost;
-            Currency  currency;
-            String?   remark   = null;
-            var       periods  = new List<V.ChargingPeriod>();
-
-            if (tariff is not null)
-            {
-
-                var timeZone    = TimeZoneInfo.TryFindSystemTimeZoneById(location.TimeZone ?? "", out var zone) ? zone : TimeZoneInfo.Local;
-                var samples     = Use.Samples.Count > 0 ? Use.Samples : [ new ChargeSample(start, 0, null), new ChargeSample(end, energyWh, null) ];
-
-                // What its meter signed, where its document verified: the
-                // readings a change of the tariff is cut at.
-                var signed      = Use.SignedMeterData is String document
-                                      ? CSMS.SignedReadingsOf(document, Use.MeterPublicKey)
-                                      : [];
-
-                var settlement  = WebPaymentSettlement.Settle(tariffs, timeZone, start, end, samples.Concat(signed));
-
-                // A charging period for each tariff, from the reading at its
-                // change, in the order they held: the tariff it started under
-                // first, the others by when they held - as settled.
-                var ordered     = tariffs.Take(1).Concat(tariffs.Skip(1).OrderBy(entry => entry.From)).ToArray();
-
-                var settled     = settlement.Tariffs ?? [];
-
-                for (var i = 0; i < settled.Count && i < ordered.Length; i++)
-                    periods.Add(V.ChargingPeriod.Create(
-                                    settled[i].From,
-                                    [
-                                        CDRDimension.ENERGY(WattHour.FromWh(settled[i].EnergyWh)),
-                                        CDRDimension.Create(CDRDimensionType.TIME, Math.Round((Decimal) settled[i].Duration.TotalHours, 4))
-                                    ],
-                                    ordered[i].Tariff.Id
-                                ));
-
-                if (settlement.BillingErrors.Count > 0)
-                    remark      = "A change of the tariff without a reading the meter signed at it: billed at the lower price.";
-
-                totalCost       = new V.Price(
-                                      settlement.Net,
-                                      settlement.VAT > 0
-                                          ? [ new V.TaxAmount(Tax_Id.Parse("VAT"), settlement.VAT) ]
-                                          : null
-                                  );
-
-                currency        = tariff.Currency;
-
-            }
-            else
-            {
-                totalCost       = new V.Price(0);
-                currency        = Currency.EUR;
-                remark          = "The connector names no tariff of this operator.";
-            }
-
-            #endregion
-
-            var cdr = new V.CDR(
-
-                          CountryCode:       CSMS.PartyId.CountryCode,
-                          PartyId:           CSMS.PartyId.PartyId,
-                          Id:                CDR_Id.Parse(TicketCDRIdOf(Use)),
-                          Start:             start,
-                          End:               end,
-                          CDRToken:          new V.CDRToken(
-                                                 emsp.CountryCode,
-                                                 emsp.PartyId,
-                                                 tokenId,
-                                                 TokenType.APP_USER,
-                                                 contractId
-                                             ),
-                          AuthMethod:        V.AuthMethod.WHITELIST,
-                          Location:          new V.CDRLocation(
-                                                 location.Id,
-                                                 location.Address,
-                                                 location.City,
-                                                 location.Country,
-                                                 location.Coordinates,
-                                                 uid,
-                                                 evseIdOfeMI3,
-                                                 connector.Id,
-                                                 connector.Standard,
-                                                 connector.Format,
-                                                 connector.PowerType,
-                                                 Name:        location.Name,
-                                                 PostalCode:  location.PostalCode,
-                                                 State:       location.State
-                                             ),
-                          Currency:          currency,
-                          ChargingPeriods:   periods.Count > 0
-                                                 ? periods
-                                                 : [
-                                                       V.ChargingPeriod.Create(
-                                                           start,
-                                                           [
-                                                               CDRDimension.ENERGY(WattHour.FromWh(energyWh)),
-                                                               CDRDimension.Create(CDRDimensionType.TIME, Math.Round((Decimal) (end - start).TotalHours, 4))
-                                                           ],
-                                                           tariff?.Id
-                                                       )
-                                                   ],
-                          TotalCosts:        totalCost,
-                          TotalEnergy:       WattHour.FromWh(energyWh),
-                          TotalTime:         end - start,
-
-                          Tariffs:           tariffs.Count > 0
-                                                 ? tariffs.Select(entry => entry.Tariff).DistinctBy(DefaultTariff.IdOf).ToArray()
-                                                 : null,
-                          Remark:            remark,
-
-                          Created:           now,
-                          LastUpdated:       now
-
-                      );
-
-            CDR  = cdr.ToJSON();
-            Why  = null;
-
-            return true;
+            return CDROf(
+                       Use,
+                       CDR_Id.Parse(TicketCDRIdOf(Use)),
+                       new V.CDRToken(
+                           emsp.CountryCode,
+                           emsp.PartyId,
+                           tokenId,
+                           TokenType.APP_USER,
+                           contractId
+                       ),
+                       V.AuthMethod.WHITELIST,
+                       SessionId:  null,
+                       Reference:  null,
+                       out CDR,
+                       out Why
+                   );
 
         }
 

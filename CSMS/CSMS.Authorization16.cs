@@ -25,6 +25,7 @@ using cloud.charging.open.protocols.OCPPv1_6.CP;
 using cloud.charging.open.protocols.OCPPv1_6.CS;
 
 using cloud.charging.open.CSMS.ChargingTickets;
+using cloud.charging.open.CSMS.RoamingCharges;
 
 using Status21 = cloud.charging.open.protocols.OCPPv2_1.AuthorizationStatus;
 
@@ -67,19 +68,20 @@ namespace cloud.charging.open.CSMS
         #region (private) IdTagInfoOf(Station, UID, What, ForAStart, CancellationToken)
 
         /// <summary>
-        /// What a station of OCPP 1.6 is told of a card, said in the log - and
-        /// whether it was accepted as a charging ticket.
+        /// What a station of OCPP 1.6 is told of a card, said in the log -
+        /// whether it was accepted as a charging ticket, and the card, where it
+        /// was accepted as one of a roaming partner.
         /// </summary>
         /// <param name="Station">The station, by the name it connects under.</param>
         /// <param name="UID">The idTag.</param>
         /// <param name="What">What the station asks for, for the log: "" or " for a transaction".</param>
         /// <param name="ForAStart">Whether the station started a transaction with it already - a StartTransaction -, or asks before - an Authorize.</param>
         /// <param name="CancellationToken">A token to cancel the asking of the partners.</param>
-        private async Task<(IdTagInfo Info, Boolean AsTicket)> IdTagInfoOf(String             Station,
-                                                                          String             UID,
-                                                                          String             What,
-                                                                          Boolean            ForAStart,
-                                                                          CancellationToken  CancellationToken)
+        private async Task<(IdTagInfo Info, Boolean AsTicket, AcceptedCard? Card)> IdTagInfoOf(String             Station,
+                                                                                               String             UID,
+                                                                                               String             What,
+                                                                                               Boolean            ForAStart,
+                                                                                               CancellationToken  CancellationToken)
         {
 
             // The token a charge paid for on the payment page is started with:
@@ -94,11 +96,12 @@ namespace cloud.charging.open.CSMS
                             Status:      AuthorizationStatus.Accepted,
                             ExpiryDate:  TimeProvider.GetUtcNow().Add(WebPaymentStartTimeout)
                         ),
-                        false);
+                        false,
+                        null);
 
             }
 
-            var (status, partner, why) = await AuthorizationOf(UID, CancellationToken);
+            var (status, partner, why, card) = await AuthorizationOf(UID, AskPartners: true, null, CancellationToken);
 
             // An idTag that names a charging ticket in full - "DE*GDF*" and its
             // 32 characters, longer than OCPP 1.6 allows, on purpose - that no
@@ -107,7 +110,7 @@ namespace cloud.charging.open.CSMS
             if (status != Status21.Accepted &&
                 TicketIds.TryParseIdTag16(UID, out var emsp, out var ticketId))
             {
-                return (TicketIdTagInfo16(Station, emsp, ticketId, What, ForAStart), true);
+                return (TicketIdTagInfo16(Station, emsp, ticketId, What, ForAStart), true, null);
             }
 
             if (status == Status21.Accepted)
@@ -122,7 +125,8 @@ namespace cloud.charging.open.CSMS
                         Status:      As16(status),
                         ExpiryDate:  TimeProvider.GetUtcNow().Add(AuthorizationCacheTime)
                     ),
-                    false);
+                    false,
+                    card);
 
         }
 
@@ -180,12 +184,16 @@ namespace cloud.charging.open.CSMS
                                                                         CancellationToken        CancellationToken)
         {
 
-            var station           = Request.NetworkPath.Source.ToString();
-            var transactionId     = Transaction_Id.NewRandom;
-            var (info, asTicket)  = await IdTagInfoOf(station, Request.IdTag.ToString(), " for a transaction", ForAStart: true, CancellationToken);
+            var station                 = Request.NetworkPath.Source.ToString();
+            var transactionId           = Transaction_Id.NewRandom;
+            var (info, asTicket, card)  = await IdTagInfoOf(station, Request.IdTag.ToString(), " for a transaction", ForAStart: true, CancellationToken);
 
             if (asTicket)
                 StartedWithATicket16(station, transactionId.ToString());
+
+            // From here on its partner pays for it - see CSMS.CardCharges.cs.
+            if (card is not null)
+                StartedWithACard(station, transactionId.ToString(), card);
 
             return new (
                        Request:        Request,

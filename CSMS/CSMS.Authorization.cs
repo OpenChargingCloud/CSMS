@@ -30,6 +30,7 @@ using cloud.charging.open.protocols.OCPPv2_1.CSMS;
 
 using cloud.charging.open.protocols.OCPI;
 using cloud.charging.open.CSMS.OCPI;
+using cloud.charging.open.CSMS.RoamingCharges;
 
 #endregion
 
@@ -91,9 +92,10 @@ namespace cloud.charging.open.CSMS
         /// </summary>
         public static readonly TimeSpan  RealTimeAuthorizationTimeout  = TimeSpan.FromSeconds(10);
 
-        // Until when a station may go by a card having been accepted: the
-        // transaction it starts on that answer asks the partner no second time.
-        private readonly ConcurrentDictionary<(String Station, String UID), DateTimeOffset>  cardsAccepted   = new ();
+        // Until when a station may go by a card having been accepted, and whose
+        // it was: the transaction it starts on that answer asks the partner no
+        // second time.
+        private readonly ConcurrentDictionary<(String Station, String UID), (DateTimeOffset Until, AcceptedCard Card)>  cardsAccepted   = new ();
 
         #endregion
 
@@ -124,31 +126,43 @@ namespace cloud.charging.open.CSMS
         /// <param name="UID">The card's UID, as a reader reads it.</param>
         /// <param name="CancellationToken">A token to cancel asking a partner.</param>
         /// <returns>The status, who the card is of, where a partner's token says so, and why it was turned away.</returns>
-        public Task<(AuthorizationStatus Status, String? Partner, String? Why)> AuthorizationOf(String             UID,
-                                                                                              CancellationToken  CancellationToken   = default)
+        public async Task<(AuthorizationStatus Status, String? Partner, String? Why)> AuthorizationOf(String             UID,
+                                                                                                    CancellationToken  CancellationToken   = default)
+        {
 
-            => AuthorizationOf(UID, AskPartners: true, CancellationToken);
+            var (status, partner, why, _) = await AuthorizationOf(UID, AskPartners: true, null, CancellationToken);
+
+            return (status, partner, why);
+
+        }
 
         #endregion
 
-        #region (private) AuthorizationOf(UID, AskPartners, CancellationToken)
+        #region (private) AuthorizationOf(UID, AskPartners, AcceptedBefore, CancellationToken)
 
         /// <summary>
         /// What this operator says of a card - by what the partners pushed
-        /// alone, where none is to be asked.
+        /// alone, where none is to be asked - and, where it was accepted, whose
+        /// it is and how it was decided on.
         /// </summary>
-        private async Task<(AuthorizationStatus Status, String? Partner, String? Why)> AuthorizationOf(String             UID,
-                                                                                                     Boolean            AskPartners,
-                                                                                                     CancellationToken  CancellationToken)
+        /// <param name="UID">The card's UID, as a reader reads it.</param>
+        /// <param name="AskPartners">Whether a partner that wants to be asked is.</param>
+        /// <param name="AcceptedBefore">The card, where it was accepted a moment ago: it is looked at first, and its partner is not asked of it again.</param>
+        /// <param name="CancellationToken">A token to cancel asking a partner.</param>
+        private async Task<(AuthorizationStatus Status, String? Partner, String? Why, AcceptedCard? Card)> AuthorizationOf(String             UID,
+                                                                                                                         Boolean            AskPartners,
+                                                                                                                         AcceptedCard?      AcceptedBefore,
+                                                                                                                         CancellationToken  CancellationToken)
         {
 
             var tokens = ocpiVersions.
                              SelectMany(version => version.Tokens.Select(token => (Version: version, Token: token))).
                              Where     (pushed  => String.Equals(pushed.Token.Value<String>("uid"), UID, StringComparison.OrdinalIgnoreCase)).
+                             OrderBy   (pushed  => AcceptedBefore?.IsOf(pushed.Version.Label, pushed.Token) == true ? 0 : 1).
                              ToArray   ();
 
             if (tokens.Length == 0)
-                return (AuthorizationStatus.Unknown, null, "no roaming partner sent a token of that uid");
+                return (AuthorizationStatus.Unknown, null, "no roaming partner sent a token of that uid", null);
 
             (AuthorizationStatus Status, String? Partner, String? Why)? refusal = null;
 
@@ -162,20 +176,24 @@ namespace cloud.charging.open.CSMS
                 var partner      = $"{countryCode}*{partyId}";
                 var whitelist    = token.Value<String>("whitelist");
 
-                var (status, why) = token.Value<Boolean?>("valid") == false
-                                        ? (AuthorizationStatus.Invalid, "its token is not valid")
-                                        : AskPartners && (whitelist is "NEVER" or "ALLOWED_OFFLINE")
-                                              ? await AskedOf(version, token, partner, whitelist, CancellationToken)
-                                              : AsPushed(token);
+                var before       = AcceptedBefore?.IsOf(version.Label, token) == true
+                                       ? AcceptedBefore
+                                       : null;
+
+                var (status, why, asked, reference) = token.Value<Boolean?>("valid") == false
+                                                          ? (AuthorizationStatus.Invalid, "its token is not valid", false, null)
+                                                          : AskPartners && before is null && (whitelist is "NEVER" or "ALLOWED_OFFLINE")
+                                                                ? await AskedOf(version, token, partner, whitelist, CancellationToken)
+                                                                : AsPushed(token);
 
                 if (status == AuthorizationStatus.Accepted)
-                    return (status, partner, null);
+                    return (status, partner, null, before ?? AcceptedCard.Of(version.Label, token, asked, reference));
 
                 refusal ??= (status, partner, why);
 
             }
 
-            return refusal!.Value;
+            return (refusal!.Value.Status, refusal.Value.Partner, refusal.Value.Why, null);
 
         }
 
@@ -188,11 +206,11 @@ namespace cloud.charging.open.CSMS
         /// where it cannot be asked, nothing for a token whose whitelist is
         /// NEVER, and what it pushed for one whose whitelist is ALLOWED_OFFLINE.
         /// </summary>
-        private async Task<(AuthorizationStatus Status, String? Why)> AskedOf(OCPIVersion   Version,
-                                                                              JObject            Token,
-                                                                              String             Partner,
-                                                                              String             Whitelist,
-                                                                              CancellationToken  CancellationToken)
+        private async Task<(AuthorizationStatus Status, String? Why, Boolean Asked, String? Reference)> AskedOf(OCPIVersion        Version,
+                                                                                                                JObject            Token,
+                                                                                                                String             Partner,
+                                                                                                                String             Whitelist,
+                                                                                                                CancellationToken  CancellationToken)
         {
 
             var uid = Token.Value<String>("uid") ?? "";
@@ -214,8 +232,8 @@ namespace cloud.charging.open.CSMS
 
                 Log.Info($"The card {Masked(uid)} was asked of {Partner} in real time (OCPI {Version.Label}{OverOf(answer)}), which answered {allowed}.", "ocpi", "authorization", "partner");
 
-                return allowed switch {
-                           "ALLOWED"      => (AuthorizationStatus.Accepted,           null),
+                var (status, why) = allowed switch {
+                           "ALLOWED"      => (AuthorizationStatus.Accepted,           (String?) null),
                            "BLOCKED"      => (AuthorizationStatus.Blocked,            "its partner says it is blocked"),
                            "EXPIRED"      => (AuthorizationStatus.Expired,            "its partner says it has expired"),
                            "NO_CREDIT"    => (AuthorizationStatus.NoCredit,           "its partner says it has no credit"),
@@ -223,12 +241,14 @@ namespace cloud.charging.open.CSMS
                            var other      => (AuthorizationStatus.Invalid,            $"its partner answered '{other}'")
                        };
 
+                return (status, why, true, answer.Reference);
+
             }
 
             Log.Notice($"The card {Masked(uid)} could not be asked of {Partner} in real time (OCPI {Version.Label}{OverOf(answer)}): {answer.Why}.", "ocpi", "authorization", "partner");
 
             return Whitelist == "NEVER"
-                       ? (AuthorizationStatus.Unknown, $"its token is its partner's to decide on when it is used (whitelist NEVER), and the partner could not be asked: {answer.Why}")
+                       ? (AuthorizationStatus.Unknown, $"its token is its partner's to decide on when it is used (whitelist NEVER), and the partner could not be asked: {answer.Why}", false, null)
                        : AsPushed(Token);
 
         }
@@ -254,14 +274,14 @@ namespace cloud.charging.open.CSMS
         /// <summary>
         /// What a token says of itself, as its partner pushed it.
         /// </summary>
-        private static (AuthorizationStatus Status, String? Why) AsPushed(JObject Token)
+        private static (AuthorizationStatus Status, String? Why, Boolean Asked, String? Reference) AsPushed(JObject Token)
 
             => Token.Value<String>("status") switch {
-                   "ALLOWED" or null  => (AuthorizationStatus.Accepted,  null),
-                   "BLOCKED"          => (AuthorizationStatus.Blocked,   "its token is blocked"),
-                   "EXPIRED"          => (AuthorizationStatus.Expired,   "its token has expired"),
-                   "NO_CREDIT"        => (AuthorizationStatus.NoCredit,  "its token has no credit"),
-                   var other          => (AuthorizationStatus.Invalid,   $"its token is '{other}'")
+                   "ALLOWED" or null  => (AuthorizationStatus.Accepted,  null,                      false, null),
+                   "BLOCKED"          => (AuthorizationStatus.Blocked,   "its token is blocked",    false, null),
+                   "EXPIRED"          => (AuthorizationStatus.Expired,   "its token has expired",   false, null),
+                   "NO_CREDIT"        => (AuthorizationStatus.NoCredit,  "its token has no credit", false, null),
+                   var other          => (AuthorizationStatus.Invalid,   $"its token is '{other}'", false, null)
                };
 
         #endregion
@@ -280,7 +300,7 @@ namespace cloud.charging.open.CSMS
 
             => new (
                    Request:      Request,
-                   IdTokenInfo:  await IdTokenInfoOf(Request.NetworkPath.Source.ToString(), Request.IdToken, "", CancellationToken)
+                   IdTokenInfo:  (await IdTokenInfoOf(Request.NetworkPath.Source.ToString(), Request.IdToken, "", CancellationToken)).Info
                );
 
         #endregion
@@ -320,11 +340,23 @@ namespace cloud.charging.open.CSMS
                 return new IdTokenInfo(
                            Status:               IsAChargePaidFor(Request.NetworkPath.Source.ToString(), IdToken)
                                                      ? AuthorizationStatus.Accepted
-                                                     : (await AuthorizationOf(IdToken.Value.ToString(), AskPartners: false, CancellationToken)).Status,
+                                                     : (await AuthorizationOf(IdToken.Value.ToString(), AskPartners: false, null, CancellationToken)).Status,
                            CacheExpiryDateTime:  now
                        );
 
-            return await IdTokenInfoOf(Request.NetworkPath.Source.ToString(), IdToken, " for a transaction", CancellationToken);
+            var station       = Request.NetworkPath.Source.ToString();
+            var (info, card)  = await IdTokenInfoOf(station, IdToken, " for a transaction", CancellationToken);
+
+            // From here on its partner pays for it - see CSMS.CardCharges.cs -,
+            // save for a card that is shown to stop what another started.
+            if (card is not null &&
+                Request.TriggerReason != TriggerReason.StopAuthorized &&
+                Request.TriggerReason != TriggerReason.Deauthorized)
+            {
+                StartedWithACard(station, Request.TransactionInfo.Id.ToString(), card);
+            }
+
+            return info;
 
         }
 
@@ -333,16 +365,17 @@ namespace cloud.charging.open.CSMS
         #region (private) IdTokenInfoOf(Station, IdToken, What, CancellationToken)
 
         /// <summary>
-        /// What a station of OCPP 2.1 is told of a card, said in the log.
+        /// What a station of OCPP 2.1 is told of a card, said in the log - and
+        /// the card, where it was accepted as one of a roaming partner.
         /// </summary>
         /// <param name="Station">The station, by the name it connects under.</param>
         /// <param name="IdToken">The card.</param>
         /// <param name="What">What the station asks for, for the log: "" or " for a transaction".</param>
         /// <param name="CancellationToken">A token to cancel the asking of the partners.</param>
-        private async Task<IdTokenInfo> IdTokenInfoOf(String             Station,
-                                                      IdToken            IdToken,
-                                                      String             What,
-                                                      CancellationToken  CancellationToken)
+        private async Task<(IdTokenInfo Info, AcceptedCard? Card)> IdTokenInfoOf(String             Station,
+                                                                                 IdToken            IdToken,
+                                                                                 String             What,
+                                                                                 CancellationToken  CancellationToken)
         {
 
             var uid    = IdToken.Value.ToString();
@@ -350,31 +383,34 @@ namespace cloud.charging.open.CSMS
             var until  = now + AuthorizationCacheTime;
 
             if (IsAChargePaidFor(Station, IdToken))
-                return new IdTokenInfo(
-                           Status:               AuthorizationStatus.Accepted,
-                           CacheExpiryDateTime:  until
-                       );
+                return (new IdTokenInfo(
+                            Status:               AuthorizationStatus.Accepted,
+                            CacheExpiryDateTime:  until
+                        ),
+                        null);
 
             // Accepted at this station a moment ago, and the station may go by
             // that: its partner is not asked again for the transaction started
             // on it - but turned away where it pushed something else since.
             var key            = (Station, uid.ToUpperInvariant());
-            var acceptedUntil  = What.Length > 0 && cardsAccepted.TryGetValue(key, out var kept) ? kept : now;
-            var goesByIt       = acceptedUntil > now;
+            var before         = What.Length > 0 && cardsAccepted.TryGetValue(key, out var kept) && kept.Until > now
+                                     ? kept
+                                     : default;
 
-            if (goesByIt)
-                until = acceptedUntil;
+            var (status, partner, why, card) = await AuthorizationOf(uid, AskPartners: true, before.Card, CancellationToken);
 
-            var (status, partner, why) = await AuthorizationOf(uid, AskPartners: !goesByIt, CancellationToken);
-
-            if (status == AuthorizationStatus.Accepted)
+            if (status == AuthorizationStatus.Accepted && card is not null)
             {
 
-                foreach (var (over, at) in cardsAccepted)
-                    if (at <= now)
+                // The very card it was: for as long as it was told then.
+                if (card == before.Card)
+                    until = before.Until;
+
+                foreach (var (over, accepted) in cardsAccepted)
+                    if (accepted.Until <= now)
                         cardsAccepted.TryRemove(over, out _);
 
-                cardsAccepted[key] = until;
+                cardsAccepted[key] = (until, card);
 
                 Log.Info  ($"The card {Masked(uid)} at '{Station}' was accepted{What}: a token of {partner}.", "ocpp", "authorization", "station");
 
@@ -391,10 +427,11 @@ namespace cloud.charging.open.CSMS
 
             }
 
-            return new IdTokenInfo(
-                       Status:               status,
-                       CacheExpiryDateTime:  until
-                   );
+            return (new IdTokenInfo(
+                        Status:               status,
+                        CacheExpiryDateTime:  until
+                    ),
+                    card);
 
         }
 

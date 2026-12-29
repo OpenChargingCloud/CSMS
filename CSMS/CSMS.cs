@@ -497,6 +497,14 @@ namespace cloud.charging.open.CSMS
 
             #endregion
 
+            #region The transactions started with the cards of the partners
+
+            // After OCPI and the tickets: each is a session and a charge detail
+            // record of OCPI 2.3.0 - see CSMS.CardCharges.cs.
+            BuildCardCharges();
+
+            #endregion
+
             #region What somebody signed in over SSH gets
 
             // A CSMS's command line, with its commands beside the node's -
@@ -554,6 +562,9 @@ namespace cloud.charging.open.CSMS
             // The charge detail records of the charging tickets the EMSPs did
             // not take yet, sent again - see CSMS.ChargingTickets.cs.
             StartChargingTickets();
+
+            // And those of the partners' cards - see CSMS.CardCharges.cs.
+            StartCardCharges();
 
         }
 
@@ -627,7 +638,14 @@ namespace cloud.charging.open.CSMS
                     }
                     finally
                     {
-                        await StopChargingTickets();
+                        try
+                        {
+                            await StopChargingTickets();
+                        }
+                        finally
+                        {
+                            await StopCardCharges();
+                        }
                     }
                 }
                 finally

@@ -469,47 +469,14 @@ namespace cloud.charging.open.CSMS
 
                 }
 
-                // What an event says of the transaction, from the first on: a
-                // station names its EVSE, the EMSP and the evidence once.
-                if (Request.EVSE is { } evse)
-                {
-
-                    if (use.EVSEId is null && UInt16.TryParse(evse.Id.ToString(), out var evseId) && evseId > 0)
-                        use.EVSEId = evseId;
-
-                    if (use.ConnectorId is null && evse.ConnectorId is { } connector && Byte.TryParse(connector.ToString(), out var connectorId) && connectorId > 0)
-                        use.ConnectorId = connectorId;
-
-                }
-
+                // The EMSP and the evidence are named once.
                 if (use.Evidence is null && Request.CustomData is { Count: > 0 } customData)
                     use.Evidence = (JObject) customData.DeepClone();
 
                 if (use.Limits is null && Request.TransactionInfo.TransactionLimits is { } limits)
                     use.Limits = limits.ToJSON();
 
-                if (Request.EventType == OCPPv2_1.TransactionEvents.Started)
-                    use.Started = Request.Timestamp;
-
-                foreach (var (at, reading) in EnergyReadingsOf(Request))
-                {
-
-                    use.MeterStartWh ??= reading;
-
-                    if (reading >= use.MeterStartWh.Value && reading > (use.MeterStopWh ?? Decimal.MinValue))
-                        use.MeterStopWh = reading;
-
-                    use.AddSample(new ChargeSample(at, Math.Max(0, reading - use.MeterStartWh.Value), null));
-
-                }
-
-                if (ChargingOf(Request) is Boolean charging)
-                    use.AddSample(new ChargeSample(Request.Timestamp, use.EnergyWh, charging));
-
-                // What its meter signed, and where it read at a change of the
-                // tariff: the cuts of the charging periods of its record.
-                KeepSigned     (use,               Request.MeterValues);
-                TariffChangedAt(use.TariffChanges, Request);
+                Follow(use, Request);
 
                 if (Request.EventType == OCPPv2_1.TransactionEvents.Ended && use.Ended is null)
                 {
