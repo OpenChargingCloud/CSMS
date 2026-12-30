@@ -323,6 +323,29 @@ namespace cloud.charging.open.CSMS.Tests
 
         }
 
+        /// <summary>
+        /// An EMSP this CSMS connects to is named by its party in OCPI. That is no
+        /// login and no charging station of this CSMS - and who is told of what
+        /// changes here.
+        /// </summary>
+        [Test]
+        public void AnEMSPIsNamedByItsParty_AndIsNoNodeOfOCPP()
+        {
+
+            Assert.That(CSMS.Connections.TryAddConnection(I18NString.Create("The EMSP"), URL.Parse($"ws://127.0.0.1:{port}/DE-GEF"), "EMSP", false, null, null,
+                                                          out var id, out var error,
+                                                          RemoteNodeId:  "DE-GDF",
+                                                          OCPIVersion:   "2.3.0"),
+                        Is.True, error);
+
+            Assert.Multiple(() => {
+                Assert.That(CSMS.WhyNotConnected(CSMS.Connections.Connections.Single(one => one.Id == id)),  Is.Null);
+                Assert.That(CSMS.IsConnectedTo("DE-GDF"),                                                    Is.False);
+                Assert.That(CSMS.OCPIPartnersOnLines("2.3.0").Select(party => party.ToString()),             Is.EqualTo(new[] { "DEGDF" }));
+            });
+
+        }
+
         [Test]
         public async Task AConnectionIsWrittenDownOverTheAPI()
         {

@@ -213,6 +213,12 @@ handed out. With `websocketOrSSH` there is no registration over HTTPS. OCPI
 2.1.1 and 2.2.1 have no messages for all of this, and stay with HTTPS. Read once, at
 the start.
 
+An EMSP that connects to this CSMS is known by the name it signs in with. An EMSP
+this CSMS connects to does not say who it is: name its party at the connection,
+`"remoteNodeId": "DE-GDF"`, **Which node is there** on the page. It then gets what
+the other partners get, and what it asks is answered. Where the connection names no
+party, what comes over it is refused. The name is no login of this CSMS.
+
 A card shown at a charging station - its OCPP Authorize - is decided on by the
 tokens the partners pushed: accepted where a partner's token of that uid is
 valid and allowed, and turned away with what the partner says of it otherwise,

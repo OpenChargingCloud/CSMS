@@ -74,9 +74,11 @@ namespace cloud.charging.open.CSMS
     /// to an EMSP carries OCPI rather than OCPP, over the networking node of OCPI
     /// of this CSMS (<see cref="OCPINetworkingNode"/>): over a WebSocket of its
     /// subprotocols "ocpi2.2.1" and the like, or over the SSH subsystem
-    /// "ocpi@open.charging.cloud". No station is behind an EMSP, and the
-    /// connection names no node at its other end. An EMSP may connect to this
-    /// CSMS as well - see CSMS.EMSPsThatConnect.cs.
+    /// "ocpi@open.charging.cloud". No station is behind an EMSP: the connection
+    /// names the party the EMSP is in OCPI, "DE-GDF", and no login of this
+    /// CSMS. One that names none is of nobody, and what is asked over it is
+    /// refused. An EMSP may connect to this CSMS as well - see
+    /// CSMS.EMSPsThatConnect.cs.
     /// </para>
     /// <para>
     /// <b>A node that is connected to is a login of this CSMS all the same.</b>
@@ -201,10 +203,12 @@ namespace cloud.charging.open.CSMS
 
                               // OCPP's rules, but in OCPP 2.1: a CSMS has no
                               // node of OCPP 1.6 that connects. And an EMSP
-                              // besides, which it connects to over OCPI.
+                              // besides, which it connects to over OCPI, and
+                              // which is named by its party.
                               OCPPConnecting.Rules with {
-                                  Types     = [ .. ConnectionRules.Every, ConnectionType.EMSP ],
-                                  Versions  = [ OCPPVersion.OCPP2_1 ]
+                                  Types                = [ .. ConnectionRules.Every, ConnectionType.EMSP ],
+                                  Versions             = [ OCPPVersion.OCPP2_1 ],
+                                  NamesWhoIsThereOver  = new HashSet<ConnectionUse> { ConnectionUse.OCPI }
                               }
 
                           );
@@ -462,9 +466,9 @@ namespace cloud.charging.open.CSMS
         public String? WhyNotConnected(ConnectionEntry Connection)
         {
 
-            // A back end of this CSMS, and no login of it: connected to as every
-            // node connects to its back end.
-            if (Connection.RemoteNodeId is not String node)
+            // A back end of this CSMS, or an EMSP, and no login of it: connected
+            // to as every node connects to its back end.
+            if (NodeOf(Connection) is not String node)
                 return null;
 
             if (!WebSocketLogins.TryGet(WebSocketLogins.LoginOf(node), out var login))
@@ -580,7 +584,7 @@ namespace cloud.charging.open.CSMS
             var states = ConnectionStates;
 
             return Connections.Connections.FirstOrDefault(connection => !connection.Inbound &&
-                                                                        connection.RemoteNodeId == Node &&
+                                                                        NodeOf(connection) == Node &&
                                                                         states.TryGetValue(connection.Id, out var state) &&
                                                                         state.Status == ConnectionStatus.Connected);
 
@@ -591,7 +595,7 @@ namespace cloud.charging.open.CSMS
         /// </summary>
         public Boolean IsConnectedTo(String Node)
 
-            => Connections.Connections.Any(connection => !connection.Inbound && connection.RemoteNodeId == Node);
+            => Connections.Connections.Any(connection => !connection.Inbound && NodeOf(connection) == Node);
 
         /// <summary>
         /// The connections this CSMS made that are up, each with the node
@@ -605,12 +609,27 @@ namespace cloud.charging.open.CSMS
                 var states = ConnectionStates;
 
                 return [.. Connections.Connections.Where(connection => !connection.Inbound &&
-                                                                       connection.RemoteNodeId is not null &&
+                                                                       NodeOf(connection) is not null &&
                                                                        states.TryGetValue(connection.Id, out var state) &&
                                                                        state.Status == ConnectionStatus.Connected)];
 
             }
         }
+
+        #endregion
+
+        #region (private static) NodeOf(Connection)
+
+        /// <summary>
+        /// The node below this CSMS a connection leads to. Over OCPI it names a
+        /// party, which is no node of OCPP: whoever is called "DE-GDF" there is
+        /// neither a login of this CSMS nor a charging station.
+        /// </summary>
+        private static String? NodeOf(ConnectionEntry Connection)
+
+            => Connection.Use == ConnectionUse.OCPI
+                   ? null
+                   : Connection.RemoteNodeId;
 
         #endregion
 
