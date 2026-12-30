@@ -152,6 +152,11 @@ namespace cloud.charging.open.CSMS.Tests
 
                 var received = await Client.ReceiveAsync(buffer, timeout.Token);
 
+                // Giving up a read ends the connection, and the CSMS says goodbye to a client that is gone.
+                // On a busy machine that is read before the read is given up: nothing came all the same.
+                if (received.MessageType == WebSocketMessageType.Close)
+                    timeout.Token.ThrowIfCancellationRequested();
+
                 if (received.MessageType == WebSocketMessageType.Close)
                     throw new InvalidOperationException($"The CSMS closed the connection: {received.CloseStatus} '{received.CloseStatusDescription}'.");
 
